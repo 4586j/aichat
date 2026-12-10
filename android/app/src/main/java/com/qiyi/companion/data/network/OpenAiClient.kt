@@ -500,7 +500,8 @@ class OpenAiClient(
 
                 val canRunParallel = parsedCalls.size > 1 &&
                     parsedCalls.all { (_, fnName, _) -> isParallelSafeTool(fnName) } &&
-                    parsedCalls.none { (_, _, pair) -> pair.second == lastFingerprint }
+                    parsedCalls.none { (_, _, pair) -> pair.second == lastFingerprint } &&
+                    parsedCalls.map { it.third.second }.distinct().size == parsedCalls.size
 
                 var trippedBreaker = false
                 if (canRunParallel) {
@@ -543,7 +544,8 @@ class OpenAiClient(
                         trippedBreaker = true
                     }
                 } else {
-                    for ((callId, fnName, pair) in parsedCalls) {
+                    for ((callIndex, callTuple) in parsedCalls.withIndex()) {
+                        val (callId, fnName, pair) = callTuple
                         val (argsObj, fingerprint) = pair
                         if (fingerprint == lastFingerprint) {
                             duplicateStreak++
@@ -553,6 +555,13 @@ class OpenAiClient(
                         }
                         if (duplicateStreak >= 5) {
                             emit(StreamChunk.ToolStep("熔断：连续 5 次重复调用 $fnName，已强制收敛输出。"))
+                            for (rem in callIndex until parsedCalls.size) {
+                                conversation.add(buildJsonObject {
+                                    put("role", "tool")
+                                    put("tool_call_id", parsedCalls[rem].first)
+                                    put("content", "已触发重复调用熔断，跳过执行，请直接输出最终回答。")
+                                })
+                            }
                             trippedBreaker = true
                             break
                         }
@@ -581,6 +590,13 @@ class OpenAiClient(
 
                         if (failureStreak >= 5) {
                             emit(StreamChunk.ToolStep("阻断：工具连续失败 5 次，已中止工具链。"))
+                            for (rem in (callIndex + 1) until parsedCalls.size) {
+                                conversation.add(buildJsonObject {
+                                    put("role", "tool")
+                                    put("tool_call_id", parsedCalls[rem].first)
+                                    put("content", "已触发连续失败熔断，跳过执行，请直接说明情况。")
+                                })
+                            }
                             trippedBreaker = true
                             break
                         }
@@ -870,27 +886,28 @@ class OpenAiClient(
         }
     }
 
-    private fun parseUsageChunk(usageObj: JsonObject): StreamChunk.Usage? {
-        val pTok = usageObj["prompt_tokens"]?.jsonPrimitive?.intOrNull
-            ?: usageObj["input_tokens"]?.jsonPrimitive?.intOrNull ?: 0
-        val cTok = usageObj["completion_tokens"]?.jsonPrimitive?.intOrNull
-            ?: usageObj["output_tokens"]?.jsonPrimitive?.intOrNull ?: 0
-        val tTok = usageObj["total_tokens"]?.jsonPrimitive?.intOrNull ?: (pTok + cTok)
+    internal fun parseUsageChunk(usageObj: JsonObject): StreamChunk.Usage? {
+        val pTok = (usageObj["prompt_tokens"]?.jsonPrimitive?.intOrNull
+            ?: usageObj["input_tokens"]?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0)
+        val cTok = (usageObj["completion_tokens"]?.jsonPrimitive?.intOrNull
+            ?: usageObj["output_tokens"]?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0)
+        val rawTotal = usageObj["total_tokens"]?.jsonPrimitive?.intOrNull ?: (pTok + cTok)
+        val tTok = rawTotal.coerceAtLeast(0)
         val promptDetails = usageObj["prompt_tokens_details"] as? JsonObject
-        val cached = promptDetails?.get("cached_tokens")?.jsonPrimitive?.intOrNull
+        val cached = (promptDetails?.get("cached_tokens")?.jsonPrimitive?.intOrNull
             ?: usageObj["prompt_cache_hit_tokens"]?.jsonPrimitive?.intOrNull
             ?: usageObj["cache_read_input_tokens"]?.jsonPrimitive?.intOrNull
-            ?: usageObj["cached_tokens"]?.jsonPrimitive?.intOrNull ?: 0
+            ?: usageObj["cached_tokens"]?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0)
         val compDetails = usageObj["completion_tokens_details"] as? JsonObject
-        val reasoning = compDetails?.get("reasoning_tokens")?.jsonPrimitive?.intOrNull
-            ?: usageObj["reasoning_tokens"]?.jsonPrimitive?.intOrNull ?: 0
+        val reasoning = (compDetails?.get("reasoning_tokens")?.jsonPrimitive?.intOrNull
+            ?: usageObj["reasoning_tokens"]?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0)
         return if (tTok > 0 || pTok > 0 || cTok > 0) {
             StreamChunk.Usage(
                 promptTokens = pTok,
-                cachedPromptTokens = cached.coerceAtMost(pTok.coerceAtLeast(cached)),
+                cachedPromptTokens = cached.coerceIn(0, pTok),
                 completionTokens = cTok,
                 reasoningTokens = reasoning,
-                totalTokens = tTok
+                totalTokens = maxOf(tTok, pTok + cTok)
             )
         } else {
             null
@@ -1091,33 +1108,52 @@ class OpenAiClient(
     }
 
     companion object {
+        internal fun parseIpv4Octets(host: String): IntArray? {
+            val parts = host.split('.')
+            if (parts.size != 4) return null
+            val out = IntArray(4)
+            for (i in 0 until 4) {
+                val p = parts[i]
+                if (p.isEmpty() || p.length > 3 || !p.all { it.isDigit() }) return null
+                val v = p.toIntOrNull() ?: return null
+                if (v !in 0..255) return null
+                out[i] = v
+            }
+            return out
+        }
+
         internal fun isPrivateOrLocalHost(rawHost: String): Boolean {
             val host = rawHost.trim().lowercase().trimStart('[').trimEnd(']')
             if (host.isEmpty()) return false
             if (!host.contains('.') && !host.contains(':')) return true
-            if (host == "localhost" || host == "::1" || host == "0:0:0:0:0:0:0:1" ||
+            if (host == "localhost" || host == "::1" || host == "0:0:0:0:0:0:0:1" || host == "::" ||
                 host.endsWith(".local") || host.endsWith(".lan") || host.endsWith(".internal")
             ) {
                 return true
             }
-            if (host.startsWith("127.") || host.startsWith("10.") || host.startsWith("192.168.") || host.startsWith("169.254.")) {
-                return true
+            val ipv4 = parseIpv4Octets(host)
+            if (ipv4 != null) {
+                val a = ipv4[0]
+                val b = ipv4[1]
+                return a == 0 ||
+                    a == 10 ||
+                    a == 127 ||
+                    (a == 169 && b == 254) ||
+                    (a == 172 && b in 16..31) ||
+                    (a == 192 && b == 168) ||
+                    (a == 100 && b in 64..127)
             }
-            if (host.startsWith("172.")) {
-                val second = host.removePrefix("172.").substringBefore('.').toIntOrNull()
-                if (second != null && second in 16..31) return true
-            }
-            if (host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd")) {
-                return true
-            }
-            val localHost = runCatching { java.net.InetAddress.getLocalHost() }.getOrNull()
-            if (localHost != null && (
-                    host.equals(localHost.hostName, ignoreCase = true) ||
-                        host.equals(localHost.canonicalHostName, ignoreCase = true) ||
-                        host == localHost.hostAddress
-                    )
-            ) {
-                return true
+            if (host.contains(':')) {
+                val firstGroup = host.substringBefore(':').lowercase()
+                if (host.startsWith("::ffff:")) {
+                    val mapped = host.removePrefix("::ffff:")
+                    if (isPrivateOrLocalHost(mapped)) return true
+                }
+                val firstVal = firstGroup.toIntOrNull(16)
+                if (firstVal != null) {
+                    if ((firstVal and 0xFE00) == 0xFC00) return true // fc00::/7 ULA
+                    if ((firstVal and 0xFFC0) == 0xFE80) return true // fe80::/10 link-local
+                }
             }
             return false
         }

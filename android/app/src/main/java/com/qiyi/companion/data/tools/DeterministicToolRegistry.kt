@@ -159,32 +159,54 @@ object DeterministicToolRegistry {
     }
 
     fun formatNumber(value: Double): String {
-        val rounded = BigDecimal.valueOf(value).setScale(10, RoundingMode.HALF_UP).stripTrailingZeros()
+        require(value.isFinite()) { "数值溢出或无定义（NaN/Infinity）。" }
+        val normalized = if (value == 0.0) 0.0 else value // avoid "-0"
+        val rounded = BigDecimal.valueOf(normalized).setScale(10, RoundingMode.HALF_UP).stripTrailingZeros()
         return rounded.toPlainString()
     }
 
     fun computeStats(numbers: List<Double>): String {
         require(numbers.isNotEmpty()) { "数字列表不能为空。" }
+        require(numbers.all { it.isFinite() }) { "数字列表包含无效值（NaN 或 Infinity）。" }
         val sorted = numbers.sorted()
         val n = numbers.size
-        val sum = numbers.sum()
-        val mean = sum / n
-        val median = if (n % 2 == 1) sorted[n / 2] else (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
-        val min = sorted.first()
-        val max = sorted.last()
-        val range = max - min
-        val variance = numbers.sumOf { (it - mean).pow(2) } / n
-        val stdDev = sqrt(variance)
+        // Use BigDecimal for overflow-safe sum/mean/median/range/variance on arbitrary finite Doubles
+        val bdNums = numbers.map { BigDecimal.valueOf(it) }
+        val bdN = BigDecimal.valueOf(n.toLong())
+        val sumBd = bdNums.fold(BigDecimal.ZERO) { acc, v -> acc.add(v) }
+        val meanBd = sumBd.divide(bdN, 12, RoundingMode.HALF_UP)
+        val minBd = BigDecimal.valueOf(sorted.first())
+        val maxBd = BigDecimal.valueOf(sorted.last())
+        val rangeBd = maxBd.subtract(minBd)
+        val medianBd = if (n % 2 == 1) {
+            BigDecimal.valueOf(sorted[n / 2])
+        } else {
+            BigDecimal.valueOf(sorted[n / 2 - 1])
+                .add(BigDecimal.valueOf(sorted[n / 2]))
+                .divide(BigDecimal.valueOf(2), 12, RoundingMode.HALF_UP)
+        }
+        val varianceBd = bdNums.fold(BigDecimal.ZERO) { acc, v ->
+            val diff = v.subtract(meanBd)
+            acc.add(diff.multiply(diff))
+        }.divide(bdN, 12, RoundingMode.HALF_UP)
+        val stdDevDouble = sqrt(varianceBd.toDouble())
+        fun fmtBd(bd: BigDecimal): String {
+            val r = bd.setScale(10, RoundingMode.HALF_UP).stripTrailingZeros()
+            return if (r.compareTo(BigDecimal.ZERO) == 0) "0" else r.toPlainString()
+        }
+        val stdDevStr = if (stdDevDouble.isFinite()) formatNumber(stdDevDouble) else fmtBd(
+            BigDecimal.valueOf(sqrt(varianceBd.toDouble().coerceAtMost(Double.MAX_VALUE)))
+        )
         return buildString {
             append("统计结果（共 $n 项）：")
-            append("总和=${formatNumber(sum)}，")
-            append("均值=${formatNumber(mean)}，")
-            append("中位数=${formatNumber(median)}，")
-            append("最小值=${formatNumber(min)}，")
-            append("最大值=${formatNumber(max)}，")
-            append("极差=${formatNumber(range)}，")
-            append("方差=${formatNumber(variance)}，")
-            append("标准差=${formatNumber(stdDev)}")
+            append("总和=${fmtBd(sumBd)}，")
+            append("均值=${fmtBd(meanBd)}，")
+            append("中位数=${fmtBd(medianBd)}，")
+            append("最小值=${fmtBd(minBd)}，")
+            append("最大值=${fmtBd(maxBd)}，")
+            append("极差=${fmtBd(rangeBd)}，")
+            append("方差=${fmtBd(varianceBd)}，")
+            append("标准差=$stdDevStr")
         }
     }
 
@@ -248,18 +270,18 @@ object DeterministicToolRegistry {
         }
 
         private fun parseTerm(): Double {
-            var left = parsePower()
+            var left = parseUnary()
             while (true) {
                 skipSpaces()
                 when {
-                    match('*') -> left *= parsePower()
+                    match('*') -> left *= parseUnary()
                     match('/') -> {
-                        val right = parsePower()
+                        val right = parseUnary()
                         require(right != 0.0) { "除数不能为 0。" }
                         left /= right
                     }
                     match('%') -> {
-                        val right = parsePower()
+                        val right = parseUnary()
                         require(right != 0.0) { "取余除数不能为 0。" }
                         left %= right
                     }
@@ -268,19 +290,19 @@ object DeterministicToolRegistry {
             }
         }
 
-        private fun parsePower(): Double {
-            val base = parseUnary()
-            skipSpaces()
-            return if (match('^')) base.pow(parsePower()) else base
-        }
-
         private fun parseUnary(): Double {
             skipSpaces()
             return when {
                 match('+') -> parseUnary()
                 match('-') -> -parseUnary()
-                else -> parsePrimary()
+                else -> parsePower()
             }
+        }
+
+        private fun parsePower(): Double {
+            val base = parsePrimary()
+            skipSpaces()
+            return if (match('^')) base.pow(parseUnary()) else base
         }
 
         private fun parsePrimary(): Double {
@@ -310,11 +332,26 @@ object DeterministicToolRegistry {
                 skipSpaces()
                 require(match(')')) { "函数 $ident 缺少右括号。" }
                 return when (ident) {
-                    "sqrt" -> sqrt(arg1)
-                    "abs" -> abs(arg1)
-                    "round" -> round(arg1)
-                    "sin" -> sin(arg1)
-                    "cos" -> cos(arg1)
+                    "sqrt" -> {
+                        require(arg2 == null) { "sqrt 仅接受 1 个参数。" }
+                        sqrt(arg1)
+                    }
+                    "abs" -> {
+                        require(arg2 == null) { "abs 仅接受 1 个参数。" }
+                        abs(arg1)
+                    }
+                    "round" -> {
+                        require(arg2 == null) { "round 仅接受 1 个参数。" }
+                        round(arg1)
+                    }
+                    "sin" -> {
+                        require(arg2 == null) { "sin 仅接受 1 个参数。" }
+                        sin(arg1)
+                    }
+                    "cos" -> {
+                        require(arg2 == null) { "cos 仅接受 1 个参数。" }
+                        cos(arg1)
+                    }
                     "pow" -> arg1.pow(arg2 ?: throw IllegalArgumentException("pow 需要两个参数"))
                     else -> throw IllegalArgumentException("不允许调用函数：$ident")
                 }

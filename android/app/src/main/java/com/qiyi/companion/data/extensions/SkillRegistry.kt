@@ -67,6 +67,11 @@ class SkillRegistry(
             }
         }
 
+        val effectiveSource = if (existing?.source == "builtin" && source != "builtin") {
+            source
+        } else {
+            existing?.source ?: source
+        }
         val now = System.currentTimeMillis()
         val entity = AgentSkillEntity(
             id = existing?.id ?: UUID.randomUUID().toString(),
@@ -76,7 +81,7 @@ class SkillRegistry(
             instructions = cleanInst,
             tagsJson = SkillMarkdownCodec.encodeStringList(tags),
             allowedToolsJson = SkillMarkdownCodec.encodeStringList(allowedTools),
-            source = existing?.source ?: source,
+            source = effectiveSource,
             enabled = enabled,
             createdAt = existing?.createdAt ?: now,
             updatedAt = now
@@ -96,7 +101,7 @@ class SkillRegistry(
                 instructions = parsed.instructions,
                 tags = parsed.tags,
                 allowedTools = parsed.allowedTools,
-                source = existing?.source ?: source,
+                source = source,
                 enabled = existing?.enabled ?: true
             )
         }

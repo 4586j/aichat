@@ -115,6 +115,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.io.File
@@ -2688,9 +2689,15 @@ class QiYiRepository(
             if (hits.isEmpty()) "本地知识库未检索到相关内容。" else hits.joinToString("\n\n") { "《${it.chunk.documentTitle}》：${it.chunk.content}" }
         }
         val bgWeb = cfg.webSearchProvider != "disabled" && webSearchEngine != null
+        val bgReadOnlyMemoryTools = setOf("memory_search", "conversation_search")
         val bgToolsDef = buildJsonArray {
             if (bgWeb) WebSearchEngine.toolDefinitions().forEach { add(it) }
-            if (agentMemoryTools != null) AgentMemoryAndHistoryTools.toolDefinitions().forEach { add(it) }
+            if (agentMemoryTools != null) {
+                AgentMemoryAndHistoryTools.toolDefinitions().forEach { def ->
+                    val fnName = runCatching { def.jsonObject["function"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull }.getOrNull()
+                    if (fnName in bgReadOnlyMemoryTools) add(def)
+                }
+            }
             if (codeSandboxEngine != null) add(CodeSandboxEngine.toolDefinition())
         }
         client.streamChatWithTools(
@@ -2713,7 +2720,7 @@ class QiYiRepository(
                         args["url"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                         args["max_chars"]?.jsonPrimitive?.intOrNull ?: 12_000
                     )
-                    agentMemoryTools != null && agentMemoryTools.handlesTool(clean) ->
+                    agentMemoryTools != null && clean in bgReadOnlyMemoryTools ->
                         agentMemoryTools.execute(clean, args, persona.id, "scheduled_${task.id}")
                     clean == CodeSandboxEngine.TOOL_NAME && codeSandboxEngine != null ->
                         codeSandboxEngine.eval(
@@ -2975,19 +2982,22 @@ class QiYiRepository(
             payload.personas.forEach { db.personaDao().upsert(it) }
             payload.conversations.forEach { db.conversationDao().upsert(it) }
 
-            val oldToNewMessageIds = HashMap<Long, Long>()
+            val oldToNewByConv = HashMap<String, MutableMap<Long, Long>>()
             val groupedMessages = payload.messages.groupBy { it.conversationId }
             groupedMessages.forEach { (convId, msgs) ->
+                val convMap = oldToNewByConv.getOrPut(convId) { HashMap() }
                 db.messageDao().deleteByConversation(convId)
                 for (msg in msgs.sortedBy { it.id }) {
                     val newId = db.messageDao().insert(msg.copy(id = 0L))
                     if (msg.id > 0L) {
-                        oldToNewMessageIds[msg.id] = newId
+                        convMap[msg.id] = newId
                     }
                 }
             }
             payload.conversations.forEach { conv ->
-                val remapped = BackupCodec.remapConversationMessageReferences(conv, oldToNewMessageIds)
+                val convIds = oldToNewByConv[conv.id].orEmpty()
+                val parentIds = conv.parentConversationId?.let { oldToNewByConv[it] } ?: convIds
+                val remapped = BackupCodec.remapConversationMessageReferences(conv, convIds, parentIds)
                 if (remapped != conv) {
                     db.conversationDao().upsert(remapped)
                 }
@@ -3203,8 +3213,8 @@ class QiYiRepository(
                         .ifEmpty { "attachment.txt" }
                         .take(80)
                     val cleanBody = raw.trim()
-                        .replace(Regex("</user_attachment>", RegexOption.IGNORE_CASE), "[/user_attachment]")
-                        .replace(Regex("<user_attachment", RegexOption.IGNORE_CASE), "[user_attachment")
+                        .replace(Regex("</user_attachment\\b[^>]*>", RegexOption.IGNORE_CASE), "[/user_attachment]")
+                        .replace(Regex("<user_attachment\\b", RegexOption.IGNORE_CASE), "[user_attachment")
                         .take(16000)
                     if (cleanBody.isNotEmpty()) {
                         append("\n\n<user_attachment name=\"").append(cleanName).append("\">\n")

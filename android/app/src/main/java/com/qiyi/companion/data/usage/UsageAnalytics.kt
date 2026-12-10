@@ -117,12 +117,14 @@ object UsageAnalytics {
         customOutputPer1M: Double = 0.0
     ): Pair<Double, Double> {
         val (inPrice, outPrice) = resolvePricingPer1M(model, customInputPer1M, customOutputPer1M)
-        val cached = cachedPromptTokens.coerceIn(0L, promptTokens.coerceAtLeast(0L))
-        val uncached = (promptTokens - cached).coerceAtLeast(0L)
+        val safePrompt = promptTokens.coerceAtLeast(0L)
+        val safeComp = completionTokens.coerceAtLeast(0L)
+        val cached = cachedPromptTokens.coerceIn(0L, safePrompt)
+        val uncached = (safePrompt - cached).coerceAtLeast(0L)
         // Cached prompt tokens typically cost ~10% of normal input tokens
-        val cost = (uncached * inPrice + cached * inPrice * 0.1 + completionTokens * outPrice) / 1_000_000.0
+        val cost = (uncached * inPrice + cached * inPrice * 0.1 + safeComp * outPrice) / 1_000_000.0
         val savings = (cached * inPrice * 0.9) / 1_000_000.0
-        return cost to savings
+        return cost.coerceAtLeast(0.0) to savings.coerceAtLeast(0.0)
     }
 
     fun aggregate(
@@ -183,13 +185,13 @@ object UsageAnalytics {
             }
             .sortedByDescending { it.totalTokens }
 
-        // Build daily trend buckets across the selected window (7 points for 24h/7d, up to 14 points for 30d/90d)
+        // Build daily trend buckets covering the full selected window (7 points for 24h/7d, 15 points for 30d/90d)
         val today = Instant.ofEpochMilli(nowMs).atZone(zoneId).toLocalDate()
         val bucketDays = when (range) {
             UsageTimeRange.DAY_1 -> 7
             UsageTimeRange.DAY_7 -> 7
-            UsageTimeRange.DAY_30 -> 14
-            UsageTimeRange.DAY_90 -> 14
+            UsageTimeRange.DAY_30 -> 15
+            UsageTimeRange.DAY_90 -> 15
         }
         val dayStep = when (range) {
             UsageTimeRange.DAY_1, UsageTimeRange.DAY_7 -> 1

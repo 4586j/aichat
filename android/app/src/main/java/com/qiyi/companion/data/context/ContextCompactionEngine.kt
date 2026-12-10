@@ -192,13 +192,12 @@ object ContextCompactionEngine {
             }
 
             val preview = content
-                .replace(Regex("<untrusted_[^>]+>"), "")
-                .replace(Regex("</untrusted_[^>]+>"), "")
+                .replace(Regex("</?untrusted_[^>]+>", RegexOption.IGNORE_CASE), "")
                 .replace(Regex("\\s+"), " ")
                 .trim()
                 .take(140)
             val label = if (fnName.isNotBlank()) fnName else "工具"
-            val maskedText = "[早期工具输出已微压缩：$label，原长 ${content.length} 字；摘要：$preview…（如需完整原文可再次调用该工具）]"
+            val maskedText = "[早期工具输出已微压缩：$label，原长 ${content.length} 字；不可信摘要：<untrusted_tool_preview>$preview…</untrusted_tool_preview>（如需完整原文可再次调用该工具）]"
             maskedCount++
             buildJsonObject {
                 msg.forEach { (k, v) ->
@@ -219,11 +218,15 @@ object ContextCompactionEngine {
         maxWindow: Int = MAX_ACTIVE_HISTORY_MESSAGES,
         stepDrop: Int = CACHE_STEP_DROP_MESSAGES
     ): List<MessageEntity> {
-        if (uncompacted.size <= maxWindow) return uncompacted
+        val safeMax = maxWindow.coerceAtLeast(1)
+        if (uncompacted.size <= safeMax) return uncompacted
         val safeStep = stepDrop.coerceAtLeast(2)
-        val overflow = uncompacted.size - maxWindow
+        val overflow = uncompacted.size - safeMax
         val batchesToDrop = ((overflow - 1) / safeStep) + 1
-        val dropCount = (batchesToDrop * safeStep).coerceAtMost((uncompacted.size - 4).coerceAtLeast(0))
+        val minKeep = minOf(4, safeMax)
+        val dropCount = (batchesToDrop * safeStep)
+            .coerceAtLeast(overflow)
+            .coerceAtMost((uncompacted.size - minKeep).coerceAtLeast(0))
         return uncompacted.drop(dropCount)
     }
 
@@ -318,10 +321,11 @@ object ContextCompactionEngine {
         currentCompactedUpToId: Long,
         keepRecentCount: Int = 4
     ): CompactionPlan? {
+        val sorted = allMessages.sortedBy { it.id }
         val active = if (currentCompactedUpToId > 0L) {
-            allMessages.filter { it.id > currentCompactedUpToId }
+            sorted.filter { it.id > currentCompactedUpToId }
         } else {
-            allMessages
+            sorted
         }
         if (active.size < 4) return null
 
@@ -329,12 +333,14 @@ object ContextCompactionEngine {
         val toCompact = active.dropLast(safeKeep)
         val kept = active.takeLast(safeKeep)
         if (toCompact.isEmpty()) return null
+        val newWatermark = toCompact.last().id
+        if (newWatermark <= currentCompactedUpToId) return null
 
         val tokensBefore = toCompact.sumOf { UsageAnalytics.estimateTextTokens(it.content) + 6 }
         return CompactionPlan(
             messagesToCompact = toCompact,
             keptRecentMessages = kept,
-            newCompactedUpToMessageId = toCompact.last().id,
+            newCompactedUpToMessageId = newWatermark,
             tokensBeforeCompact = tokensBefore
         )
     }

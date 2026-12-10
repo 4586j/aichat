@@ -122,7 +122,7 @@ class SshCommandHistoryStore(context: Context) {
         private const val MAX_RECORDS = 300
 
         private val SECRET_KV_REGEX = Regex(
-            """(?i)\b(password|passwd|pwd|token|api[_-]?key|secret|auth)\s*([=:]|\s+)\s*(['"]?)([^\s'"]{3,})\3"""
+            """(?i)(?<![A-Za-z0-9])([A-Za-z0-9_]*?(?:password|passwd|pwd|token|api[_-]?key|secret|auth))\s*([=:]|\s+)\s*(['"]?)([^\s'"]{3,})\3"""
         )
         private val BEARER_REGEX = Regex("""(?i)\bBearer\s+[A-Za-z0-9._\-]{8,}""")
         private val MYSQL_PWD_REGEX = Regex("""(?i)(mysql|mysqldump)\b([^\n]*?)\s-p([^\s]+)""")

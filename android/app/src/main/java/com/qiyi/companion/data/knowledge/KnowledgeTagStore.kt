@@ -105,7 +105,9 @@ class KnowledgeTagStore(private val storeFile: File? = null) {
     }
 
     companion object {
+        private val WHITESPACE_REGEX = Regex("""\s+""")
+
         fun normalizeTag(raw: String): String =
-            raw.trim().removePrefix("#").replace(Regex("""\s+"""), "").take(16)
+            raw.trim().trimStart('#').replace(WHITESPACE_REGEX, "").take(16)
     }
 }

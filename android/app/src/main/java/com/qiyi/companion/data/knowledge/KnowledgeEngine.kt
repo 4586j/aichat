@@ -143,7 +143,8 @@ object KnowledgeEngine {
 
         fun sectionPrefix(path: String): String {
             if (path.isBlank()) return ""
-            return "[章节: ${path.take(80)}]\n"
+            val maxPathLen = (safeMax / 3).coerceIn(16, 80)
+            return "[章节: ${path.take(maxPathLen)}]\n"
         }
 
         for (block in blocks) {
@@ -506,8 +507,9 @@ object KnowledgeEngine {
         var isFirst = true
 
         while (start < text.length) {
-            val prefix = if (isFirst) firstPrefix else contPrefix
-            val budget = (maxChunkChars - prefix.length).coerceAtLeast(80)
+            val rawPrefix = if (isFirst) firstPrefix else contPrefix
+            val prefix = if (rawPrefix.length <= maxChunkChars - 24) rawPrefix else rawPrefix.take((maxChunkChars - 24).coerceAtLeast(0))
+            val budget = (maxChunkChars - prefix.length).coerceAtLeast(24)
             val hardEnd = (start + budget).coerceAtMost(text.length)
 
             val end = if (hardEnd >= text.length) {
@@ -634,7 +636,7 @@ object KnowledgeEngine {
         if (cleanQuery.isEmpty() || chunks.isEmpty()) return emptyList()
         val queryTokens = tokenize(cleanQuery).distinct()
 
-        val lexicalRanked: List<KnowledgeHit> = if (queryTokens.isEmpty()) {
+        val lexicalRanked: List<Pair<Int, KnowledgeHit>> = if (queryTokens.isEmpty()) {
             emptyList()
         } else {
             val docFreq = HashMap<String, Int>()
@@ -660,36 +662,37 @@ object KnowledgeEngine {
                     val idf = ln((totalDocs + 1.0) / (df + 0.5)) + 1.0
                     score += (1.0 + ln(tf.toDouble())) * idf
                 }
-                if (chunk.content.lowercase().contains(lowerQuery) || chunk.documentTitle.lowercase().contains(lowerQuery)) {
+                if (chunk.content.contains(lowerQuery, ignoreCase = true) || chunk.documentTitle.contains(lowerQuery, ignoreCase = true)) {
                     score += 4.0
                 }
-                if (score > 0.0) KnowledgeHit(chunk, score) else null
-            }.sortedByDescending { it.score }
+                if (score > 0.0) idx to KnowledgeHit(chunk, score) else null
+            }.sortedByDescending { it.second.score }
         }
 
         if (queryEmbedding.isNullOrEmpty()) {
-            return lexicalRanked.take(topK)
+            return lexicalRanked.take(topK).map { it.second }
         }
 
-        val vectorRanked = chunks.mapNotNull { chunk ->
-            val vec = decodeEmbedding(chunk.embeddingJson) ?: return@mapNotNull null
+        val vectorRanked = chunks.mapIndexedNotNull { idx, chunk ->
+            val vec = decodeEmbedding(chunk.embeddingJson) ?: return@mapIndexedNotNull null
             val sim = cosineSimilarity(queryEmbedding, vec)
-            if (sim > 0.25) KnowledgeHit(chunk, sim) else null
-        }.sortedByDescending { it.score }
+            if (sim > 0.25) idx to KnowledgeHit(chunk, sim) else null
+        }.sortedByDescending { it.second.score }
 
-        if (vectorRanked.isEmpty()) return lexicalRanked.take(topK)
+        if (vectorRanked.isEmpty()) return lexicalRanked.take(topK).map { it.second }
 
         val rrfK = 60.0
-        val fused = HashMap<Long, Pair<KnowledgeChunkEntity, Double>>()
-        lexicalRanked.forEachIndexed { rank, hit ->
+        // Key by chunk list index rather than chunk.id so unsaved chunks (id == 0L) never collide.
+        val fused = HashMap<Int, Pair<KnowledgeChunkEntity, Double>>()
+        lexicalRanked.forEachIndexed { rank, (chunkIdx, hit) ->
             val add = 1.0 / (rrfK + rank + 1)
-            val prev = fused[hit.chunk.id]?.second ?: 0.0
-            fused[hit.chunk.id] = hit.chunk to (prev + add)
+            val prev = fused[chunkIdx]?.second ?: 0.0
+            fused[chunkIdx] = hit.chunk to (prev + add)
         }
-        vectorRanked.forEachIndexed { rank, hit ->
+        vectorRanked.forEachIndexed { rank, (chunkIdx, hit) ->
             val add = 1.0 / (rrfK + rank + 1)
-            val prev = fused[hit.chunk.id]?.second ?: 0.0
-            fused[hit.chunk.id] = hit.chunk to (prev + add)
+            val prev = fused[chunkIdx]?.second ?: 0.0
+            fused[chunkIdx] = hit.chunk to (prev + add)
         }
         return fused.values
             .map { (chunk, score) -> KnowledgeHit(chunk, score) }

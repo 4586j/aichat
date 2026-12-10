@@ -1,5 +1,6 @@
 package com.qiyi.companion.data.knowledge
 
+import com.qiyi.companion.data.network.OpenAiClient
 import com.qiyi.companion.data.network.awaitResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -10,6 +11,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
 import java.io.Reader
+import java.net.InetAddress
 import java.net.URI
 import java.util.concurrent.TimeUnit
 
@@ -30,14 +32,57 @@ class WebClipper(
         .followRedirects(true)
         .build()
 ) {
-    suspend fun clipUrl(rawUrl: String): ClippedWebPage = withContext(Dispatchers.IO) {
-        val cleanUrl = rawUrl.trim()
-        val uri = runCatching { URI(cleanUrl) }.getOrNull()
-            ?: throw IllegalArgumentException("网址格式无效，请以 http:// 或 https:// 开头。")
-        val scheme = uri.scheme?.lowercase()
-        require(scheme == "http" || scheme == "https") { "仅支持 http:// 或 https:// 网页剪藏。" }
-        require(!uri.host.isNullOrBlank()) { "网址缺少有效主机名。" }
+    suspend fun clipUrl(rawUrl: String, blockPrivateHosts: Boolean = false): ClippedWebPage = withContext(Dispatchers.IO) {
+        val cleanUrl = validateClipUrl(rawUrl, blockPrivateHosts)
+        if (!blockPrivateHosts) {
+            return@withContext executeClipRequest(httpClient, cleanUrl)
+        }
 
+        val noRedirectClient = if (httpClient.followRedirects || httpClient.followSslRedirects) {
+            httpClient.newBuilder().followRedirects(false).followSslRedirects(false).build()
+        } else {
+            httpClient
+        }
+        var currentUrl = cleanUrl
+        for (hop in 0..5) {
+            validateClipUrl(currentUrl, blockPrivateHosts = true, resolveDns = true)
+            val req = Request.Builder()
+                .url(currentUrl)
+                .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 QiYiWebClipper/1.0")
+                .header("Accept", "text/html, text/plain, application/xhtml+xml")
+                .get()
+                .build()
+
+            val call = noRedirectClient.newCall(req)
+            val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { runCatching { call.cancel() } }
+            try {
+                call.awaitResponse().use { resp ->
+                    if (resp.isRedirect) {
+                        val location = resp.header("Location")?.trim().orEmpty()
+                        require(location.isNotEmpty() && hop < 5) { "网页重定向异常或次数过多，已安全中止。" }
+                        currentUrl = runCatching { URI(currentUrl).resolve(location).toString() }
+                            .getOrElse { throw IllegalArgumentException("重定向目标地址无效。") }
+                        return@use
+                    }
+                    if (!resp.isSuccessful) {
+                        throw IllegalStateException("抓取网页失败（HTTP ${resp.code}）。")
+                    }
+                    val rawBody = resp.body?.charStream()?.use { reader ->
+                        readBoundedBody(reader, MAX_BODY_CHARS)
+                    }.orEmpty()
+                    return@withContext extractReadableContent(currentUrl, rawBody)
+                }
+            } catch (err: IOException) {
+                if (call.isCanceled()) throw CancellationException("网页剪藏已取消", err)
+                throw err
+            } finally {
+                cancelHandle.dispose()
+            }
+        }
+        throw IllegalStateException("网页重定向次数过多，已安全中止。")
+    }
+
+    private suspend fun executeClipRequest(client: OkHttpClient, cleanUrl: String): ClippedWebPage {
         val req = Request.Builder()
             .url(cleanUrl)
             .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 QiYiWebClipper/1.0")
@@ -45,7 +90,7 @@ class WebClipper(
             .get()
             .build()
 
-        val call = httpClient.newCall(req)
+        val call = client.newCall(req)
         val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { runCatching { call.cancel() } }
         try {
             call.awaitResponse().use { resp ->
@@ -55,7 +100,7 @@ class WebClipper(
                 val rawBody = resp.body?.charStream()?.use { reader ->
                     readBoundedBody(reader, MAX_BODY_CHARS)
                 }.orEmpty()
-                extractReadableContent(cleanUrl, rawBody)
+                return extractReadableContent(cleanUrl, rawBody)
             }
         } catch (err: IOException) {
             if (call.isCanceled()) throw CancellationException("网页剪藏已取消", err)
@@ -67,6 +112,36 @@ class WebClipper(
 
     companion object {
         const val MAX_BODY_CHARS = 500_000
+
+        fun validateClipUrl(rawUrl: String, blockPrivateHosts: Boolean, resolveDns: Boolean = false): String {
+            val cleanUrl = rawUrl.trim()
+            val uri = runCatching { URI(cleanUrl) }.getOrNull()
+                ?: throw IllegalArgumentException("网址格式无效，请以 http:// 或 https:// 开头。")
+            val scheme = uri.scheme?.lowercase()
+            require(scheme == "http" || scheme == "https") { "仅支持 http:// 或 https:// 网页剪藏。" }
+            val host = uri.host?.trim().orEmpty()
+            require(host.isNotEmpty()) { "网址缺少有效主机名。" }
+            if (blockPrivateHosts) {
+                require(!OpenAiClient.isPrivateOrLocalHost(host)) {
+                    "安全阻断：AI 网页抓取禁止访问本机回环或局域网内网地址（$host）。"
+                }
+                if (resolveDns) {
+                    val resolved = runCatching { InetAddress.getAllByName(host) }.getOrNull()
+                    if (resolved != null && resolved.any { addr ->
+                            addr.isLoopbackAddress ||
+                                addr.isAnyLocalAddress ||
+                                addr.isSiteLocalAddress ||
+                                addr.isLinkLocalAddress ||
+                                addr.isMulticastAddress ||
+                                OpenAiClient.isPrivateOrLocalHost(addr.hostAddress.orEmpty())
+                        }
+                    ) {
+                        throw IllegalArgumentException("安全阻断：目标域名「$host」解析指向本机或内网私有地址。")
+                    }
+                }
+            }
+            return cleanUrl
+        }
         private val TITLE_REGEX = Regex("""<title[^>]*>([\s\S]*?)</title>""", RegexOption.IGNORE_CASE)
         private val STRIP_BLOCKS_REGEX = Regex(
             """<(script|style|noscript|svg|nav|footer|header|aside|iframe)[^>]*>[\s\S]*?</\1>""",

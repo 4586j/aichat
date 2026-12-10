@@ -164,6 +164,7 @@ object QiYiPackCodec {
                 count++
                 require(count <= MAX_PACK_ENTRIES) { "扩展包条目数量超出安全上限（$MAX_PACK_ENTRIES）。" }
                 val path = entry.name.replace('\\', '/').trimStart('/')
+                val buf = ByteArray(4096)
                 if (!entry.isDirectory && !path.contains("..") && (
                         path.endsWith(".json", true) ||
                             path.endsWith(".md", true) ||
@@ -172,7 +173,6 @@ object QiYiPackCodec {
                         )
                 ) {
                     val out = ByteArrayOutputStream()
-                    val buf = ByteArray(4096)
                     while (true) {
                         val n = zis.read(buf)
                         if (n <= 0) break
@@ -181,6 +181,13 @@ object QiYiPackCodec {
                         out.write(buf, 0, n)
                     }
                     files[path] = out.toString(Charsets.UTF_8.name())
+                } else if (!entry.isDirectory) {
+                    while (true) {
+                        val n = zis.read(buf)
+                        if (n <= 0) break
+                        totalBytes += n
+                        require(totalBytes <= MAX_PACK_BYTES) { "扩展包解压体积超出 8MB 安全限制。" }
+                    }
                 }
                 zis.closeEntry()
             }
@@ -214,16 +221,17 @@ object QiYiPackCodec {
         val miniAppFolders = files.keys
             .filter { it.startsWith("miniapps/", true) }
             .mapNotNull { path ->
-                val sub = path.removePrefix("miniapps/")
+                val sub = path.substring("miniapps/".length)
                 val folder = sub.substringBefore('/')
                 folder.takeIf { it.isNotEmpty() && sub.contains('/') }
             }
             .distinct()
             .sorted()
 
+        val filesByLowerKey = files.entries.associate { it.key.lowercase() to it.value }
         val miniApps = miniAppFolders.mapNotNull { folder ->
-            val html = files["miniapps/$folder/index.html"] ?: return@mapNotNull null
-            val meta = files["miniapps/$folder/meta.json"]?.let {
+            val html = filesByLowerKey["miniapps/${folder.lowercase()}/index.html"] ?: return@mapNotNull null
+            val meta = filesByLowerKey["miniapps/${folder.lowercase()}/meta.json"]?.let {
                 runCatching { json.decodeFromString(PackedMiniAppMeta.serializer(), it) }.getOrNull()
             } ?: PackedMiniAppMeta(slug = folder, name = folder)
             meta to html

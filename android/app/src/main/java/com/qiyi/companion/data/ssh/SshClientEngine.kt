@@ -2,8 +2,11 @@ package com.qiyi.companion.data.ssh
 
 import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.ChannelSftp
+import com.jcraft.jsch.HostKey
+import com.jcraft.jsch.HostKeyRepository
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
+import com.jcraft.jsch.UserInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
@@ -243,42 +246,65 @@ class SshClientEngine(
             session.setPassword(pwd)
         }
 
+        val pinned = profile.trustedFingerprint.trim()
+        var observedFingerprint = ""
+        var mismatchFingerprint: String? = null
+        jsch.hostKeyRepository = object : HostKeyRepository {
+            override fun check(host: String, key: ByteArray): Int {
+                if (key.isEmpty()) return HostKeyRepository.CHANGED
+                val fp = runCatching { computeSha256Fingerprint(key) }.getOrDefault("")
+                if (fp.isBlank()) return HostKeyRepository.CHANGED
+                observedFingerprint = fp
+                return when {
+                    pinned.isEmpty() -> HostKeyRepository.OK
+                    pinned == fp -> HostKeyRepository.OK
+                    else -> {
+                        mismatchFingerprint = fp
+                        HostKeyRepository.CHANGED
+                    }
+                }
+            }
+            override fun add(hostkey: HostKey?, ui: UserInfo?) = Unit
+            override fun remove(host: String?, type: String?) = Unit
+            override fun remove(host: String?, type: String?, key: ByteArray?) = Unit
+            override fun getKnownHostsRepositoryID(): String = "qiyi-tofu"
+            override fun getHostKey(): Array<HostKey> = emptyArray()
+            override fun getHostKey(host: String?, type: String?): Array<HostKey> = emptyArray()
+        }
+
         val config = Properties().apply {
-            // We perform explicit TOFU SHA-256 fingerprint verification right after handshake
-            put("StrictHostKeyChecking", "no")
+            // Enforce TOFU SHA-256 fingerprint verification during KEX BEFORE sending credentials
+            put("StrictHostKeyChecking", "yes")
             put("PreferredAuthentications", if (profile.authType == "key") "publickey,keyboard-interactive,password" else "password,keyboard-interactive,publickey")
             put("MaxAuthTries", "3")
         }
         session.setConfig(config)
         session.timeout = 25_000
-        session.connect(connectTimeoutMs)
-
-        // TOFU SHA-256 Host Key Pinning
-        val hostKeyB64 = session.hostKey?.key
-        val fingerprint = if (!hostKeyB64.isNullOrBlank()) {
-            runCatching { computeSha256Fingerprint(Base64.getDecoder().decode(hostKeyB64)) }.getOrDefault("")
-        } else ""
-        var fpNote = ""
-        if (fingerprint.isNotBlank()) {
-            val pinned = profile.trustedFingerprint.trim()
-            when {
-                pinned.isEmpty() -> {
-                    hostStore.updateTrustedFingerprint(profile.id, fingerprint)
-                    fpNote = "首次连接已自动记录主机指纹（TOFU）：$fingerprint"
-                }
-                pinned != fingerprint -> {
-                    session.disconnect()
-                    throw SecurityException(
-                        "安全拦截：主机「${profile.alias}」的 SSH 指纹发生变化！\n" +
-                            "已信任：$pinned\n" +
-                            "当前值：$fingerprint\n" +
-                            "若服务器确系重装系统，请前往「远驿 SSH」编辑该主机并点击「重置指纹」后重试。"
-                    )
-                }
-                else -> {
-                    hostStore.markConnected(profile.id)
-                }
+        try {
+            session.connect(connectTimeoutMs)
+        } catch (err: Exception) {
+            val badFp = mismatchFingerprint
+            if (badFp != null) {
+                throw SecurityException(
+                    "安全拦截：主机「${profile.alias}」的 SSH 指纹发生变化（已在认证前阻断连接）！\n" +
+                        "已信任：$pinned\n" +
+                        "当前值：$badFp\n" +
+                        "若服务器确系重装系统，请前往「远驿 SSH」编辑该主机并点击「重置指纹」后重试。"
+                )
             }
+            throw err
+        }
+
+        if (observedFingerprint.isBlank()) {
+            session.disconnect()
+            throw SecurityException("安全拦截：未能验证主机「${profile.alias}」的 SSH 公钥指纹，已拒绝连接。")
+        }
+
+        val fingerprint = observedFingerprint
+        var fpNote = ""
+        if (pinned.isEmpty()) {
+            hostStore.updateTrustedFingerprint(profile.id, fingerprint)
+            fpNote = "首次连接已自动记录主机指纹（TOFU）：$fingerprint"
         } else {
             hostStore.markConnected(profile.id)
         }
@@ -347,14 +373,15 @@ class SshClientEngine(
             Regex("""\bdd\s+if=""", RegexOption.IGNORE_CASE),
             Regex("""\b(shutdown|reboot|poweroff|halt)\b""", RegexOption.IGNORE_CASE),
             Regex("""\binit\s+[06]\b"""),
-            Regex("""\bchmod\s+-R\s+777\b"""),
+            Regex("""\brm\s+(?=[^;&|\n]*(?:-[a-zA-Z]*r|--recursive))(?=[^;&|\n]*(?:-[a-zA-Z]*f|--force))[^;&|\n]*\s+/(?:\*|\s|$)"""),
+            Regex("""\bchmod\s+-R\s+0?777\b"""),
             Regex("""\biptables\s+-F\b""", RegexOption.IGNORE_CASE),
             Regex("""\bufw\s+disable\b""", RegexOption.IGNORE_CASE),
             Regex("""\b(drop\s+database|drop\s+table|truncate\s+table)\b""", RegexOption.IGNORE_CASE),
             Regex("""(?::\(\)\s*\{|>\s*/dev/sd[a-z])""")
         )
 
-        private val SHELL_CHAIN_OR_REDIRECT = Regex("""[;&`]|\$\(|>>?|\n""")
+        private val SHELL_CHAIN_OR_REDIRECT = Regex("""[;&`]|\$\(|<\(|>\(|\|\||>>?|\r|\n""")
 
         private val SAFE_SINGLE_COMMANDS = setOf(
             "ls", "ll", "pwd", "whoami", "id", "hostname", "uname", "uptime", "date",
@@ -364,7 +391,7 @@ class SshClientEngine(
         )
 
         private val SAFE_PIPE_FILTERS = setOf(
-            "head", "tail", "grep", "egrep", "fgrep", "wc", "sort", "uniq", "cut", "tr", "awk", "nl"
+            "head", "tail", "grep", "egrep", "fgrep", "wc", "sort", "uniq", "cut", "tr", "nl"
         )
 
         private val SAFE_TWO_WORD_PREFIXES = setOf(
@@ -373,6 +400,43 @@ class SshClientEngine(
             "git status", "git log", "git branch", "git diff", "git show", "git remote",
             "kubectl get", "kubectl describe", "kubectl logs", "nginx -t"
         )
+
+        private val FIND_MUTATING_FLAGS = setOf(
+            "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"
+        )
+
+        private val IP_MUTATING_WORDS = setOf(
+            "set", "add", "del", "delete", "change", "replace", "flush", "down", "up", "append"
+        )
+
+        private fun hasMutatingArgs(cmd0: String, tokens: List<String>): Boolean {
+            val rest = tokens.drop(1).map { it.lowercase(Locale.US) }
+            return when (cmd0) {
+                "sort" -> rest.any { it == "-o" || it.startsWith("-o") && it.length > 2 || it == "--output" || it.startsWith("--output=") }
+                "date" -> rest.any { it == "-s" || it.startsWith("--set") }
+                "journalctl" -> rest.any { it.startsWith("--vacuum") || it == "--rotate" || it == "--flush" }
+                "ip" -> {
+                    val sub = rest.firstOrNull { !it.startsWith("-") }.orEmpty()
+                    val allowedSubs = setOf("a", "addr", "address", "r", "route", "n", "neigh", "link", "s", "stats")
+                    sub.isEmpty() || sub !in allowedSubs || rest.any { it in IP_MUTATING_WORDS }
+                }
+                "ifconfig" -> rest.any { it in setOf("up", "down", "add", "del", "mtu", "netmask", "broadcast", "hw", "promisc", "-promisc") }
+                "find" -> rest.any { it in FIND_MUTATING_FLAGS }
+                "git" -> {
+                    val sub = rest.firstOrNull().orEmpty()
+                    val args = rest.drop(1)
+                    when (sub) {
+                        "branch" -> args.any {
+                            it in setOf("-d", "-m", "-c", "--delete", "--move", "--copy", "--set-upstream-to", "--unset-upstream") ||
+                                (!it.startsWith("-") && args.none { a -> a in setOf("--list", "-l", "--contains", "--merged", "--no-merged") })
+                        }
+                        "remote" -> args.any { it in setOf("add", "remove", "rm", "rename", "set-url", "set-head", "prune", "update") }
+                        else -> false
+                    }
+                }
+                else -> false
+            }
+        }
 
         fun classifyCommand(command: String): Pair<SshCommandRisk, String> {
             val trimmed = command.trim()
@@ -384,31 +448,35 @@ class SshClientEngine(
                 }
             }
 
-            // Any command chaining, command substitution, or output redirection is at least SENSITIVE
+            // Any command chaining, logical OR/AND, process/command substitution, or output redirection is at least SENSITIVE
             if (SHELL_CHAIN_OR_REDIRECT.containsMatchIn(trimmed)) {
                 return SshCommandRisk.SENSITIVE to "包含复合命令、子命令替换或文件重定向"
             }
 
-            // Split by single pipe '|' and verify head + filters
-            val segments = trimmed.split('|').map { it.trim() }.filter { it.isNotEmpty() }
-            if (segments.isEmpty()) return SshCommandRisk.SENSITIVE to "无效命令"
+            // Split by single pipe '|' (reject empty segments like leading/trailing '|')
+            val rawSegments = trimmed.split('|')
+            if (rawSegments.any { it.isBlank() }) {
+                return SshCommandRisk.SENSITIVE to "包含无效管道语法"
+            }
+            val segments = rawSegments.map { it.trim() }
 
             val firstSeg = segments.first()
             val tokens = firstSeg.split(Regex("\\s+")).filter { it.isNotEmpty() }
             val cmd0 = tokens.getOrNull(0)?.lowercase(Locale.US).orEmpty()
             val cmd01 = if (tokens.size >= 2) "$cmd0 ${tokens[1].lowercase(Locale.US)}" else ""
 
-            val headIsSafe = cmd0 in SAFE_SINGLE_COMMANDS ||
+            val headAllowed = cmd0 in SAFE_SINGLE_COMMANDS ||
                 cmd01 in SAFE_TWO_WORD_PREFIXES ||
-                (cmd0 == "find" && !firstSeg.contains("-delete") && !firstSeg.contains("-exec"))
+                cmd0 == "find"
 
-            if (!headIsSafe) {
+            if (!headAllowed || hasMutatingArgs(cmd0, tokens)) {
                 return SshCommandRisk.SENSITIVE to "涉及系统变更或非常规只读指令（$cmd0）"
             }
 
             for (i in 1 until segments.size) {
-                val filterCmd = segments[i].substringBefore(' ').lowercase(Locale.US)
-                if (filterCmd !in SAFE_PIPE_FILTERS) {
+                val segTokens = segments[i].split(Regex("\\s+")).filter { it.isNotEmpty() }
+                val filterCmd = segTokens.firstOrNull()?.lowercase(Locale.US).orEmpty()
+                if (filterCmd !in SAFE_PIPE_FILTERS || hasMutatingArgs(filterCmd, segTokens)) {
                     return SshCommandRisk.SENSITIVE to "管道下游指令「$filterCmd」不在只读过滤白名单内"
                 }
             }

@@ -49,9 +49,11 @@ class SafFileWorkspaceEngine(
     suspend fun registerDirectory(treeUri: Uri, customAlias: String? = null): AuthorizedDirectoryEntity =
         withContext(Dispatchers.IO) {
             val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            var grantReadOnly = false
             runCatching {
                 appContext.contentResolver.takePersistableUriPermission(treeUri, flags)
             }.onFailure {
+                grantReadOnly = true
                 // Fallback to read-only persistable grant if provider denies write
                 runCatching {
                     appContext.contentResolver.takePersistableUriPermission(
@@ -86,7 +88,7 @@ class SafFileWorkspaceEngine(
                 alias = uniqueAlias,
                 treeUri = treeUri.toString(),
                 displayName = displayName,
-                readOnly = false
+                readOnly = grantReadOnly
             )
             db.authorizedDirectoryDao().upsert(entity)
             entity
@@ -290,7 +292,11 @@ class SafFileWorkspaceEngine(
         }
 
         val existingUri = existing?.let { DocumentsContract.buildDocumentUriUsingTree(treeUri, it.docId) }
-        val original = if (existingUri != null) readUtf8TextBounded(existingUri, 256 * 1024) else ""
+        val original = if (existingUri != null) {
+            readUtf8TextBounded(existingUri, 256 * 1024, rejectOnOverflow = true)
+        } else {
+            ""
+        }
         val updated = computePatchedContent(original, cleanMode, targetText, content)
         val diff = MobileInstructionInspector.buildUnifiedLineDiff(original, updated)
 
@@ -307,7 +313,10 @@ class SafFileWorkspaceEngine(
 
     suspend fun commitWrite(prepared: PreparedFileWrite, auditLogId: String): Pair<String, String> =
         withContext(Dispatchers.IO) {
-            val treeUri = Uri.parse(prepared.directory.treeUri)
+            val latestDir = db.authorizedDirectoryDao().getById(prepared.directory.id)
+                ?: throw IllegalStateException("授权目录「${prepared.directory.alias}」已被移除，无法写入。")
+            require(!latestDir.readOnly) { "授权目录「${latestDir.alias}」当前为只读模式，禁止写入。" }
+            val treeUri = Uri.parse(latestDir.treeUri)
             val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
             val snapshotId = UUID.randomUUID().toString()
             val opType = if (prepared.existingDocUri == null) "create" else "modify"
@@ -360,7 +369,7 @@ class SafFileWorkspaceEngine(
 
             val targetUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, existing.docId)
             val original = if (isLikelyTextFile(existing.name, existing.mimeType)) {
-                runCatching { readUtf8TextBounded(targetUri, 256 * 1024) }.getOrDefault("")
+                runCatching { readUtf8TextBounded(targetUri, 256 * 1024, rejectOnOverflow = true) }.getOrDefault("")
             } else {
                 ""
             }
@@ -369,9 +378,16 @@ class SafFileWorkspaceEngine(
 
     suspend fun commitDelete(prepared: PreparedFileDelete, auditLogId: String): Pair<String, String> =
         withContext(Dispatchers.IO) {
+            val latestDir = db.authorizedDirectoryDao().getById(prepared.directory.id)
+                ?: throw IllegalStateException("授权目录「${prepared.directory.alias}」已被移除，无法删除。")
+            require(!latestDir.readOnly) { "授权目录「${latestDir.alias}」当前为只读模式，禁止删除。" }
             val snapshotId = UUID.randomUUID().toString()
-            val backupFile = File(snapshotDir, "$snapshotId.bak")
-            backupFile.writeText(prepared.originalContent, Charsets.UTF_8)
+            var backupPath = ""
+            if (prepared.originalContent.isNotEmpty()) {
+                val backupFile = File(snapshotDir, "$snapshotId.bak")
+                backupFile.writeText(prepared.originalContent, Charsets.UTF_8)
+                backupPath = backupFile.absolutePath
+            }
 
             val deleted = DocumentsContract.deleteDocument(appContext.contentResolver, prepared.targetDocUri)
             if (!deleted) throw IllegalStateException("系统未能删除文件：${prepared.relativePath}")
@@ -384,11 +400,12 @@ class SafFileWorkspaceEngine(
                     relativePath = prepared.relativePath,
                     documentUri = prepared.targetDocUri.toString(),
                     operation = "delete",
-                    backupFilePath = backupFile.absolutePath
+                    backupFilePath = backupPath
                 )
             )
             pruneOldSnapshots()
-            "已删除文件「${prepared.directory.alias}/${prepared.relativePath}」（原内容已备份至快照，可在审计日志一键恢复）。" to snapshotId
+            val snapHint = if (backupPath.isNotEmpty()) "原内容已备份至快照，可在审计日志一键恢复" else "非纯文本或超大文件未生成内容快照"
+            "已删除文件「${prepared.directory.alias}/${prepared.relativePath}」（$snapHint）。" to snapshotId
         }
 
     suspend fun restoreSnapshot(snapshotId: String): String = withContext(Dispatchers.IO) {
@@ -396,6 +413,7 @@ class SafFileWorkspaceEngine(
             ?: throw IllegalArgumentException("未找到对应文件快照。")
         val dir = db.authorizedDirectoryDao().getById(snap.directoryId)
             ?: throw IllegalStateException("该快照所属授权目录已被移除，无法自动还原。")
+        require(!dir.readOnly) { "授权目录「${dir.alias}」当前为只读模式，禁止还原写入。" }
         val treeUri = Uri.parse(dir.treeUri)
         val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
 
@@ -409,6 +427,7 @@ class SafFileWorkspaceEngine(
                 "已撤销新建，移除了「${dir.alias}/${snap.relativePath}」。"
             }
             "modify", "delete" -> {
+                require(snap.backupFilePath.isNotBlank()) { "该文件在操作前未生成文本快照（非纯文本或超过 256KB），无法自动还原。" }
                 val backupFile = File(snap.backupFilePath)
                 require(backupFile.exists()) { "本地快照文件已过期清理，无法还原。" }
                 val originalText = backupFile.readText(Charsets.UTF_8)
@@ -553,7 +572,7 @@ class SafFileWorkspaceEngine(
         }.getOrNull()
     }
 
-    private fun readUtf8TextBounded(docUri: Uri, maxBytes: Int): String {
+    private fun readUtf8TextBounded(docUri: Uri, maxBytes: Int, rejectOnOverflow: Boolean = false): String {
         appContext.contentResolver.openInputStream(docUri)?.use { input ->
             val buf = ByteArray(maxBytes + 1)
             var total = 0
@@ -563,6 +582,9 @@ class SafFileWorkspaceEngine(
                 total += n
             }
             val truncated = total > maxBytes
+            if (truncated && rejectOnOverflow) {
+                throw IllegalArgumentException("文件超过 ${maxBytes / 1024}KB 安全编辑上限，为防止截断损坏原文件已拒绝写入。")
+            }
             val text = String(buf, 0, total.coerceAtMost(maxBytes), Charsets.UTF_8)
             return if (truncated) "$text\n...（文件超过 ${maxBytes / 1024}KB 已截断）" else text
         } ?: throw IllegalStateException("无法打开文件读取流。")

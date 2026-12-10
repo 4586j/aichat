@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -17,7 +18,7 @@ interface PersonaDao {
     @Query("SELECT * FROM personas WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): PersonaEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(persona: PersonaEntity)
 
     @Query("DELETE FROM personas WHERE id = :id")
@@ -41,7 +42,7 @@ interface ConversationDao {
     @Query("SELECT * FROM conversations WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): ConversationEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(conversation: ConversationEntity)
 
     @Query("UPDATE conversations SET title = :title, updatedAt = :updatedAt WHERE id = :id")
@@ -116,7 +117,7 @@ interface KnowledgeDao {
     @Query("DELETE FROM knowledge_chunks WHERE documentId = :documentId")
     suspend fun deleteChunksByDocument(documentId: String)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertDocument(doc: KnowledgeDocumentEntity)
 
     @Insert
@@ -359,7 +360,7 @@ interface McpServerDao {
     @Query("SELECT * FROM mcp_servers WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): McpServerEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(server: McpServerEntity)
 
     @Query("UPDATE mcp_servers SET enabled = :enabled WHERE id = :id")

@@ -62,6 +62,8 @@ class McpHttpClient(
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(35, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
 ) {
     private val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
@@ -344,7 +346,13 @@ class McpHttpClient(
                         if (payload.isEmpty()) return
                         if (eventName == "endpoint" && !endpointDeferred.isCompleted) {
                             val resolved = resolveUrl(server.endpointUrl, payload)
-                            endpointDeferred.complete(resolved)
+                            if (!isSameOrigin(server.endpointUrl, resolved)) {
+                                endpointDeferred.completeExceptionally(
+                                    SecurityException("安全阻断：MCP SSE 返回的 endpoint 跨源或发生协议降级（$resolved）。")
+                                )
+                            } else {
+                                endpointDeferred.complete(resolved)
+                            }
                         } else {
                             val obj = runCatching { json.parseToJsonElement(payload).jsonObject }.getOrNull() ?: return
                             val msgId = obj["id"]?.jsonPrimitive?.intOrNull ?: return
@@ -360,8 +368,10 @@ class McpHttpClient(
                                 line.isEmpty() -> dispatchEvent()
                                 line.startsWith("event:") -> eventName = line.removePrefix("event:").trim()
                                 line.startsWith("data:") -> {
-                                    if (dataBuf.isNotEmpty()) dataBuf.append('\n')
-                                    dataBuf.append(line.removePrefix("data:").trim())
+                                    if (dataBuf.length < MAX_SSE_EVENT_CHARS) {
+                                        if (dataBuf.isNotEmpty()) dataBuf.append('\n')
+                                        dataBuf.append(line.removePrefix("data:").trim())
+                                    }
                                 }
                             }
                         }
@@ -375,6 +385,12 @@ class McpHttpClient(
                     )
                 }
                 pending.values.forEach { it.completeExceptionally(err) }
+            } finally {
+                if (!endpointDeferred.isCompleted) {
+                    endpointDeferred.completeExceptionally(IllegalStateException("Legacy SSE 连接已关闭，未收到 endpoint 事件。"))
+                }
+                val closedErr = IllegalStateException("Legacy SSE 连接已提前关闭。")
+                pending.values.forEach { if (!it.isCompleted) it.completeExceptionally(closedErr) }
             }
         }
 
@@ -444,7 +460,13 @@ class McpHttpClient(
                     .url(postEndpoint)
                     .post(payload.toRequestBody(jsonMediaType))
                 applyAuthHeader(postReq, server, secret)
-                runCatching { httpClient.newCall(postReq.build()).awaitResponse().close() }
+                try {
+                    httpClient.newCall(postReq.build()).awaitResponse().close()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    // Best-effort notification
+                }
             }
 
             override fun close() {
@@ -490,6 +512,20 @@ class McpHttpClient(
     companion object {
         const val PROTOCOL_STREAMABLE = "2025-03-26"
         private const val MAX_TOOLS_PER_SERVER = 80
+        private const val MAX_SSE_EVENT_CHARS = 2 * 1024 * 1024
+
+        fun isSameOrigin(baseUrl: String, targetUrl: String): Boolean {
+            val base = runCatching { URI(baseUrl.trim()) }.getOrNull() ?: return false
+            val target = runCatching { URI(targetUrl.trim()) }.getOrNull() ?: return false
+            val bScheme = base.scheme?.lowercase() ?: return false
+            val tScheme = target.scheme?.lowercase() ?: return false
+            val bHost = base.host?.lowercase() ?: return false
+            val tHost = target.host?.lowercase() ?: return false
+            if (bScheme != tScheme || bHost != tHost) return false
+            fun effectivePort(u: URI, scheme: String): Int =
+                if (u.port > 0) u.port else if (scheme == "https") 443 else 80
+            return effectivePort(base, bScheme) == effectivePort(target, tScheme)
+        }
 
         fun validateEndpointUrl(raw: String): String {
             val trimmed = raw.trim().trimEnd('/')

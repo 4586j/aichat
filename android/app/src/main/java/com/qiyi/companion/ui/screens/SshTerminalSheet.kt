@@ -678,7 +678,7 @@ fun SshOpsDialog(
                                 convId = sshConvId,
                                 viewModel = viewModel,
                                 streaming = streamingMap[sshConvId],
-                                pendingApproval = pendingApprovalsMap[sshConvId],
+                                pendingApproval = pendingApprovalsMap.values.firstOrNull { it.conversationId == sshConvId },
                                 metricsSummary = metricsSummaryText,
                                 recentManualLogs = recentManualSummary,
                                 modifier = Modifier

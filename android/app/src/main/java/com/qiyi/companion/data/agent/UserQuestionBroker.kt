@@ -43,47 +43,62 @@ data class UserQuestionAnswer(
  * Enforces single-use atomic completion and conversation-scoped cancellation.
  */
 class UserQuestionBroker {
-    private val waiters = ConcurrentHashMap<String, CompletableDeferred<UserQuestionAnswer>>()
+    private data class PendingEntry(
+        val ticket: UserQuestionTicket,
+        val deferred: CompletableDeferred<UserQuestionAnswer>
+    )
+
+    private val pending = ConcurrentHashMap<String, PendingEntry>()
     private val _pendingTickets = MutableStateFlow<Map<String, UserQuestionTicket>>(emptyMap())
     val pendingTickets: StateFlow<Map<String, UserQuestionTicket>> = _pendingTickets.asStateFlow()
 
     suspend fun ask(
         ticket: UserQuestionTicket,
-        timeoutMs: Long = (ticket.expiresAt - System.currentTimeMillis()).coerceIn(5_000L, 10 * 60_000L)
+        timeoutMs: Long = (ticket.expiresAt - System.currentTimeMillis()).coerceAtMost(10 * 60_000L)
     ): UserQuestionAnswer {
+        if (System.currentTimeMillis() > ticket.expiresAt || timeoutMs <= 0L) {
+            return UserQuestionAnswer(timedOut = true)
+        }
         val deferred = CompletableDeferred<UserQuestionAnswer>()
-        waiters[ticket.ticketId] = deferred
+        val entry = PendingEntry(ticket, deferred)
+        pending[ticket.ticketId] = entry
         _pendingTickets.update { it + (ticket.ticketId to ticket) }
 
         return try {
-            withTimeoutOrNull(timeoutMs) { deferred.await() } ?: UserQuestionAnswer(timedOut = true)
+            val waited = withTimeoutOrNull(timeoutMs) { deferred.await() }
+            if (waited != null) {
+                waited
+            } else if (pending.remove(ticket.ticketId, entry)) {
+                UserQuestionAnswer(timedOut = true)
+            } else {
+                deferred.await()
+            }
         } catch (ce: CancellationException) {
             throw ce
         } finally {
-            waiters.remove(ticket.ticketId)
+            pending.remove(ticket.ticketId, entry)
             _pendingTickets.update { it - ticket.ticketId }
         }
     }
 
     fun answer(ticketId: String, answer: UserQuestionAnswer): Boolean {
-        val ticket = _pendingTickets.value[ticketId]
-        val deferred = waiters.remove(ticketId) ?: return false
+        val entry = pending.remove(ticketId) ?: return false
         _pendingTickets.update { it - ticketId }
-        if (ticket != null && System.currentTimeMillis() > ticket.expiresAt) {
-            deferred.complete(UserQuestionAnswer(timedOut = true))
+        if (System.currentTimeMillis() > entry.ticket.expiresAt) {
+            entry.deferred.complete(UserQuestionAnswer(timedOut = true))
             return false
         }
-        return deferred.complete(answer)
+        return entry.deferred.complete(answer)
     }
 
     fun cancelConversation(conversationId: String) {
-        val ids = _pendingTickets.value.values
-            .filter { it.conversationId == conversationId }
-            .map { it.ticketId }
+        val ids = pending.values
+            .filter { it.ticket.conversationId == conversationId }
+            .map { it.ticket.ticketId }
         for (id in ids) {
-            val deferred = waiters.remove(id)
+            val entry = pending.remove(id)
             _pendingTickets.update { it - id }
-            deferred?.complete(UserQuestionAnswer(cancelled = true))
+            entry?.deferred?.complete(UserQuestionAnswer(cancelled = true))
         }
     }
 

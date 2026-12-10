@@ -54,6 +54,8 @@ class CustomHttpToolEngine(
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
 ) {
     val tools: Flow<List<CustomHttpToolEntity>> = db.customHttpToolDao().observeAll()
@@ -428,7 +430,8 @@ class CustomHttpToolEngine(
                 renderTextTemplate(tool.bodyTemplate, args, jsonEscape = looksLikeJson(tool.bodyTemplate))
             }
 
-            val resolvedUrl = resolveSecrets(baseUrl, listOf(baseUrl)).first()
+            val hostCheckUrl = SecretVaultManager.sanitizeUrlForHostCheck(baseUrl)
+            val resolvedUrl = resolveSecrets(hostCheckUrl, listOf(baseUrl)).first()
             validateTargetUrl(resolvedUrl)
 
             val resolvedValues = resolveSecrets(resolvedUrl, headerMap.values.toList() + listOf(bodyWithArgs))
@@ -456,11 +459,23 @@ class CustomHttpToolEngine(
                 }
             }
 
-            val call = httpClient.newCall(reqBuilder.build())
+            // Never auto-follow redirects so secrets cannot leak to non-allowlisted or cleartext redirect hosts
+            val safeClient = if (httpClient.followRedirects || httpClient.followSslRedirects) {
+                httpClient.newBuilder().followRedirects(false).followSslRedirects(false).build()
+            } else {
+                httpClient
+            }
+            val call = safeClient.newCall(reqBuilder.build())
             val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { runCatching { call.cancel() } }
             return try {
                 call.awaitResponse().use { resp ->
-                    val raw = resp.body?.string().orEmpty()
+                    if (resp.isRedirect) {
+                        val loc = resp.header("Location").orEmpty()
+                        throw IllegalStateException("安全阻断：HTTP 工具禁止自动重定向（HTTP ${resp.code} -> ${loc.take(120)}），请填写最终目标域名。")
+                    }
+                    val raw = resp.body?.charStream()?.use { reader ->
+                        com.qiyi.companion.data.knowledge.WebClipper.readBoundedBody(reader, 1_000_000)
+                    }.orEmpty()
                     if (!resp.isSuccessful) {
                         throw IllegalStateException("HTTP ${resp.code}：${raw.take(400).ifBlank { resp.message }}")
                     }

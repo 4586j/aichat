@@ -127,7 +127,8 @@ object MusicIntentDetector {
         if (norm.isEmpty()) return tracks
         return tracks.filter { t ->
             val hay = "${t.title} ${t.artist} ${t.album}".lowercase().replace(Regex("\\s+"), "")
-            hay.contains(norm) || norm.contains(t.title.lowercase().replace(Regex("\\s+"), ""))
+            val normTitle = t.title.lowercase().replace(Regex("\\s+"), "")
+            hay.contains(norm) || (normTitle.isNotEmpty() && norm.contains(normTitle))
         }
     }
 

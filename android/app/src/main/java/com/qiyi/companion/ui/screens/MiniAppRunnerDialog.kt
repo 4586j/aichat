@@ -504,12 +504,13 @@ private class MiniAppJsBridge(
                         }.toString()
                     }
                     "ai.ask" -> {
-                        require("ai" in perms || "kv" in perms) { "当前小应用未授权调用 AI。" }
+                        require("ai" in perms) { "当前小应用未授权调用 AI。" }
                         val prompt = params["prompt"]?.jsonPrimitive?.contentOrNull.orEmpty()
                         val answer = viewModel.quickAskForMiniApp(prompt)
                         JsonPrimitive(answer).toString()
                     }
                     "kb.search" -> {
+                        require("kb" in perms) { "当前小应用未授权检索书阁知识库。" }
                         val q = params["query"]?.jsonPrimitive?.contentOrNull.orEmpty()
                         val topK = (params["topK"]?.jsonPrimitive?.intOrNull ?: 5).coerceIn(1, 10)
                         val hits = viewModel.searchKnowledgeForMiniApp(q, topK)
@@ -522,6 +523,7 @@ private class MiniAppJsBridge(
                         }).toString()
                     }
                     "tool.invoke" -> {
+                        require("tools" in perms) { "当前小应用未授权调用外部工具。" }
                         val toolName = params["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
                         val args = (params["args"] as? JsonObject) ?: JsonObject(emptyMap())
                         val res = viewModel.invokeToolForMiniApp(toolName, args)

@@ -64,6 +64,8 @@ class LanSyncEngine(
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
 
     fun getSavedPcUrl(): String = prefs.getString(KEY_PC_URL, "http://192.168.1.100:4317").orEmpty()
@@ -82,7 +84,7 @@ class LanSyncEngine(
                     return@use LanSyncProbeResult(false, "电脑端返回 HTTP ${resp.code}，请确认服务已启动。")
                 }
                 val body = resp.body?.string().orEmpty()
-                val snap = parsePcBackupJson(body)
+                val snap = parsePcBackupJsonStrict(body)
                 LanSyncProbeResult(
                     reachable = true,
                     message = "已连接电脑端栖忆！检测到书阁 ${snap.documents.size} 篇 · 记忆 ${snap.memories.size} 条 · 日记 ${snap.journals.size} 篇",
@@ -107,7 +109,7 @@ class LanSyncEngine(
             if (!resp.isSuccessful) throw IllegalStateException("拉取失败：HTTP ${resp.code}")
             resp.body?.string().orEmpty()
         }
-        val snap = parsePcBackupJson(body)
+        val snap = parsePcBackupJsonStrict(body)
 
         val existingDocTitles = db.knowledgeDao().listDocuments()
             .map { it.title.trim().lowercase() }.toMutableSet()
@@ -133,13 +135,14 @@ class LanSyncEngine(
 
         val now = System.currentTimeMillis()
         for ((content, category, importance) in snap.memories) {
-            if (content.isBlank()) continue
-            if (existingMemContents.add(content.lowercase())) {
+            val trimmedContent = content.trim().take(500)
+            if (trimmedContent.isEmpty()) continue
+            if (existingMemContents.add(trimmedContent.lowercase())) {
                 db.memoryDao().upsert(
                     MemoryEntity(
                         id = "lan_" + UUID.randomUUID().toString().replace("-", "").take(10),
                         category = category,
-                        content = content.take(500),
+                        content = trimmedContent,
                         importance = importance.coerceIn(1, 5),
                         isPinned = false,
                         createdAt = now,
@@ -182,9 +185,9 @@ class LanSyncEngine(
         val pcSnap = runCatching {
             val req = Request.Builder().url("$baseUrl/api/backup/export").get().build()
             http.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) parsePcBackupJson(resp.body?.string().orEmpty()) else null
+                if (resp.isSuccessful) parsePcBackupJsonStrict(resp.body?.string().orEmpty()) else null
             }
-        }.getOrNull() ?: throw IllegalStateException("无法连接电脑端栖忆，请确认服务已启动。")
+        }.getOrNull() ?: throw IllegalStateException("无法连接电脑端栖忆，或目标地址并非有效的栖忆备份接口。")
 
         val pcDocTitles = pcSnap.documents.map { it.first.trim().lowercase() }.toMutableSet()
         val pcMemContents = pcSnap.memories.map { it.first.trim().lowercase() }.toMutableSet()
@@ -268,10 +271,34 @@ class LanSyncEngine(
             }
             val uri = runCatching { URI(s) }.getOrNull()
                 ?: throw IllegalArgumentException("地址格式无效：$raw")
+            val scheme = uri.scheme?.lowercase().orEmpty()
+            require(scheme == "http" || scheme == "https") { "局域网同步仅支持 http:// 或 https:// 地址。" }
             val host = uri.host?.trim().orEmpty()
             require(host.isNotEmpty()) { "地址中缺少主机 IP 或域名。" }
-            val portPart = if (uri.port > 0) ":${uri.port}" else ":4317"
-            return "${uri.scheme}://$host$portPart"
+            require(com.qiyi.companion.data.network.OpenAiClient.isPrivateOrLocalHost(host)) {
+                "安全阻断：局域网同步仅允许连接局域网私有 IP 或本机域名（禁止连接公网主机 $host）。"
+            }
+            val portPart = when {
+                uri.port > 0 -> ":${uri.port}"
+                scheme == "http" -> ":4317"
+                else -> ""
+            }
+            return "$scheme://$host$portPart"
+        }
+
+        fun parsePcBackupJsonStrict(rawJson: String): ParsedPcBackupSnapshot {
+            val root = runCatching {
+                Json { ignoreUnknownKeys = true }.parseToJsonElement(rawJson.trim()) as? JsonObject
+            }.getOrNull() ?: throw IllegalArgumentException("目标服务未返回有效的栖忆 JSON 备份格式。")
+            val format = root["format"]?.jsonPrimitive?.contentOrNull.orEmpty().lowercase()
+            val data = (root["data"] as? JsonObject) ?: root
+            val hasQiYiSignature = format.startsWith("qiyi") ||
+                data["documents"] is JsonArray ||
+                data["memories"] is JsonArray ||
+                data["journals"] is JsonArray ||
+                data["conversations"] is JsonArray
+            require(hasQiYiSignature) { "目标地址响应缺少栖忆备份结构签名，已拒绝同步以防误推私密数据。" }
+            return parsePcBackupJson(rawJson)
         }
 
         fun parsePcBackupJson(rawJson: String): ParsedPcBackupSnapshot {

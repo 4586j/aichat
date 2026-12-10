@@ -105,18 +105,18 @@ class SshHostStore(
             createdAt = existing?.createdAt ?: System.currentTimeMillis()
         )
 
-        // Secrets go ONLY to Keystore-backed EncryptedSharedPreferences
+        // Secrets go ONLY to isolated SSH namespace in Keystore-backed EncryptedSharedPreferences
         if (!password.isNullOrBlank()) {
-            prefs.saveVaultSecret(passwordSecretKey(finalId), password)
+            prefs.saveSshSecret(passwordSecretKey(finalId), password)
         }
         if (!privateKey.isNullOrBlank()) {
-            prefs.saveVaultSecret(privateKeySecretKey(finalId), privateKey.trim())
+            prefs.saveSshSecret(privateKeySecretKey(finalId), privateKey.trim())
         }
         if (passphrase != null) {
             if (passphrase.isBlank()) {
-                prefs.deleteVaultSecret(passphraseSecretKey(finalId))
+                prefs.deleteSshSecret(passphraseSecretKey(finalId))
             } else {
-                prefs.saveVaultSecret(passphraseSecretKey(finalId), passphrase)
+                prefs.saveSshSecret(passphraseSecretKey(finalId), passphrase)
             }
         }
 
@@ -127,9 +127,9 @@ class SshHostStore(
     }
 
     fun deleteHost(hostId: String) {
-        prefs.deleteVaultSecret(passwordSecretKey(hostId))
-        prefs.deleteVaultSecret(privateKeySecretKey(hostId))
-        prefs.deleteVaultSecret(passphraseSecretKey(hostId))
+        prefs.deleteSshSecret(passwordSecretKey(hostId))
+        prefs.deleteSshSecret(privateKeySecretKey(hostId))
+        prefs.deleteSshSecret(passphraseSecretKey(hostId))
         val updated = _hosts.value.filterNot { it.id == hostId }
         writeHostsInternal(updated)
     }
@@ -156,9 +156,9 @@ class SshHostStore(
         writeHostsInternal(updated)
     }
 
-    fun getPassword(hostId: String): String = prefs.getVaultSecret(passwordSecretKey(hostId))
-    fun getPrivateKey(hostId: String): String = prefs.getVaultSecret(privateKeySecretKey(hostId))
-    fun getPassphrase(hostId: String): String = prefs.getVaultSecret(passphraseSecretKey(hostId))
+    fun getPassword(hostId: String): String = prefs.getSshSecret(passwordSecretKey(hostId))
+    fun getPrivateKey(hostId: String): String = prefs.getSshSecret(privateKeySecretKey(hostId))
+    fun getPassphrase(hostId: String): String = prefs.getSshSecret(passphraseSecretKey(hostId))
     fun hasSecretConfigured(profile: SshHostProfile): Boolean =
         if (profile.authType == "key") getPrivateKey(profile.id).isNotBlank()
         else getPassword(profile.id).isNotBlank()

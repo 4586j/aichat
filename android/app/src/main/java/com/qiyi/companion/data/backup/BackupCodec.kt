@@ -20,6 +20,9 @@ import com.qiyi.companion.data.db.ScheduledTaskEntity
 import com.qiyi.companion.data.db.SecretMetadataEntity
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
@@ -664,7 +667,8 @@ object BackupCodec {
      */
     fun remapConversationMessageReferences(
         conversation: ConversationEntity,
-        oldToNewMessageIds: Map<Long, Long>
+        oldToNewMessageIds: Map<Long, Long>,
+        parentOldToNewMessageIds: Map<Long, Long> = oldToNewMessageIds
     ): ConversationEntity {
         val remappedCompactedId = if (conversation.compactedUpToMessageId > 0L) {
             oldToNewMessageIds[conversation.compactedUpToMessageId]
@@ -681,8 +685,8 @@ object BackupCodec {
 
         val oldBranchId = conversation.branchedFromMessageId
         val remappedBranchId = if (oldBranchId != null && oldBranchId > 0L) {
-            oldToNewMessageIds[oldBranchId]
-                ?: oldToNewMessageIds.entries
+            parentOldToNewMessageIds[oldBranchId]
+                ?: parentOldToNewMessageIds.entries
                     .filter { it.key <= oldBranchId }
                     .maxByOrNull { it.key }
                     ?.value
@@ -729,7 +733,9 @@ object BackupCodec {
 
     fun isEncryptedBackup(raw: String): Boolean {
         val trimmed = raw.trim()
-        return trimmed.startsWith("{") && trimmed.contains("\"$ENCRYPTED_FORMAT_NAME\"")
+        if (!trimmed.startsWith("{")) return false
+        val root = runCatching { json.parseToJsonElement(trimmed) as? JsonObject }.getOrNull() ?: return false
+        return root["format"]?.jsonPrimitive?.contentOrNull == ENCRYPTED_FORMAT_NAME
     }
 
     fun encryptBackupJson(plainJson: String, passphrase: String): String {
@@ -764,15 +770,16 @@ object BackupCodec {
             json.decodeFromString(QiYiEncryptedBackupEnvelope.serializer(), rawEncrypted.trim())
         }.getOrElse { throw IllegalArgumentException("无法解析加密备份文件格式。") }
         require(envelope.format == ENCRYPTED_FORMAT_NAME) { "不支持的加密备份格式。" }
-        val b64 = Base64.getDecoder()
-        val salt = b64.decode(envelope.saltBase64)
-        val iv = b64.decode(envelope.ivBase64)
-        val cipherBytes = b64.decode(envelope.cipherTextBase64)
-        val keySpec = PBEKeySpec(cleanPass.toCharArray(), salt, envelope.iterations.coerceIn(10_000, 500_000), 256)
-        val keyBytes = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(keySpec).encoded
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
         return try {
+            val b64 = Base64.getDecoder()
+            val salt = b64.decode(envelope.saltBase64)
+            val iv = b64.decode(envelope.ivBase64)
+            val cipherBytes = b64.decode(envelope.cipherTextBase64)
+            require(salt.isNotEmpty() && iv.size in 12..16 && cipherBytes.size >= 16)
+            val keySpec = PBEKeySpec(cleanPass.toCharArray(), salt, envelope.iterations.coerceIn(10_000, 500_000), 256)
+            val keyBytes = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(keySpec).encoded
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
             String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
         } catch (_: Exception) {
             throw IllegalArgumentException("解密失败：口令错误或备份文件已损坏。")

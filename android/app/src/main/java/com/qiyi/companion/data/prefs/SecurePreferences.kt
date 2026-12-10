@@ -595,6 +595,48 @@ class SecurePreferences(context: Context) {
         secretPrefs.edit().remove("$KEY_VAULT_SECRET_PREFIX$clean").apply()
     }
 
+    /**
+     * Dedicated SSH Keystore namespace (`ssh_secret_*`), strictly isolated from `vault_secret_*`
+     * so HTTP custom tools / SecretVaultManager can NEVER reference SSH passwords or private keys.
+     */
+    fun saveSshSecret(key: String, secretValue: String) {
+        val clean = key.trim()
+        if (clean.isEmpty()) return
+        val editor = secretPrefs.edit()
+        if (secretValue.isBlank()) {
+            editor.remove("$KEY_SSH_SECRET_PREFIX$clean")
+        } else {
+            editor.putString("$KEY_SSH_SECRET_PREFIX$clean", secretValue.trim())
+        }
+        // Clean up any legacy key stored under the old vault namespace
+        editor.remove("$KEY_VAULT_SECRET_PREFIX$clean").apply()
+    }
+
+    fun getSshSecret(key: String): String {
+        val clean = key.trim()
+        if (clean.isEmpty()) return ""
+        val isolated = secretPrefs.getString("$KEY_SSH_SECRET_PREFIX$clean", "").orEmpty()
+        if (isolated.isNotBlank()) return isolated
+        // One-time transparent migration from legacy vault_secret_ namespace
+        val legacy = secretPrefs.getString("$KEY_VAULT_SECRET_PREFIX$clean", "").orEmpty()
+        if (legacy.isNotBlank()) {
+            secretPrefs.edit()
+                .putString("$KEY_SSH_SECRET_PREFIX$clean", legacy)
+                .remove("$KEY_VAULT_SECRET_PREFIX$clean")
+                .apply()
+        }
+        return legacy
+    }
+
+    fun deleteSshSecret(key: String) {
+        val clean = key.trim()
+        if (clean.isEmpty()) return
+        secretPrefs.edit()
+            .remove("$KEY_SSH_SECRET_PREFIX$clean")
+            .remove("$KEY_VAULT_SECRET_PREFIX$clean")
+            .apply()
+    }
+
     fun onAppLaunchStarted() {
         val pending = plainPrefs.getInt(KEY_PENDING_LAUNCH_CRASHES, 0)
         if (pending >= 2) {
@@ -687,6 +729,7 @@ class SecurePreferences(context: Context) {
         private const val KEY_ACTIVE_CUSTOM_THEME_ID = "active_custom_theme_id"
         private const val KEY_STARTER_MINI_APPS_SEEDED = "starter_mini_apps_seeded"
         private const val KEY_VAULT_SECRET_PREFIX = "vault_secret_"
+        private const val KEY_SSH_SECRET_PREFIX = "ssh_secret_"
         private const val KEY_PENDING_LAUNCH_CRASHES = "pending_launch_crashes"
         private const val KEY_SAFE_MODE_ACTIVE = "safe_mode_active"
         private const val KEY_WEB_SEARCH_PROVIDER = "web_search_provider"

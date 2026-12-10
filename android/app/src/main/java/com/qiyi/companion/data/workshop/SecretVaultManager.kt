@@ -29,6 +29,7 @@ class SecretVaultManager(
     ): SecretMetadataEntity = withContext(Dispatchers.IO) {
         val name = normalizeSecretName(rawName)
         require(name.isNotEmpty()) { "凭据名称不能为空，仅支持字母、数字、下划线或连字符。" }
+        require(!isReservedInternalSecretName(name)) { "凭据名称使用了内部保留前缀，请更换名称。" }
         val hosts = parseAllowedHosts(allowedHostsRaw)
         require(hosts.isNotEmpty()) { "请至少填写一个允许发送该凭据的目标域名或内网 IP（allowedHosts）。" }
 
@@ -87,6 +88,14 @@ class SecretVaultManager(
     companion object {
         private val SECRET_PLACEHOLDER_REGEX = Regex("""\{\{\s*secret\s*:\s*([a-zA-Z0-9_-]{1,40})\s*\}\}""")
 
+        fun isReservedInternalSecretName(name: String): Boolean {
+            val clean = name.trim().lowercase(Locale.US)
+            return clean.startsWith("ssh_pwd_") || clean.startsWith("ssh_key_") || clean.startsWith("ssh_pass_")
+        }
+
+        fun sanitizeUrlForHostCheck(rawUrl: String): String =
+            SECRET_PLACEHOLDER_REGEX.replace(rawUrl.trim(), "qiyi_secret_placeholder")
+
         fun normalizeSecretName(raw: String): String =
             raw.trim()
                 .lowercase(Locale.US)
@@ -102,16 +111,28 @@ class SecretVaultManager(
                     if (host.contains("://")) {
                         host = runCatching { URI(host).host.orEmpty() }.getOrDefault("")
                     }
-                    host = host.substringBefore('/').substringBefore(':').trim()
-                    host.takeIf { it.isNotEmpty() && !it.contains("..") && it != "*" }
+                    host = if (host.startsWith("[")) {
+                        val close = host.indexOf(']')
+                        if (close > 0) host.substring(1, close) else host.trim('[', ']')
+                    } else {
+                        host.substringBefore('/').substringBefore(':').trim()
+                    }
+                    if (host.isEmpty() || host.contains("..") || host == "*") return@mapNotNull null
+                    if (host.startsWith("*.")) {
+                        val suffix = host.removePrefix("*.")
+                        if (!suffix.contains('.') || suffix.startsWith('.') || suffix.endsWith('.')) {
+                            return@mapNotNull null
+                        }
+                    }
+                    host
                 }
                 .distinct()
                 .take(24)
         }
 
         fun isPrivateLanHost(host: String): Boolean {
-            val h = host.trim().lowercase(Locale.US)
-            if (h == "localhost" || h == "::1" || h.endsWith(".local")) return true
+            val h = host.trim().lowercase(Locale.US).trimStart('[').trimEnd(']')
+            if (h == "localhost" || h == "::1" || h == "0:0:0:0:0:0:0:1" || h.endsWith(".local")) return true
             val parts = h.split('.')
             if (parts.size != 4) return false
             val nums = parts.map { it.toIntOrNull() ?: return false }
@@ -125,9 +146,9 @@ class SecretVaultManager(
 
         fun isHostAllowedForSecret(targetUrl: String, allowedHosts: List<String>): Boolean {
             if (allowedHosts.isEmpty()) return false
-            val uri = runCatching { URI(targetUrl.trim()) }.getOrNull() ?: return false
+            val uri = runCatching { URI(sanitizeUrlForHostCheck(targetUrl)) }.getOrNull() ?: return false
             val scheme = uri.scheme?.lowercase(Locale.US) ?: return false
-            val host = uri.host?.lowercase(Locale.US) ?: return false
+            val host = uri.host?.lowercase(Locale.US)?.trimStart('[')?.trimEnd(']') ?: return false
 
             if (scheme == "http") {
                 if (!isPrivateLanHost(host)) return false
@@ -136,12 +157,12 @@ class SecretVaultManager(
             }
 
             return allowedHosts.any { rawPattern ->
-                val pattern = rawPattern.trim().lowercase(Locale.US)
+                val pattern = rawPattern.trim().lowercase(Locale.US).trimStart('[').trimEnd(']')
                 when {
                     pattern.isEmpty() -> false
                     pattern.startsWith("*.") -> {
                         val suffix = pattern.removePrefix("*") // ".example.com"
-                        host.endsWith(suffix) && host.length > suffix.length
+                        suffix.count { it == '.' } >= 2 && host.endsWith(suffix) && host.length > suffix.length
                     }
                     else -> host == pattern
                 }
@@ -162,16 +183,19 @@ class SecretVaultManager(
             template: String,
             targetUrl: String,
             metadataByName: Map<String, List<String>>,
-            secretLookup: (String) -> String
+            secretLookup: (String) -> String,
+            transformValue: (String) -> String = { it }
         ): String {
             if (!SECRET_PLACEHOLDER_REGEX.containsMatchIn(template)) return template
+            val safeTargetUrl = sanitizeUrlForHostCheck(targetUrl)
             return SECRET_PLACEHOLDER_REGEX.replace(template) { match ->
                 val name = match.groupValues[1].lowercase(Locale.US)
+                require(!isReservedInternalSecretName(name)) { "安全阻断：禁止跨模块访问内部保留凭据「$name」。" }
                 val allowed = metadataByName[name]
                     ?: throw IllegalStateException("凭据「$name」未配置允许域名白名单。")
-                if (!isHostAllowedForSecret(targetUrl, allowed)) {
-                    val host = runCatching { URI(targetUrl).host }.getOrNull().orEmpty()
-                    val scheme = runCatching { URI(targetUrl).scheme }.getOrNull().orEmpty()
+                if (!isHostAllowedForSecret(safeTargetUrl, allowed)) {
+                    val host = runCatching { URI(safeTargetUrl).host }.getOrNull().orEmpty()
+                    val scheme = runCatching { URI(safeTargetUrl).scheme }.getOrNull().orEmpty()
                     if (scheme.equals("http", ignoreCase = true) && !isPrivateLanHost(host)) {
                         throw IllegalStateException("安全阻断：公网地址发送凭据「$name」必须使用 https://，禁止明文 http://。")
                     }
@@ -179,7 +203,7 @@ class SecretVaultManager(
                 }
                 val secretVal = secretLookup(name)
                 require(secretVal.isNotBlank()) { "凭据「$name」密钥为空，请在 凭据库 中重新录入。" }
-                secretVal
+                transformValue(secretVal)
             }
         }
     }

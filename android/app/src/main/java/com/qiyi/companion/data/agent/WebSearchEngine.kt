@@ -103,7 +103,7 @@ class WebSearchEngine(
     }
 
     suspend fun fetchWebPageForAgent(url: String, maxChars: Int = 12_000): String {
-        val clipped = webClipper.clipUrl(url)
+        val clipped = webClipper.clipUrl(url, blockPrivateHosts = true)
         val host = runCatching { URI(clipped.url).host.orEmpty() }.getOrDefault("web")
         val merged = buildString {
             append("网页标题：").append(clipped.title).append('\n')
@@ -117,9 +117,21 @@ class WebSearchEngine(
     }
 
     private suspend fun searchZeroKeyFallback(query: String, limit: Int): List<WebSearchResult> {
-        val bing = runCatching { searchBingRss(query, limit) }.getOrNull().orEmpty()
+        val bing = try {
+            searchBingRss(query, limit)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            emptyList()
+        }
         if (bing.isNotEmpty()) return bing
-        val ddg = runCatching { searchDuckDuckGoLite(query, limit) }.getOrNull().orEmpty()
+        val ddg = try {
+            searchDuckDuckGoLite(query, limit)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            emptyList()
+        }
         if (ddg.isNotEmpty()) return ddg
         throw IllegalStateException("免配默认搜索引擎暂未返回结果（网络受限或触发验证），可在设置中改配 Tavily / Brave / 博查 / 自建 SearXNG 接口。")
     }

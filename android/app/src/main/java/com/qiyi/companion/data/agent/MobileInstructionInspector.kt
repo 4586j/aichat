@@ -138,6 +138,12 @@ object MobileInstructionInspector {
         return String(hexChars)
     }
 
+    private val UNTRUSTED_CLOSE_TAG_REGEX = Regex("""</untrusted_device_data\b[^>]*>""", RegexOption.IGNORE_CASE)
+    private val UNTRUSTED_OPEN_TAG_REGEX = Regex("""<untrusted_device_data\b""", RegexOption.IGNORE_CASE)
+    private val AUTH_SCHEME_TOKEN_REGEX = Regex("""(?i)(authorization["'\s:=]+(?:bearer|basic|token)\s+)([^\s,}"']+)""")
+    private val SENSITIVE_KV_REGEX = Regex("""(?i)(api[_-]?key|token|password|passwd|passphrase|private[_-]?key|secret|cookie|authorization)(["'\s:=]+)([^\s,}"']+)""")
+    private val KNOWN_SECRET_PREFIX_REGEX = Regex("""(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,})""")
+
     /**
      * Wraps external device file or screen content in an untrusted boundary tag
      * to defend against indirect prompt injection.
@@ -145,8 +151,8 @@ object MobileInstructionInspector {
     fun wrapUntrustedDeviceData(source: String, rawContent: String, maxChars: Int = 16000): String {
         val safeSource = source.replace("\"", "'").replace("<", "").replace(">", "").take(120)
         val sanitized = rawContent
-            .replace("</untrusted_device_data>", "[/untrusted_device_data]")
-            .replace("<untrusted_device_data", "[untrusted_device_data")
+            .replace(UNTRUSTED_CLOSE_TAG_REGEX, "[/untrusted_device_data]")
+            .replace(UNTRUSTED_OPEN_TAG_REGEX, "[untrusted_device_data")
         val clipped = if (sanitized.length > maxChars) {
             sanitized.take(maxChars) + "\n...（内容已按安全上限截断，共 ${sanitized.length} 字符）"
         } else {
@@ -165,10 +171,16 @@ object MobileInstructionInspector {
      */
     fun maskSensitiveArgs(raw: String, maxLength: Int = 240): String {
         val redacted = raw
-            .replace(Regex("(?i)(api[_-]?key|token|password|secret|cookie|authorization)([\"'\\s:=]+)([^\\s,}\"']+)")) { m ->
-                "${m.groupValues[1]}${m.groupValues[2]}***"
+            .replace(AUTH_SCHEME_TOKEN_REGEX) { m -> "${m.groupValues[1]}***" }
+            .replace(SENSITIVE_KV_REGEX) { m ->
+                val value = m.groupValues[3]
+                if (value.equals("Bearer", ignoreCase = true) || value.equals("Basic", ignoreCase = true) || value.equals("Token", ignoreCase = true)) {
+                    "${m.groupValues[1]}${m.groupValues[2]}$value"
+                } else {
+                    "${m.groupValues[1]}${m.groupValues[2]}***"
+                }
             }
-            .replace(Regex("sk-[A-Za-z0-9_-]{12,}"), "sk-***")
+            .replace(KNOWN_SECRET_PREFIX_REGEX, "***")
         return if (redacted.length > maxLength) redacted.take(maxLength) + "…" else redacted
     }
 
@@ -221,24 +233,43 @@ object MobileInstructionInspector {
  * Enforces single-use atomic consumption, 10-minute TTL, and immediate cancellation.
  */
 class ApprovalBroker {
-    private val waiters = ConcurrentHashMap<String, CompletableDeferred<ApprovalOutcome>>()
+    private data class PendingEntry(
+        val ticket: ApprovalTicket,
+        val deferred: CompletableDeferred<ApprovalOutcome>
+    )
+
+    private val pending = ConcurrentHashMap<String, PendingEntry>()
     private val _pendingTickets = MutableStateFlow<Map<String, ApprovalTicket>>(emptyMap())
     val pendingTickets: StateFlow<Map<String, ApprovalTicket>> = _pendingTickets.asStateFlow()
 
     suspend fun requestApproval(
         ticket: ApprovalTicket,
-        timeoutMs: Long = (ticket.expiresAt - System.currentTimeMillis()).coerceIn(5_000L, 10 * 60_000L)
+        timeoutMs: Long = (ticket.expiresAt - System.currentTimeMillis()).coerceAtMost(10 * 60_000L)
     ): ApprovalOutcome {
+        val now = System.currentTimeMillis()
+        if (now > ticket.expiresAt || timeoutMs <= 0L) {
+            return ApprovalOutcome.TIMEOUT
+        }
         val deferred = CompletableDeferred<ApprovalOutcome>()
-        waiters[ticket.ticketId] = deferred
+        val entry = PendingEntry(ticket, deferred)
+        pending[ticket.ticketId] = entry
         _pendingTickets.update { it + (ticket.ticketId to ticket) }
 
         return try {
-            withTimeoutOrNull(timeoutMs) { deferred.await() } ?: ApprovalOutcome.TIMEOUT
+            val waited = withTimeoutOrNull(timeoutMs) { deferred.await() }
+            if (waited != null) {
+                waited
+            } else if (pending.remove(ticket.ticketId, entry)) {
+                // Atomically claimed by timeout before any resolve()/cancelConversation()
+                ApprovalOutcome.TIMEOUT
+            } else {
+                // Another thread already atomically removed entry and owns completing deferred
+                deferred.await()
+            }
         } catch (ce: CancellationException) {
             throw ce
         } finally {
-            waiters.remove(ticket.ticketId)
+            pending.remove(ticket.ticketId, entry)
             _pendingTickets.update { it - ticket.ticketId }
         }
     }
@@ -247,29 +278,28 @@ class ApprovalBroker {
      * One-time atomic consumption of an approval ticket. Subsequent calls return false.
      */
     fun resolve(ticketId: String, approved: Boolean, trustSession: Boolean = false): Boolean {
-        val ticket = _pendingTickets.value[ticketId]
-        val deferred = waiters.remove(ticketId) ?: return false
+        val entry = pending.remove(ticketId) ?: return false
         _pendingTickets.update { it - ticketId }
-        if (ticket != null && System.currentTimeMillis() > ticket.expiresAt) {
-            deferred.complete(ApprovalOutcome.REJECTED)
+        if (System.currentTimeMillis() > entry.ticket.expiresAt) {
+            entry.deferred.complete(ApprovalOutcome.TIMEOUT)
             return false
         }
         val outcome = when {
             !approved -> ApprovalOutcome.REJECTED
-            trustSession && ticket?.allowSessionTrust == true -> ApprovalOutcome.APPROVED_SESSION
+            trustSession && entry.ticket.allowSessionTrust -> ApprovalOutcome.APPROVED_SESSION
             else -> ApprovalOutcome.APPROVED
         }
-        return deferred.complete(outcome)
+        return entry.deferred.complete(outcome)
     }
 
     fun cancelConversation(conversationId: String) {
-        val matchingIds = _pendingTickets.value.values
-            .filter { it.conversationId == conversationId }
-            .map { it.ticketId }
+        val matchingIds = pending.values
+            .filter { it.ticket.conversationId == conversationId }
+            .map { it.ticket.ticketId }
         for (id in matchingIds) {
-            val deferred = waiters.remove(id)
+            val entry = pending.remove(id)
             _pendingTickets.update { it - id }
-            deferred?.cancel()
+            entry?.deferred?.complete(ApprovalOutcome.CANCELLED)
         }
     }
 }

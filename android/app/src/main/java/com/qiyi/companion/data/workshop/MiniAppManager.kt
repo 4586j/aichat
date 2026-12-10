@@ -259,18 +259,18 @@ class MiniAppManager(
                 </script>
             """.trimIndent()
 
+            // Inject CSP + theme CSS + QiYi bridge at the VERY START of <head> (outside comments)
+            // so CSP takes effect before any user <script> inside <head> can execute.
+            val headOpenMatch = Regex("""<head(?:\s[^>]*)?>""", RegexOption.IGNORE_CASE).find(sanitizedRaw)
+            val htmlOpenMatch = Regex("""<html(?:\s[^>]*)?>""", RegexOption.IGNORE_CASE).find(sanitizedRaw)
             return when {
-                sanitizedRaw.contains("</head>", ignoreCase = true) -> {
-                    val idx = sanitizedRaw.indexOf("</head>", ignoreCase = true)
-                    sanitizedRaw.substring(0, idx) + "\n$headInjection\n" + sanitizedRaw.substring(idx)
+                headOpenMatch != null -> {
+                    val insertPos = headOpenMatch.range.last + 1
+                    sanitizedRaw.substring(0, insertPos) + "\n$headInjection\n" + sanitizedRaw.substring(insertPos)
                 }
-                sanitizedRaw.contains("<html", ignoreCase = true) -> {
-                    val gt = sanitizedRaw.indexOf('>', sanitizedRaw.indexOf("<html", ignoreCase = true))
-                    if (gt > 0) {
-                        sanitizedRaw.substring(0, gt + 1) + "\n<head>\n$headInjection\n</head>\n" + sanitizedRaw.substring(gt + 1)
-                    } else {
-                        "<!DOCTYPE html><html><head>\n$headInjection\n</head><body>\n$sanitizedRaw\n</body></html>"
-                    }
+                htmlOpenMatch != null -> {
+                    val insertPos = htmlOpenMatch.range.last + 1
+                    sanitizedRaw.substring(0, insertPos) + "\n<head>\n$headInjection\n</head>\n" + sanitizedRaw.substring(insertPos)
                 }
                 else -> "<!DOCTYPE html><html><head>\n$headInjection\n</head><body>\n$sanitizedRaw\n</body></html>"
             }

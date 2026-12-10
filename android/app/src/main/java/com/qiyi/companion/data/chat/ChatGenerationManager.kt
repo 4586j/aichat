@@ -19,8 +19,10 @@ import com.qiyi.companion.ui.QuotaCheckpointState
 import com.qiyi.companion.ui.StreamingState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,7 +32,36 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
+
+internal class ConversationJobRegistry {
+    private val activeJobs = ConcurrentHashMap<String, Job>()
+
+    fun isActive(conversationId: String?): Boolean {
+        if (conversationId.isNullOrBlank()) return false
+        return activeJobs[conversationId]?.isActive == true
+    }
+
+    fun tryRegister(conversationId: String, job: Job): Boolean {
+        val winner = activeJobs.compute(conversationId) { _, existing ->
+            if (existing != null && existing.isActive) existing else job
+        }
+        return winner === job
+    }
+
+    fun release(conversationId: String, job: Job?) {
+        if (job != null) {
+            activeJobs.remove(conversationId, job)
+        } else {
+            activeJobs.remove(conversationId)
+        }
+    }
+
+    fun cancel(conversationId: String) {
+        activeJobs[conversationId]?.cancel()
+    }
+}
 
 /**
  * Application-scoped per-conversation streaming generation coordinator.
@@ -44,7 +75,7 @@ class ChatGenerationManager(
     private val repository: QiYiRepository
 ) {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val activeJobs = ConcurrentHashMap<String, Job>()
+    private val jobRegistry = ConversationJobRegistry()
     val approvalBroker = ApprovalBroker()
     val pendingApprovals: StateFlow<Map<String, ApprovalTicket>> = approvalBroker.pendingTickets
     val questionBroker = UserQuestionBroker()
@@ -67,16 +98,13 @@ class ChatGenerationManager(
         return questionBroker.answer(ticketId, answer)
     }
 
-    fun isGenerating(conversationId: String?): Boolean {
-        if (conversationId.isNullOrBlank()) return false
-        return activeJobs[conversationId]?.isActive == true
-    }
+    fun isGenerating(conversationId: String?): Boolean = jobRegistry.isActive(conversationId)
 
     fun stopGeneration(conversationId: String?) {
         if (conversationId.isNullOrBlank()) return
         approvalBroker.cancelConversation(conversationId)
         questionBroker.cancelConversation(conversationId)
-        activeJobs[conversationId]?.cancel()
+        jobRegistry.cancel(conversationId)
     }
 
     fun startResponderQueue(
@@ -88,9 +116,10 @@ class ChatGenerationManager(
         turnMusicNote: String = ""
     ): Boolean {
         if (responderIds.isEmpty()) return false
-        if (isGenerating(convId)) return false
+        if (jobRegistry.isActive(convId)) return false
 
-        val job = appScope.launch {
+        val job = appScope.launch(start = CoroutineStart.LAZY) {
+            val selfJob = coroutineContext[Job]
             try {
                 for ((index, pid) in responderIds.withIndex()) {
                     val persona = repository.getPersona(pid) ?: continue
@@ -299,14 +328,18 @@ class ChatGenerationManager(
                         val partialContent = contentBuilder.toString().trim()
                         val partialReasoning = reasoningBuilder.toString().trim()
                         if (partialContent.isNotEmpty()) {
-                            repository.saveAssistantMessage(
-                                conversationId = convId,
-                                content = "$partialContent\n\n（已手动停止生成）",
-                                reasoning = partialReasoning,
-                                senderPersonaId = persona.id,
-                                senderName = persona.name,
-                                toolTrace = toolSteps.joinToString("\n")
-                            )
+                            withContext(NonCancellable) {
+                                runCatching {
+                                    repository.saveAssistantMessage(
+                                        conversationId = convId,
+                                        content = "$partialContent\n\n（已手动停止生成）",
+                                        reasoning = partialReasoning,
+                                        senderPersonaId = persona.id,
+                                        senderName = persona.name,
+                                        toolTrace = toolSteps.joinToString("\n")
+                                    )
+                                }
+                            }
                         }
                         _notices.tryEmit("已停止生成。")
                         throw cancel
@@ -358,12 +391,16 @@ class ChatGenerationManager(
             } finally {
                 approvalBroker.cancelConversation(convId)
                 questionBroker.cancelConversation(convId)
-                activeJobs.remove(convId)
+                jobRegistry.release(convId, selfJob)
                 _streamingByConversation.update { it - convId }
                 syncForegroundNotification("")
             }
         }
-        activeJobs[convId] = job
+        if (!jobRegistry.tryRegister(convId, job)) {
+            job.cancel()
+            return false
+        }
+        job.start()
         return true
     }
 

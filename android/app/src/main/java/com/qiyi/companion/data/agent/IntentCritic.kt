@@ -3,7 +3,9 @@ package com.qiyi.companion.data.agent
 import com.qiyi.companion.data.network.ChatPromptMessage
 import com.qiyi.companion.data.network.OpenAiClient
 import com.qiyi.companion.data.network.StreamChunk
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -51,13 +53,52 @@ object IntentCritic {
 
     fun parseCriticVerdictJson(rawText: String): CriticVerdict {
         val clean = rawText.trim()
-        val jsonSlice = Regex("""\{[\s\S]*\}""").find(clean)?.value ?: return CriticVerdict(passed = true)
-        val obj = runCatching { json.parseToJsonElement(jsonSlice).jsonObject }.getOrNull()
+        val obj = extractBalancedJsonObjects(clean)
+            .mapNotNull { runCatching { json.parseToJsonElement(it) as? JsonObject }.getOrNull() }
+            .lastOrNull { it.containsKey("passed") }
             ?: return CriticVerdict(passed = true)
         val passed = obj["passed"]?.jsonPrimitive?.booleanOrNull ?: true
         val issues = obj["issues"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         val fixHint = obj["fix_hint"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         return CriticVerdict(passed = passed, issues = issues, fixHint = fixHint)
+    }
+
+    private fun extractBalancedJsonObjects(text: String): List<String> {
+        val out = mutableListOf<String>()
+        var depth = 0
+        var start = -1
+        var inString = false
+        var escaped = false
+        for (i in text.indices) {
+            val ch = text[i]
+            if (inString) {
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '"') {
+                    inString = false
+                }
+                continue
+            }
+            when (ch) {
+                '"' -> inString = true
+                '{' -> {
+                    if (depth == 0) start = i
+                    depth++
+                }
+                '}' -> {
+                    if (depth > 0) {
+                        depth--
+                        if (depth == 0 && start >= 0) {
+                            out.add(text.substring(start, i + 1))
+                            start = -1
+                        }
+                    }
+                }
+            }
+        }
+        return out
     }
 
     suspend fun evaluateWithModel(
@@ -83,7 +124,7 @@ object IntentCritic {
         }
 
         val sb = StringBuilder()
-        runCatching {
+        try {
             client.streamChat(
                 baseUrl = baseUrl,
                 apiKey = apiKey,
@@ -95,6 +136,10 @@ object IntentCritic {
             ).collect { chunk ->
                 if (chunk is StreamChunk.ContentDelta) sb.append(chunk.text)
             }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            // Non-cancellation network/model error falls back gracefully
         }
         return parseCriticVerdictJson(sb.toString())
     }
