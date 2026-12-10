@@ -34,7 +34,40 @@ object KnowledgeEngine {
 
     private val CJK_REGEX = Regex("[\\p{IsHan}\\p{IsHiragana}\\p{IsKatakana}]")
     private val WORD_REGEX = Regex("[a-z0-9_+#.-]{2,}")
+    private val HEADING_REGEX = Regex("^ {0,3}(#{1,6})\\s+(.+?)\\s*#*$")
+    private val FENCE_OPEN_REGEX = Regex("^ {0,3}(`{3,}|~{3,})(.*)$")
+    private val TABLE_SEP_REGEX = Regex("^\\s*\\|?\\s*:?-{3,}:?\\s*(\\|\\s*:?-{3,}:?\\s*)*\\|?\\s*$")
     private val json = Json { ignoreUnknownKeys = true }
+
+    private sealed interface DocBlock {
+        val headingPath: String
+
+        data class Heading(
+            val level: Int,
+            val title: String,
+            val rawLine: String,
+            override val headingPath: String
+        ) : DocBlock
+
+        data class FencedCode(
+            val fence: String,
+            val lang: String,
+            val codeLines: List<String>,
+            override val headingPath: String
+        ) : DocBlock
+
+        data class MarkdownTable(
+            val headerLine: String,
+            val separatorLine: String,
+            val dataRows: List<String>,
+            override val headingPath: String
+        ) : DocBlock
+
+        data class Prose(
+            val text: String,
+            override val headingPath: String
+        ) : DocBlock
+    }
 
     fun encodeCitations(hits: List<KnowledgeHit>): String {
         if (hits.isEmpty()) return ""
@@ -81,50 +114,469 @@ object KnowledgeEngine {
     }
 
     /**
-     * Splits raw Markdown/plain text into overlapping semantic chunks (default ~480 chars).
+     * Structure-aware chunker for Markdown, Word (.docx), Excel (.xlsx), PPT (.pptx), and PDF text:
+     * 1. Tracks Markdown heading hierarchy (#..######) and prepends `[章节: ...]` to continuation chunks;
+     * 2. Splits Markdown tables strictly on row boundaries and repeats the table header+separator on every continuation chunk;
+     * 3. Protects fenced code blocks (``` / ~~~) from mid-block splits, re-opening fences on line-boundary splits;
+     * 4. Splits oversized prose paragraphs on sentence/newline soft boundaries with clean overlap.
      */
     fun chunkText(rawText: String, maxChunkChars: Int = 480, overlapChars: Int = 80): List<String> {
         val normalized = rawText.replace("\r\n", "\n").replace("\r", "\n").trim()
         if (normalized.isEmpty()) return emptyList()
+        val safeMax = maxChunkChars.coerceAtLeast(120)
+        val safeOverlap = overlapChars.coerceIn(0, safeMax / 2)
 
-        val paragraphs = normalized.split(Regex("\n{2,}"))
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
+        val blocks = parseStructuredBlocks(normalized)
+        if (blocks.isEmpty()) return emptyList()
 
         val chunks = mutableListOf<String>()
         val buffer = StringBuilder()
+        var bufferIsLoneHeading = false
+        var bufferHeadingPath = ""
 
         fun flushBuffer() {
             val text = buffer.toString().trim()
             if (text.isNotEmpty()) chunks.add(text)
             buffer.clear()
+            bufferIsLoneHeading = false
         }
 
-        for (para in paragraphs) {
-            if (para.length > maxChunkChars) {
-                flushBuffer()
-                var start = 0
-                val step = (maxChunkChars - overlapChars).coerceAtLeast(120)
-                while (start < para.length) {
-                    val end = (start + maxChunkChars).coerceAtMost(para.length)
-                    chunks.add(para.substring(start, end).trim())
-                    if (end >= para.length) break
-                    start += step
+        fun sectionPrefix(path: String): String {
+            if (path.isBlank()) return ""
+            return "[章节: ${path.take(80)}]\n"
+        }
+
+        for (block in blocks) {
+            when (block) {
+                is DocBlock.Heading -> {
+                    flushBuffer()
+                    buffer.append(block.rawLine)
+                    bufferIsLoneHeading = true
+                    bufferHeadingPath = block.headingPath
                 }
-            } else if (buffer.isNotEmpty() && buffer.length + para.length + 2 > maxChunkChars) {
-                val prev = buffer.toString().trim()
-                flushBuffer()
-                if (overlapChars > 0 && prev.length > overlapChars) {
-                    buffer.append(prev.takeLast(overlapChars)).append("\n\n")
+
+                is DocBlock.MarkdownTable -> {
+                    val tableHeader = "${block.headerLine}\n${block.separatorLine}"
+                    val fullTable = if (block.dataRows.isEmpty()) {
+                        tableHeader
+                    } else {
+                        "$tableHeader\n${block.dataRows.joinToString("\n")}"
+                    }
+
+                    val joiner = if (bufferIsLoneHeading) "\n" else "\n\n"
+                    if (buffer.isNotEmpty() && buffer.length + joiner.length + fullTable.length <= safeMax) {
+                        buffer.append(joiner).append(fullTable)
+                        bufferIsLoneHeading = false
+                        continue
+                    }
+
+                    val firstPrefix = if (bufferIsLoneHeading) {
+                        val h = buffer.toString().trim()
+                        buffer.clear()
+                        bufferIsLoneHeading = false
+                        "$h\n"
+                    } else {
+                        flushBuffer()
+                        sectionPrefix(block.headingPath)
+                    }
+
+                    if (firstPrefix.length + fullTable.length <= safeMax) {
+                        buffer.append(firstPrefix).append(fullTable)
+                        bufferIsLoneHeading = false
+                        continue
+                    }
+
+                    // Split large table strictly on row boundaries, repeating header on every continuation chunk
+                    val contPrefix = sectionPrefix(block.headingPath)
+                    var isFirstTableChunk = true
+                    var cur = StringBuilder().append(firstPrefix).append(tableHeader)
+                    var rowsInCur = 0
+
+                    for (row in block.dataRows) {
+                        val candidateLen = cur.length + 1 + row.length
+                        if (rowsInCur > 0 && candidateLen > safeMax) {
+                            chunks.add(cur.toString().trim())
+                            isFirstTableChunk = false
+                            cur = StringBuilder().append(contPrefix).append(tableHeader)
+                            rowsInCur = 0
+                        }
+                        cur.append('\n').append(row)
+                        rowsInCur++
+                    }
+                    if (rowsInCur > 0 || isFirstTableChunk) {
+                        chunks.add(cur.toString().trim())
+                    }
                 }
-                buffer.append(para)
-            } else {
-                if (buffer.isNotEmpty()) buffer.append("\n\n")
-                buffer.append(para)
+
+                is DocBlock.FencedCode -> {
+                    val openLine = "${block.fence}${block.lang}"
+                    val closeLine = block.fence
+                    val fullCode = buildString {
+                        append(openLine).append('\n')
+                        if (block.codeLines.isNotEmpty()) {
+                            append(block.codeLines.joinToString("\n")).append('\n')
+                        }
+                        append(closeLine)
+                    }
+
+                    val joiner = if (bufferIsLoneHeading) "\n" else "\n\n"
+                    if (buffer.isNotEmpty() && buffer.length + joiner.length + fullCode.length <= safeMax) {
+                        buffer.append(joiner).append(fullCode)
+                        bufferIsLoneHeading = false
+                        continue
+                    }
+
+                    val firstPrefix = if (bufferIsLoneHeading) {
+                        val h = buffer.toString().trim()
+                        buffer.clear()
+                        bufferIsLoneHeading = false
+                        "$h\n"
+                    } else {
+                        flushBuffer()
+                        sectionPrefix(block.headingPath)
+                    }
+
+                    if (firstPrefix.length + fullCode.length <= safeMax) {
+                        buffer.append(firstPrefix).append(fullCode)
+                        bufferIsLoneHeading = false
+                        continue
+                    }
+
+                    // Split oversized code block on line boundaries while keeping valid fences
+                    val contPrefix = sectionPrefix(block.headingPath)
+                    var curPrefix = firstPrefix
+                    val curLines = mutableListOf<String>()
+                    val overheadBase = openLine.length + 1 + 1 + closeLine.length
+
+                    fun flushCodeChunk() {
+                        if (curLines.isEmpty()) return
+                        val body = buildString {
+                            append(curPrefix)
+                            append(openLine).append('\n')
+                            append(curLines.joinToString("\n")).append('\n')
+                            append(closeLine)
+                        }.trim()
+                        chunks.add(body)
+                        curLines.clear()
+                        curPrefix = contPrefix
+                    }
+
+                    for (line in block.codeLines) {
+                        val currentLen = curPrefix.length + overheadBase +
+                            curLines.sumOf { it.length + 1 } + line.length
+                        if (curLines.isNotEmpty() && currentLen > safeMax) {
+                            flushCodeChunk()
+                        }
+                        curLines.add(line)
+                    }
+                    flushCodeChunk()
+                }
+
+                is DocBlock.Prose -> {
+                    val para = block.text
+                    val path = block.headingPath
+                    val prefixIfFresh = sectionPrefix(path)
+                    val joiner = if (bufferIsLoneHeading) "\n" else "\n\n"
+
+                    if (buffer.isNotEmpty() && buffer.length + joiner.length + para.length <= safeMax) {
+                        buffer.append(joiner).append(para)
+                        bufferIsLoneHeading = false
+                        continue
+                    }
+
+                    if (buffer.isEmpty() && prefixIfFresh.length + para.length <= safeMax) {
+                        buffer.append(prefixIfFresh).append(para)
+                        bufferIsLoneHeading = false
+                        bufferHeadingPath = path
+                        continue
+                    }
+
+                    // Fits in a single fresh chunk (possibly with tail overlap from same section)
+                    if (prefixIfFresh.length + para.length <= safeMax) {
+                        val prevText = buffer.toString().trim()
+                        val sameSection = !bufferIsLoneHeading && bufferHeadingPath == path
+                        val loneHeading = if (bufferIsLoneHeading) prevText else ""
+                        if (!bufferIsLoneHeading) {
+                            flushBuffer()
+                        } else {
+                            buffer.clear()
+                            bufferIsLoneHeading = false
+                        }
+
+                        if (loneHeading.isNotEmpty() && loneHeading.length + 1 + para.length <= safeMax) {
+                            buffer.append(loneHeading).append('\n').append(para)
+                            bufferHeadingPath = path
+                        } else {
+                            if (loneHeading.isNotEmpty()) chunks.add(loneHeading)
+                            val overlapTail = if (sameSection && safeOverlap > 0) {
+                                extractCleanOverlapTail(prevText, safeOverlap)
+                            } else {
+                                ""
+                            }
+                            if (overlapTail.isNotEmpty() &&
+                                prefixIfFresh.length + overlapTail.length + 2 + para.length <= safeMax
+                            ) {
+                                buffer.append(prefixIfFresh).append(overlapTail).append("\n\n").append(para)
+                            } else {
+                                buffer.append(prefixIfFresh).append(para)
+                            }
+                            bufferHeadingPath = path
+                        }
+                        continue
+                    }
+
+                    // Oversized prose paragraph: split on sentence / newline soft boundaries
+                    val firstPrefix = if (bufferIsLoneHeading) {
+                        val h = buffer.toString().trim()
+                        buffer.clear()
+                        bufferIsLoneHeading = false
+                        if (h.length + 1 < safeMax - 80) "$h\n" else {
+                            chunks.add(h)
+                            prefixIfFresh
+                        }
+                    } else {
+                        flushBuffer()
+                        prefixIfFresh
+                    }
+
+                    val slices = splitLongProseSoftly(
+                        text = para,
+                        firstPrefix = firstPrefix,
+                        contPrefix = prefixIfFresh,
+                        maxChunkChars = safeMax,
+                        overlapChars = safeOverlap
+                    )
+                    chunks.addAll(slices)
+                }
             }
         }
         flushBuffer()
         return chunks.filter { it.isNotBlank() }
+    }
+
+    private fun parseStructuredBlocks(normalized: String): List<DocBlock> {
+        val lines = normalized.split('\n')
+        val blocks = mutableListOf<DocBlock>()
+        val headingStack = Array(6) { "" }
+        val proseLines = mutableListOf<String>()
+
+        fun currentPath(): String = headingStack.filter { it.isNotEmpty() }.joinToString(" > ")
+
+        fun flushProse() {
+            val text = proseLines.joinToString("\n").trim()
+            if (text.isNotEmpty()) {
+                blocks.add(DocBlock.Prose(text = text, headingPath = currentPath()))
+            }
+            proseLines.clear()
+        }
+
+        var i = 0
+        while (i < lines.size) {
+            val line = lines[i]
+
+            // 1. Blank line -> paragraph break
+            if (line.isBlank()) {
+                flushProse()
+                i++
+                continue
+            }
+
+            // 2. Fenced code block (``` or ~~~)
+            val fenceMatch = FENCE_OPEN_REGEX.matchEntire(line)
+            if (fenceMatch != null) {
+                flushProse()
+                val fence = fenceMatch.groupValues[1]
+                val lang = fenceMatch.groupValues[2].trim()
+                val fenceChar = fence[0]
+                val fenceLen = fence.length
+                val codeLines = mutableListOf<String>()
+                i++
+                while (i < lines.size) {
+                    val cur = lines[i]
+                    val trimmed = cur.trim()
+                    if (trimmed.length >= fenceLen && trimmed.all { it == fenceChar }) {
+                        i++
+                        break
+                    }
+                    codeLines.add(cur)
+                    i++
+                }
+                blocks.add(
+                    DocBlock.FencedCode(
+                        fence = fence,
+                        lang = lang,
+                        codeLines = codeLines,
+                        headingPath = currentPath()
+                    )
+                )
+                continue
+            }
+
+            // 3. Markdown ATX heading (# .. ######)
+            val headingMatch = HEADING_REGEX.matchEntire(line)
+            if (headingMatch != null) {
+                flushProse()
+                val level = headingMatch.groupValues[1].length.coerceIn(1, 6)
+                val title = headingMatch.groupValues[2].trim()
+                headingStack[level - 1] = title
+                for (k in level until 6) headingStack[k] = ""
+                blocks.add(
+                    DocBlock.Heading(
+                        level = level,
+                        title = title,
+                        rawLine = line.trim(),
+                        headingPath = currentPath()
+                    )
+                )
+                i++
+                continue
+            }
+
+            // 4. Markdown GFM Table (header row with '|' followed by separator row)
+            if (line.contains('|') && i + 1 < lines.size && isTableSeparatorLine(lines[i + 1])) {
+                flushProse()
+                val headerLine = line.trim()
+                val sepLine = lines[i + 1].trim()
+                val dataRows = mutableListOf<String>()
+                i += 2
+                while (i < lines.size) {
+                    val rowLine = lines[i]
+                    if (rowLine.isBlank() || !rowLine.contains('|')) break
+                    if (HEADING_REGEX.matches(rowLine) || FENCE_OPEN_REGEX.matches(rowLine)) break
+                    dataRows.add(rowLine.trim())
+                    i++
+                }
+                blocks.add(
+                    DocBlock.MarkdownTable(
+                        headerLine = headerLine,
+                        separatorLine = sepLine,
+                        dataRows = dataRows,
+                        headingPath = currentPath()
+                    )
+                )
+                continue
+            }
+
+            // 5. Regular prose line
+            proseLines.add(line)
+            i++
+        }
+        flushProse()
+        return blocks
+    }
+
+    private fun isTableSeparatorLine(line: String): Boolean {
+        val trimmed = line.trim()
+        if (trimmed.isEmpty() || !trimmed.contains('-')) return false
+        if (!trimmed.contains('|')) return false
+        return TABLE_SEP_REGEX.matches(trimmed)
+    }
+
+    private fun extractCleanOverlapTail(prevChunk: String, overlapChars: Int): String {
+        val bodyWithoutHeader = prevChunk
+            .removePrefix(
+                if (prevChunk.startsWith("[章节: ")) {
+                    prevChunk.substringBefore('\n', "") + "\n"
+                } else ""
+            )
+            .trim()
+        if (bodyWithoutHeader.length <= overlapChars) return ""
+        val rawTail = bodyWithoutHeader.takeLast(overlapChars)
+        // Prefer starting the overlap after a newline or sentence terminator if one appears in the first half
+        val searchLimit = rawTail.length / 2
+        for (idx in 0 until searchLimit) {
+            val ch = rawTail[idx]
+            if (ch == '\n' || ch == '。' || ch == '！' || ch == '？' || ch == '；') {
+                val candidate = rawTail.substring(idx + 1).trim()
+                if (candidate.length >= overlapChars / 3) return candidate
+            }
+        }
+        return rawTail.trim()
+    }
+
+    private fun splitLongProseSoftly(
+        text: String,
+        firstPrefix: String,
+        contPrefix: String,
+        maxChunkChars: Int,
+        overlapChars: Int
+    ): List<String> {
+        val out = mutableListOf<String>()
+        var start = 0
+        var isFirst = true
+
+        while (start < text.length) {
+            val prefix = if (isFirst) firstPrefix else contPrefix
+            val budget = (maxChunkChars - prefix.length).coerceAtLeast(80)
+            val hardEnd = (start + budget).coerceAtMost(text.length)
+
+            val end = if (hardEnd >= text.length) {
+                text.length
+            } else {
+                findSoftSplitPoint(text, start, hardEnd)
+            }
+
+            val piece = text.substring(start, end).trim()
+            if (piece.isNotEmpty()) {
+                out.add((prefix + piece).trim())
+            }
+            if (end >= text.length) break
+
+            val minAdvance = (budget / 3).coerceAtLeast(32)
+            var nextStart = (end - overlapChars).coerceAtLeast(start + minAdvance)
+            // Snap overlap start forward past partial ASCII word if needed
+            if (nextStart > start && nextStart < end && text[nextStart - 1].isLetterOrDigit() && text[nextStart].isLetterOrDigit()) {
+                var probe = nextStart
+                while (probe < end && probe - nextStart < 16 && text[probe].isLetterOrDigit()) {
+                    probe++
+                }
+                if (probe < end && !text[probe].isLetterOrDigit()) {
+                    nextStart = probe
+                }
+            }
+            while (nextStart < text.length && text[nextStart].isWhitespace()) {
+                nextStart++
+            }
+            start = nextStart.coerceAtLeast(start + 1)
+            isFirst = false
+        }
+        return out
+    }
+
+    private fun findSoftSplitPoint(text: String, start: Int, hardEnd: Int): Int {
+        val minBound = start + ((hardEnd - start) / 2)
+
+        // Priority 1: newline
+        val nl = text.lastIndexOf('\n', hardEnd - 1)
+        if (nl >= minBound) return nl + 1
+
+        // Priority 2: Chinese / English sentence terminator
+        for (i in hardEnd - 1 downTo minBound) {
+            val ch = text[i]
+            if (ch == '。' || ch == '！' || ch == '？' || ch == '；') {
+                return i + 1
+            }
+            if ((ch == '.' || ch == '!' || ch == '?' || ch == ';') &&
+                (i + 1 >= text.length || text[i + 1].isWhitespace())
+            ) {
+                return i + 1
+            }
+        }
+
+        // Priority 3: clause punctuation
+        for (i in hardEnd - 1 downTo minBound) {
+            val ch = text[i]
+            if (ch == '，' || ch == '、' || ch == '：' || ch == ',') {
+                return i + 1
+            }
+        }
+
+        // Priority 4: whitespace
+        for (i in hardEnd - 1 downTo minBound) {
+            if (text[i].isWhitespace()) return i + 1
+        }
+
+        return hardEnd
     }
 
     /**

@@ -28,6 +28,7 @@ enum class SecurityPolicyMode(val key: String, val label: String) {
 
 enum class ApprovalOutcome {
     APPROVED,
+    APPROVED_SESSION,
     REJECTED,
     TIMEOUT,
     CANCELLED
@@ -42,7 +43,9 @@ data class ApprovalTicket(
     val diffPreview: String = "",
     val argsSummary: String = "",
     val createdAt: Long = System.currentTimeMillis(),
-    val expiresAt: Long = System.currentTimeMillis() + 10 * 60_000L
+    val expiresAt: Long = System.currentTimeMillis() + 10 * 60_000L,
+    val allowSessionTrust: Boolean = false,
+    val sessionTrustScope: String = ""
 )
 
 /**
@@ -218,7 +221,7 @@ object MobileInstructionInspector {
  * Enforces single-use atomic consumption, 10-minute TTL, and immediate cancellation.
  */
 class ApprovalBroker {
-    private val waiters = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    private val waiters = ConcurrentHashMap<String, CompletableDeferred<ApprovalOutcome>>()
     private val _pendingTickets = MutableStateFlow<Map<String, ApprovalTicket>>(emptyMap())
     val pendingTickets: StateFlow<Map<String, ApprovalTicket>> = _pendingTickets.asStateFlow()
 
@@ -226,17 +229,12 @@ class ApprovalBroker {
         ticket: ApprovalTicket,
         timeoutMs: Long = (ticket.expiresAt - System.currentTimeMillis()).coerceIn(5_000L, 10 * 60_000L)
     ): ApprovalOutcome {
-        val deferred = CompletableDeferred<Boolean>()
+        val deferred = CompletableDeferred<ApprovalOutcome>()
         waiters[ticket.ticketId] = deferred
         _pendingTickets.update { it + (ticket.ticketId to ticket) }
 
         return try {
-            val result = withTimeoutOrNull(timeoutMs) { deferred.await() }
-            when (result) {
-                true -> ApprovalOutcome.APPROVED
-                false -> ApprovalOutcome.REJECTED
-                null -> ApprovalOutcome.TIMEOUT
-            }
+            withTimeoutOrNull(timeoutMs) { deferred.await() } ?: ApprovalOutcome.TIMEOUT
         } catch (ce: CancellationException) {
             throw ce
         } finally {
@@ -248,15 +246,20 @@ class ApprovalBroker {
     /**
      * One-time atomic consumption of an approval ticket. Subsequent calls return false.
      */
-    fun resolve(ticketId: String, approved: Boolean): Boolean {
+    fun resolve(ticketId: String, approved: Boolean, trustSession: Boolean = false): Boolean {
         val ticket = _pendingTickets.value[ticketId]
         val deferred = waiters.remove(ticketId) ?: return false
         _pendingTickets.update { it - ticketId }
         if (ticket != null && System.currentTimeMillis() > ticket.expiresAt) {
-            deferred.complete(false)
+            deferred.complete(ApprovalOutcome.REJECTED)
             return false
         }
-        return deferred.complete(approved)
+        val outcome = when {
+            !approved -> ApprovalOutcome.REJECTED
+            trustSession && ticket?.allowSessionTrust == true -> ApprovalOutcome.APPROVED_SESSION
+            else -> ApprovalOutcome.APPROVED
+        }
+        return deferred.complete(outcome)
     }
 
     fun cancelConversation(conversationId: String) {

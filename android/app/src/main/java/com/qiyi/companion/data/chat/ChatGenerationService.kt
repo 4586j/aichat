@@ -54,6 +54,21 @@ class ChatGenerationService : Service() {
         }
     }
 
+    override fun onTimeout(startId: Int) {
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopSelf(startId)
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopSelf(startId)
+    }
+
+    override fun onDestroy() {
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        super.onDestroy()
+    }
+
     private fun ensureChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -87,7 +102,7 @@ class ChatGenerationService : Service() {
             "「$speaker」正在整理回复…"
         }
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_qiyi)
             .setContentTitle(title)
             .setContentText("可自由切换界面或切后台，答完后自动保存")
             .setContentIntent(pi)
@@ -108,19 +123,18 @@ class ChatGenerationService : Service() {
 
         fun update(context: Context, speakerName: String, activeCount: Int) {
             runCatching {
-                val intent = Intent(context, ChatGenerationService::class.java).apply {
-                    action = if (activeCount > 0) ACTION_START else ACTION_STOP
-                    putExtra(EXTRA_ACTIVE_COUNT, activeCount)
-                    putExtra(EXTRA_SPEAKER_NAME, speakerName)
-                }
+                val intent = Intent(context, ChatGenerationService::class.java)
                 if (activeCount > 0) {
+                    intent.action = ACTION_START
+                    intent.putExtra(EXTRA_ACTIVE_COUNT, activeCount)
+                    intent.putExtra(EXTRA_SPEAKER_NAME, speakerName)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         context.startForegroundService(intent)
                     } else {
                         context.startService(intent)
                     }
                 } else {
-                    context.startService(intent)
+                    context.stopService(intent)
                 }
             }
         }

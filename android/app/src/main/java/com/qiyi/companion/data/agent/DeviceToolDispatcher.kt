@@ -50,12 +50,12 @@ class DeviceToolDispatcher(
         ))
         add(toolDef(
             name = "device_read_file",
-            description = "读取用户已授权手机目录中的文本/Markdown/JSON/代码文件（带行号，安全只读）。",
+            description = "读取用户已授权手机目录中的文档（支持文本/Markdown/代码以及 Word(.docx)/PPT(.pptx)/Excel(.xlsx)/PDF(.pdf)，带行号，安全只读）。",
             params = buildJsonObject {
                 put("type", "object")
                 put("properties", buildJsonObject {
                     put("dir_alias", buildJsonObject { put("type", "string"); put("description", "授权目录别名，省略则默认第一个目录") })
-                    put("path", buildJsonObject { put("type", "string"); put("description", "文件相对路径，例如 todo.md 或 notes/plan.md") })
+                    put("path", buildJsonObject { put("type", "string"); put("description", "文件相对路径，例如 todo.md 或 report.docx") })
                     put("start_line", buildJsonObject { put("type", "integer"); put("description", "起始行号，默认 1") })
                     put("max_lines", buildJsonObject { put("type", "integer"); put("description", "最多读取行数，默认 200") })
                 })
@@ -64,7 +64,7 @@ class DeviceToolDispatcher(
         ))
         add(toolDef(
             name = "device_search_files",
-            description = "在用户已授权手机文件夹内按文件名或正文关键词搜索文件。",
+            description = "在用户已授权手机文件夹内按文件名或正文关键词搜索文件（支持文本与 Word/PPT/Excel/PDF）。",
             params = buildJsonObject {
                 put("type", "object")
                 put("properties", buildJsonObject {
@@ -256,11 +256,16 @@ class DeviceToolDispatcher(
         var preparedDelete: PreparedFileDelete? = null
         val (title, summary, diffPreview) = when (cleanName) {
             "device_write_file" -> {
+                val writeMode = args["mode"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase() ?: "patch"
+                val targetText = args["target_text"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                if (writeMode == "patch" && targetText.isEmpty()) {
+                    throw IllegalArgumentException("device_write_file 的 patch 模式必须提供非空的 target_text 原文片段。")
+                }
                 val pw = fileWorkspace.prepareWrite(
                     dirAlias = args["dir_alias"]?.jsonPrimitive?.contentOrNull,
                     relativePath = args["path"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                    mode = args["mode"]?.jsonPrimitive?.contentOrNull ?: "patch",
-                    targetText = args["target_text"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    mode = writeMode,
+                    targetText = targetText,
                     content = args["content"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 )
                 preparedWrite = pw
@@ -288,12 +293,20 @@ class DeviceToolDispatcher(
                 Triple("打开手机应用：$app", "将拉起本机已安装应用「$app」。", "")
             }
             "device_set_alarm" -> {
-                val mode = args["mode"]?.jsonPrimitive?.contentOrNull ?: "alarm"
+                val mode = args["mode"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+                require(mode == "alarm" || mode == "timer") { "device_set_alarm 的 mode 必须为 alarm 或 timer。" }
                 val label = args["label"]?.jsonPrimitive?.contentOrNull.orEmpty().ifBlank { "栖忆提醒" }
                 val detail = if (mode == "timer") {
-                    "倒计时 ${args["seconds"]?.jsonPrimitive?.intOrNull ?: 60} 秒"
+                    val secs = args["seconds"]?.jsonPrimitive?.intOrNull
+                    require(secs != null && secs >= 1) { "timer 模式必须提供大于 0 的 seconds 秒数。" }
+                    "倒计时 $secs 秒"
                 } else {
-                    String.format("%02d:%02d", args["hour"]?.jsonPrimitive?.intOrNull ?: 0, args["minute"]?.jsonPrimitive?.intOrNull ?: 0)
+                    val h = args["hour"]?.jsonPrimitive?.intOrNull
+                    val m = args["minute"]?.jsonPrimitive?.intOrNull
+                    require(h != null && h in 0..23 && m != null && m in 0..59) {
+                        "alarm 模式必须提供有效的 hour (0~23) 与 minute (0~59)，不可省略。"
+                    }
+                    String.format("%02d:%02d", h, m)
                 }
                 Triple("设置系统${if (mode == "timer") "计时器" else "闹钟"}", "$detail · 标签：$label", "")
             }
@@ -340,7 +353,7 @@ class DeviceToolDispatcher(
                 onWaitingApproval(null)
             }
             when (outcome) {
-                ApprovalOutcome.APPROVED -> decision = "approved"
+                ApprovalOutcome.APPROVED, ApprovalOutcome.APPROVED_SESSION -> decision = "approved"
                 ApprovalOutcome.REJECTED -> {
                     recordAudit(auditId, conversationId, cleanName, risk, maskedArgs, "rejected", "用户拒绝执行")
                     return "用户已拒绝执行「$title」。请尊重用户决定，不要重复发起该调用。"

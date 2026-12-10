@@ -1,9 +1,16 @@
 package com.qiyi.companion.ui.screens
 
-import android.graphics.Bitmap
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.speech.RecognizerIntent
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import com.qiyi.companion.data.QiYiRepository
+import com.qiyi.companion.data.media.GardenCardImageExporter
+import com.qiyi.companion.data.media.VoiceAssistantEngine
 import android.graphics.BitmapFactory
-import android.provider.OpenableColumns
-import android.util.Base64
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -35,6 +42,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -48,19 +56,32 @@ import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BookmarkAdd
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Compress
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.LibraryBooks
 import androidx.compose.material.icons.filled.MailOutline
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.ShortText
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material3.AlertDialog
@@ -81,9 +102,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -93,11 +116,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -112,13 +138,21 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.qiyi.companion.data.agent.ApprovalTicket
 import com.qiyi.companion.data.context.ContextPressureLevel
+import com.qiyi.companion.data.document.ChatAttachmentResult
+import com.qiyi.companion.data.document.DocumentTextExtractor
 import com.qiyi.companion.data.db.ConversationEntity
 import com.qiyi.companion.data.db.MessageEntity
+import com.qiyi.companion.data.db.MusicTrackEntity
 import com.qiyi.companion.data.db.PersonaEntity
+import com.qiyi.companion.data.agent.DocumentExporter
+import com.qiyi.companion.data.agent.UserQuestionTicket
 import com.qiyi.companion.data.knowledge.CitationItem
 import com.qiyi.companion.data.knowledge.KnowledgeEngine
+import com.qiyi.companion.data.media.AvatarImageHelper
+import com.qiyi.companion.data.media.musicSourceLabel
 import com.qiyi.companion.data.media.StickerCard
 import com.qiyi.companion.data.media.StickerCatalog
+import com.qiyi.companion.data.network.AgentPlanState
 import com.qiyi.companion.data.usage.UsageAnalytics
 import com.qiyi.companion.ui.QiYiViewModel
 import com.qiyi.companion.ui.QuotaCheckpointState
@@ -130,18 +164,23 @@ import com.qiyi.companion.ui.theme.GardenSealAvatar
 import com.qiyi.companion.ui.theme.GardenTagPill
 import com.qiyi.companion.ui.theme.GardenWindowButton
 import com.qiyi.companion.ui.theme.IosSquircleShape
+import com.qiyi.companion.ui.theme.ComposerSeason
 import com.qiyi.companion.ui.theme.LiquidGlassSurface
 import com.qiyi.companion.ui.theme.LocalGardenColors
+import com.qiyi.companion.ui.theme.SeasonalComposerCornerOverlay
+import com.qiyi.companion.ui.theme.SeasonalComposerTopStrip
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
-import java.io.ByteArrayOutputStream
-import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import java.io.File
 import java.util.Locale
-import java.util.UUID
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -149,6 +188,8 @@ fun ChatScreen(
     viewModel: QiYiViewModel,
     onWriteAsMail: (subject: String, body: String) -> Unit = { _, _ -> },
     onOpenGroupDialog: () -> Unit = {},
+    onOpenMiniApp: (slug: String) -> Unit = {},
+    voiceTriggerToken: Int = 0,
     modifier: Modifier = Modifier
 ) {
     val personas by viewModel.personas.collectAsStateWithLifecycle()
@@ -164,8 +205,18 @@ fun ChatScreen(
     val contextUsage by viewModel.contextUsage.collectAsStateWithLifecycle()
     val isCompacting by viewModel.isCompacting.collectAsStateWithLifecycle()
     val pendingApprovals by viewModel.pendingApprovals.collectAsStateWithLifecycle()
+    val pendingQuestions by viewModel.pendingQuestions.collectAsStateWithLifecycle()
+    val agentSkills by viewModel.agentSkills.collectAsStateWithLifecycle()
+    val mcpServers by viewModel.mcpServers.collectAsStateWithLifecycle()
+    val miniApps by viewModel.miniApps.collectAsStateWithLifecycle()
+    val musicState by viewModel.musicState.collectAsStateWithLifecycle()
     val activeApprovals = remember(pendingApprovals, activeConversationId) {
         pendingApprovals.values
+            .filter { activeConversationId == null || it.conversationId == activeConversationId }
+            .sortedBy { it.createdAt }
+    }
+    val activeQuestions = remember(pendingQuestions, activeConversationId) {
+        pendingQuestions.values
             .filter { activeConversationId == null || it.conversationId == activeConversationId }
             .sortedBy { it.createdAt }
     }
@@ -174,40 +225,248 @@ fun ChatScreen(
     val activePersona = personas.firstOrNull { it.id == activePersonaId } ?: personas.firstOrNull()
     val effectiveModel = viewModel.effectiveModelFor(activePersona)
     val isGroup = activeConversation?.isGroup == true
+    val activeGroupCount = remember(activeConversation, personaMap) {
+        activeConversation?.participantIds
+            ?.split(",")
+            ?.map { it.trim() }
+            ?.count { it.isNotEmpty() && it in personaMap }
+            ?: 0
+    }
 
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    var draft by rememberSaveable { mutableStateOf("") }
+    val coroutineScope = rememberCoroutineScope()
+    val draft by viewModel.draftText.collectAsStateWithLifecycle()
     var composerCollapsed by rememberSaveable { mutableStateOf(false) }
     var showChatStateDrawer by rememberSaveable { mutableStateOf(false) }
     var showChatStateDialog by remember { mutableStateOf(false) }
     var showLinkageDialog by remember { mutableStateOf(false) }
+    var showExtensionsSheet by remember { mutableStateOf(false) }
     var showContextSheet by remember { mutableStateOf(false) }
+    var showModelSwitchSheet by remember { mutableStateOf(false) }
     var personaMenuExpanded by remember { mutableStateOf(false) }
-    var showHistorySheet by remember { mutableStateOf(false) }
-    var showGroupDialog by remember { mutableStateOf(false) }
-    var pendingExportMd by remember { mutableStateOf<String?>(null) }
     var lightboxImagePath by remember { mutableStateOf<String?>(null) }
+    var pendingSaveExportFile by remember { mutableStateOf<java.io.File?>(null) }
+    var editingUserMessage by remember { mutableStateOf<MessageEntity?>(null) }
+    var draftBeforeVoice by remember { mutableStateOf("") }
+
+    val voiceEngine = remember(context) { VoiceAssistantEngine(context) }
+    DisposableEffect(voiceEngine) {
+        onDispose { voiceEngine.release() }
+    }
+    val isVoiceListening by voiceEngine.isListening.collectAsStateWithLifecycle()
+    val isRecordingAudio by voiceEngine.isRecordingAudio.collectAsStateWithLifecycle()
+    var isTranscribingAudio by remember { mutableStateOf(false) }
+    val speakingMessageId by voiceEngine.speakingMessageId.collectAsStateWithLifecycle()
+
+    val speechActivityLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        if (res.resultCode == Activity.RESULT_OK) {
+            val spoken = res.data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+                ?.trim()
+                .orEmpty()
+            if (spoken.isNotEmpty()) {
+                val base = draftBeforeVoice.trimEnd()
+                val merged = if (base.isEmpty()) spoken else "$base $spoken"
+                viewModel.updateDraftText(merged)
+            }
+        }
+    }
+
+    fun launchSystemSpeechDialogFallback() {
+        val intent = VoiceAssistantEngine.buildSpeechActivityIntent(context)
+        if (intent.resolveActivity(context.packageManager) != null) {
+            runCatching { speechActivityLauncher.launch(intent) }
+                .onFailure {
+                    viewModel.notify("当前手机未启用系统语音服务，可在「设置 → 语音转文字」配置免费 SenseVoice/Whisper，或用键盘语音键。")
+                }
+        } else {
+            viewModel.notify("当前手机未启用系统语音服务，可在「设置 → 语音转文字」配置免费 SenseVoice/Whisper，或用键盘语音键。")
+        }
+    }
+
+    fun stopRecordingAndTranscribe() {
+        val audioFile = voiceEngine.stopAudioRecording()
+        if (audioFile == null) {
+            viewModel.notify("录音时间太短，请再试一次。")
+            return
+        }
+        isTranscribingAudio = true
+        viewModel.notify("正在将录音转为文字…")
+        coroutineScope.launch {
+            viewModel.transcribeRecordedAudio(audioFile)
+                .onSuccess { text ->
+                    if (text.isNotBlank()) {
+                        val base = draftBeforeVoice.trimEnd()
+                        val merged = if (base.isEmpty()) text else "$base $text"
+                        viewModel.updateDraftText(merged)
+                    } else {
+                        viewModel.notify("未识别到有效语音内容。")
+                    }
+                }
+                .onFailure { err ->
+                    viewModel.notify(err.message ?: "语音转文字失败。")
+                }
+            isTranscribingAudio = false
+        }
+    }
+
+    fun beginVoiceInput() {
+        if (isTranscribingAudio) return
+        draftBeforeVoice = draft
+        if (settings.sttModel.isNotBlank()) {
+            val started = voiceEngine.startAudioRecording { err -> viewModel.notify(err) }
+            if (started) {
+                viewModel.notify("录音中…说完后再次点击红色停止按钮即可转文字")
+            }
+            return
+        }
+        voiceEngine.startListening(
+            onPartial = { partial ->
+                val base = draftBeforeVoice.trimEnd()
+                val merged = if (base.isEmpty()) partial else "$base $partial"
+                viewModel.updateDraftText(merged)
+            },
+            onFinal = { finalText ->
+                val base = draftBeforeVoice.trimEnd()
+                val merged = if (base.isEmpty()) finalText else "$base $finalText"
+                viewModel.updateDraftText(merged)
+            },
+            onError = { errMsg ->
+                viewModel.notify(errMsg)
+            },
+            onFallbackToActivity = {
+                launchSystemSpeechDialogFallback()
+            }
+        )
+    }
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            beginVoiceInput()
+        } else {
+            viewModel.notify("未授予麦克风权限，无法使用语音输入。")
+        }
+    }
+
+    val haptic = LocalHapticFeedback.current
+    fun tickHaptic() {
+        if (settings.hapticFeedbackEnabled) {
+            runCatching { haptic.performHapticFeedback(HapticFeedbackType.LongPress) }
+        }
+    }
+
+    var showSnippetsSheet by remember { mutableStateOf(false) }
+    var extractingMemories by remember { mutableStateOf(false) }
+    var extractedMemoryCandidates by remember { mutableStateOf<List<QiYiRepository.MemoryCandidate>?>(null) }
+    val knowledgeTagsVersion by viewModel.knowledgeTagsVersion.collectAsStateWithLifecycle()
+    val allKbTags = remember(knowledgeTagsVersion) { viewModel.allKnowledgeTags() }
+    val activeScopeTags = remember(knowledgeTagsVersion, activeConversationId) {
+        viewModel.scopeTagsForConversation(activeConversationId)
+    }
+
+    var pendingCameraFile by remember { mutableStateOf<File?>(null) }
+    val cameraCaptureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        val photoFile = pendingCameraFile
+        pendingCameraFile = null
+        if (!success || photoFile == null || !photoFile.exists()) {
+            photoFile?.delete()
+            return@rememberLauncherForActivityResult
+        }
+        coroutineScope.launch(Dispatchers.IO) {
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", photoFile)
+            val res = runCatching { AvatarImageHelper.encodeChatImageFromUri(context, uri, maxDim = 1280) }
+            photoFile.delete()
+            withContext(Dispatchers.Main) {
+                res.onSuccess { (imgName, dataUri, localPath) ->
+                    viewModel.addDraftImage(imgName, dataUri, localPath)
+                    viewModel.notify("拍照成功，已添加为图片附件。")
+                }.onFailure {
+                    viewModel.notify(it.message ?: "处理拍照图片失败。")
+                }
+            }
+        }
+    }
+
+    fun launchCameraCapture() {
+        runCatching {
+            val dir = File(context.cacheDir, "camera_captures").apply { mkdirs() }
+            val tempFile = File(dir, "cam_${System.currentTimeMillis()}.jpg")
+            pendingCameraFile = tempFile
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", tempFile)
+            cameraCaptureLauncher.launch(uri)
+        }.onFailure {
+            pendingCameraFile?.delete()
+            pendingCameraFile = null
+            viewModel.notify("无法调用系统相机：${it.message ?: "未知错误"}")
+        }
+    }
+
+    LaunchedEffect(voiceTriggerToken) {
+        if (voiceTriggerToken > 0 && !isVoiceListening) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                beginVoiceInput()
+            } else {
+                audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+    }
+
+    val saveExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("*/*")
+    ) { uri ->
+        val file = pendingSaveExportFile
+        pendingSaveExportFile = null
+        if (uri == null || file == null) return@rememberLauncherForActivityResult
+        coroutineScope.launch(Dispatchers.IO) {
+            val res = runCatching {
+                val bytes = file.readBytes()
+                context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                    ?: throw IllegalStateException("无法写入目标文件。")
+            }
+            withContext(Dispatchers.Main) {
+                res.onSuccess { viewModel.notify("已保存到手机：${file.name}") }
+                    .onFailure { viewModel.notify(it.message ?: "保存导出文件失败。") }
+            }
+        }
+    }
 
     val attachFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            var displayName = "附件.txt"
-            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) displayName = cursor.getString(idx) ?: displayName
+        coroutineScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                DocumentTextExtractor.extractForChatAttachment(context, uri, maxChars = 24_000)
+            }
+            withContext(Dispatchers.Main) {
+                result.onSuccess { res ->
+                    when (res) {
+                        is ChatAttachmentResult.TextDocument -> {
+                            viewModel.addDraftAttachment(res.displayName, res.content)
+                        }
+                        is ChatAttachmentResult.ScannedPdfImages -> {
+                            res.renderedPages.forEach { (name, dataUri, localPath) ->
+                                viewModel.addDraftImage(name, dataUri, localPath)
+                            }
+                            viewModel.notify("检测到扫描版 PDF（共 ${res.totalPages} 页），已自动将前 ${res.renderedPages.size} 页转为高清图片附件。")
+                        }
+                    }
+                }.onFailure {
+                    viewModel.notify(it.message ?: "读取附件失败。")
                 }
             }
-            val text = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                ?: throw IllegalStateException("无法读取附件文件。")
-            displayName to text
-        }.onSuccess { (name, text) ->
-            viewModel.addDraftAttachment(name, text)
-        }.onFailure {
-            viewModel.notify(it.message ?: "读取附件失败。")
         }
     }
 
@@ -215,61 +474,23 @@ fun ChatScreen(
         contract = ActivityResultContracts.GetContent()
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            var displayName = "图片.jpg"
-            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) displayName = cursor.getString(idx) ?: displayName
+        coroutineScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                AvatarImageHelper.encodeChatImageFromUri(context, uri, maxDim = 1280)
+            }
+            withContext(Dispatchers.Main) {
+                result.onSuccess { (name, dataUri, localPath) ->
+                    viewModel.addDraftImage(name, dataUri, localPath)
+                }.onFailure {
+                    viewModel.notify(it.message ?: "读取图片失败。")
                 }
             }
-            val rawBitmap = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
-                ?: throw IllegalStateException("无法解码所选图片。")
-            val maxDim = 1280
-            val scale = minOf(1f, maxDim.toFloat() / maxOf(rawBitmap.width, rawBitmap.height).coerceAtLeast(1))
-            val scaled = if (scale < 1f) {
-                Bitmap.createScaledBitmap(
-                    rawBitmap,
-                    (rawBitmap.width * scale).toInt().coerceAtLeast(1),
-                    (rawBitmap.height * scale).toInt().coerceAtLeast(1),
-                    true
-                )
-            } else {
-                rawBitmap
-            }
-            val out = ByteArrayOutputStream()
-            scaled.compress(Bitmap.CompressFormat.JPEG, 82, out)
-            val jpegBytes = out.toByteArray()
-            val imgDir = File(context.filesDir, "chat_images").apply { mkdirs() }
-            val destFile = File(imgDir, "img_${UUID.randomUUID()}.jpg")
-            destFile.writeBytes(jpegBytes)
-            val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
-            Triple(displayName, "data:image/jpeg;base64,$b64", destFile.absolutePath)
-        }.onSuccess { (name, dataUri, localPath) ->
-            viewModel.addDraftImage(name, dataUri, localPath)
-        }.onFailure {
-            viewModel.notify(it.message ?: "读取图片失败。")
-        }
-    }
-
-    val exportMdLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("text/markdown")
-    ) { uri ->
-        val md = pendingExportMd
-        pendingExportMd = null
-        if (uri == null || md == null) return@rememberLauncherForActivityResult
-        runCatching {
-            context.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { it.write(md) }
-                ?: throw IllegalStateException("无法写入 Markdown 文件。")
-        }.onSuccess {
-            viewModel.notify("对话已导出为 Markdown 文件。")
-        }.onFailure {
-            viewModel.notify(it.message ?: "导出对话失败。")
         }
     }
 
     val listState = rememberLazyListState()
-    val coroutineScope = rememberCoroutineScope()
+    var lastSyncedConversationKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var lastSyncedMessageCount by rememberSaveable { mutableIntStateOf(-1) }
 
     val showScrollToBottom by remember {
         derivedStateOf {
@@ -279,10 +500,28 @@ fun ChatScreen(
         }
     }
 
-    LaunchedEffect(messages.size, streaming.content.length, streaming.reasoning.length) {
+    val convScrollKey = activeConversationId ?: "new:${activePersonaId.orEmpty()}"
+    LaunchedEffect(convScrollKey, messages.size) {
         val targetIndex = messages.size + if (streaming.isStreaming) 1 else 0
+        val conversationChanged = lastSyncedConversationKey != convScrollKey
+        val hasNewMessages = lastSyncedMessageCount in 0 until messages.size
         if (targetIndex > 0) {
-            listState.animateScrollToItem(targetIndex - 1)
+            if (conversationChanged) {
+                listState.scrollToItem(targetIndex - 1)
+            } else if (hasNewMessages && !showScrollToBottom) {
+                listState.scrollToItem(targetIndex - 1)
+            }
+        }
+        lastSyncedConversationKey = convScrollKey
+        lastSyncedMessageCount = messages.size
+    }
+
+    LaunchedEffect(streaming.isStreaming, streaming.content.length, streaming.reasoning.length, streaming.toolTrace.length) {
+        if (streaming.isStreaming && !showScrollToBottom) {
+            val targetIndex = messages.size + 1
+            if (targetIndex > 0) {
+                listState.scrollToItem(targetIndex - 1)
+            }
         }
     }
 
@@ -329,7 +568,7 @@ fun ChatScreen(
                             Column(modifier = Modifier.weight(1f, fill = false)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
-                                        text = if (isGroup) "群聊（${activeConversation?.participantIds?.split(",")?.size ?: 0}人）" else activePersona?.name ?: "望舒",
+                                        text = if (isGroup) "群聊（${activeGroupCount}人）" else activePersona?.name ?: "望舒",
                                         style = MaterialTheme.typography.titleSmall,
                                         color = garden.ink,
                                         maxLines = 1,
@@ -448,7 +687,12 @@ fun ChatScreen(
                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     GardenWindowButton(
-                        text = "当前状态",
+                        text = "模型",
+                        primary = showModelSwitchSheet,
+                        onClick = { showModelSwitchSheet = true }
+                    )
+                    GardenWindowButton(
+                        text = "状态",
                         primary = showChatStateDrawer,
                         onClick = { showChatStateDrawer = !showChatStateDrawer }
                     )
@@ -663,6 +907,98 @@ fun ChatScreen(
                             color = garden.bamboo
                         )
                     }
+
+                    HorizontalDivider(color = garden.lineSoft, modifier = Modifier.padding(horizontal = 10.dp))
+
+                    // Section D: Scoped Knowledge Base Tags + Auto Memory Extraction
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = if (activeScopeTags.isEmpty()) "书阁范围：全书阁" else "书阁限定：${activeScopeTags.joinToString("、")}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (activeScopeTags.isEmpty()) garden.muted else garden.bamboo,
+                                fontWeight = if (activeScopeTags.isEmpty()) FontWeight.Normal else FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = if (extractingMemories) "提炼中…" else "提炼本对话记忆",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Medium,
+                                color = if (extractingMemories) garden.muted else garden.bamboo,
+                                modifier = Modifier.clickable(enabled = !extractingMemories && activeConversationId != null) {
+                                    val cid = activeConversationId ?: return@clickable
+                                    extractingMemories = true
+                                    coroutineScope.launch {
+                                        viewModel.extractMemoryCandidatesFromConversation(cid)
+                                            .onSuccess { list ->
+                                                if (list.isEmpty()) {
+                                                    viewModel.notify("本对话暂无新的可沉淀长期记忆。")
+                                                } else {
+                                                    extractedMemoryCandidates = list
+                                                }
+                                            }
+                                            .onFailure { viewModel.notify(it.message ?: "提炼记忆失败。") }
+                                        extractingMemories = false
+                                    }
+                                }
+                            )
+                        }
+                        if (allKbTags.isNotEmpty() && activeConversationId != null) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                val cid = activeConversationId!!
+                                Surface(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .clickable { viewModel.setConversationScopeTags(cid, emptySet()) },
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = if (activeScopeTags.isEmpty()) garden.bamboo else garden.paper,
+                                    border = BorderStroke(0.6.dp, if (activeScopeTags.isEmpty()) garden.bamboo else garden.lineSoft)
+                                ) {
+                                    Text(
+                                        text = "全书阁",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (activeScopeTags.isEmpty()) garden.paperCard else garden.ink,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                                allKbTags.forEach { tag ->
+                                    val selected = tag in activeScopeTags
+                                    Surface(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .clickable {
+                                                val next = if (selected) activeScopeTags - tag else activeScopeTags + tag
+                                                viewModel.setConversationScopeTags(cid, next)
+                                            },
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = if (selected) garden.bamboo else garden.paper,
+                                        border = BorderStroke(0.6.dp, if (selected) garden.bamboo else garden.lineSoft)
+                                    ) {
+                                        Text(
+                                            text = "#$tag",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (selected) garden.paperCard else garden.ink,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -682,6 +1018,19 @@ fun ChatScreen(
                 .weight(1f)
                 .fillMaxWidth()
         ) {
+            val chatBgBitmap = remember(garden.chatBackgroundPath, settings.safeModeActive) {
+                if (settings.safeModeActive || garden.chatBackgroundPath.isBlank()) null
+                else runCatching { BitmapFactory.decodeFile(garden.chatBackgroundPath)?.asImageBitmap() }.getOrNull()
+            }
+            if (chatBgBitmap != null) {
+                Image(
+                    bitmap = chatBgBitmap,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    alpha = garden.chatBackgroundAlpha.coerceIn(0.02f, 0.75f),
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
@@ -694,7 +1043,7 @@ fun ChatScreen(
                             persona = activePersona,
                             effectiveModel = effectiveModel,
                             isGroup = isGroup,
-                            onSelectPrompt = { promptText -> draft = promptText }
+                            onSelectPrompt = { promptText -> viewModel.updateDraftText(promptText) }
                         )
                     }
                 }
@@ -709,7 +1058,8 @@ fun ChatScreen(
                         onBranch = { viewModel.branchFromMessage(msg.id) },
                         onRemember = { viewModel.rememberFromChat(msg.content) },
                         onCopy = {
-                            clipboard.setText(AnnotatedString(msg.content))
+                            val cleanCopy = DocumentExporter.stripActionTagsForDisplay(msg.content).ifBlank { msg.content }
+                            clipboard.setText(AnnotatedString(cleanCopy))
                             viewModel.notify("已复制到剪贴板")
                         },
                         onRegenerate = { viewModel.regenerateAssistantMessage(msg) },
@@ -717,7 +1067,79 @@ fun ChatScreen(
                             val title = activeConversation?.title?.ifBlank { "栖忆对谈摘录" } ?: "栖忆对谈摘录"
                             onWriteAsMail(title, msg.content)
                         },
-                        onPreviewImage = { path -> lightboxImagePath = path }
+                        onPreviewImage = { path -> lightboxImagePath = path },
+                        miniAppLookup = remember(miniApps) { miniApps.associateBy { it.slug.lowercase() } },
+                        onOpenMiniApp = onOpenMiniApp,
+                        onCopyRichText = { text, notice ->
+                            clipboard.setText(AnnotatedString(text))
+                            viewModel.notify(notice)
+                        },
+                        onSaveHtmlAsMiniApp = { title, html ->
+                            viewModel.saveMiniApp(
+                                existingId = null,
+                                slug = "",
+                                name = title,
+                                description = "由对话自定义视觉卡片收藏",
+                                icon = "🎨",
+                                htmlContent = html
+                            )
+                        },
+                        currentPlayingTrackId = musicState.currentTrack?.id,
+                        isMusicPlaying = musicState.isPlaying,
+                        resolveMusicBatch = { batchId -> viewModel.resolveMusicPickBatch(batchId) },
+                        onPlayMusicCandidate = { track, batch -> viewModel.playCandidateTrack(track, batch) },
+                        resolveMessagePlan = { msgId -> viewModel.getMessagePlan(msgId) },
+                        onSaveExport = { safeFilename ->
+                            val file = viewModel.resolveExportedDocument(safeFilename)
+                            if (file != null) {
+                                pendingSaveExportFile = file
+                                saveExportLauncher.launch(file.name)
+                            } else {
+                                viewModel.notify("未找到导出文件：$safeFilename")
+                            }
+                        },
+                        onShareExport = { safeFilename ->
+                            val file = viewModel.resolveExportedDocument(safeFilename)
+                            if (file != null) {
+                                val intent = Intent.createChooser(DocumentExporter.buildShareIntent(context, file), "分享 $safeFilename")
+                                runCatching { context.startActivity(intent) }
+                                    .onFailure { viewModel.notify("暂无可接收此文件的应用：${it.message}") }
+                            } else {
+                                viewModel.notify("未找到导出文件：$safeFilename")
+                            }
+                        },
+                        isSpeaking = speakingMessageId == msg.id,
+                        onToggleSpeak = {
+                            voiceEngine.toggleSpeak(msg.id, msg.content) { err -> viewModel.notify(err) }
+                        },
+                        onArchiveToKnowledge = { viewModel.archiveMessageToKnowledge(msg) },
+                        onEditResend = { editingUserMessage = msg },
+                        onShareCardImage = {
+                            val speaker = msg.senderName?.ifBlank { null } ?: senderRole?.name ?: "望舒"
+                            val isDark = garden.paper.luminance() < 0.35f
+                            coroutineScope.launch(Dispatchers.IO) {
+                                val res = runCatching {
+                                    GardenCardImageExporter.renderLongImageToCache(
+                                        context = context,
+                                        speakerName = speaker,
+                                        rawContent = msg.content,
+                                        isDarkTheme = isDark
+                                    )
+                                }
+                                withContext(Dispatchers.Main) {
+                                    res.onSuccess { imgFile ->
+                                        val shareIntent = Intent.createChooser(
+                                            GardenCardImageExporter.buildShareImageIntent(context, imgFile),
+                                            "分享栖忆宣纸长图"
+                                        )
+                                        runCatching { context.startActivity(shareIntent) }
+                                            .onFailure { viewModel.notify("暂无可接收图片的应用：${it.message}") }
+                                    }.onFailure { err ->
+                                        viewModel.notify("生成长图失败：${err.message ?: "未知错误"}")
+                                    }
+                                }
+                            }
+                        }
                     )
                     if (contextUsage.hasCompaction && activeConversation?.compactedUpToMessageId == msg.id) {
                         Spacer(Modifier.height(10.dp))
@@ -768,8 +1190,28 @@ fun ChatScreen(
                     items(activeApprovals, key = { "approval_${it.ticketId}" }) { ticket ->
                         ApprovalTicketCard(
                             ticket = ticket,
-                            onApprove = { viewModel.resolveApproval(ticket.ticketId, approved = true) },
-                            onReject = { viewModel.resolveApproval(ticket.ticketId, approved = false) }
+                            onApprove = { trustSession ->
+                                tickHaptic()
+                                viewModel.resolveApproval(ticket.ticketId, approved = true, trustSession = trustSession)
+                            },
+                            onReject = {
+                                tickHaptic()
+                                viewModel.resolveApproval(ticket.ticketId, approved = false)
+                            }
+                        )
+                    }
+                }
+
+                if (activeQuestions.isNotEmpty()) {
+                    items(activeQuestions, key = { "question_${it.ticketId}" }) { qTicket ->
+                        UserQuestionCard(
+                            ticket = qTicket,
+                            onSubmit = { selected, custom ->
+                                viewModel.answerUserQuestion(qTicket.ticketId, selected, custom, skipped = false)
+                            },
+                            onSkip = {
+                                viewModel.answerUserQuestion(qTicket.ticketId, emptyList(), "", skipped = true)
+                            }
                         )
                     }
                 }
@@ -841,6 +1283,48 @@ fun ChatScreen(
                 .background(garden.paper)
                 .padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 10.dp)
         ) {
+            // /slug Skill Quick Completion Pills
+            val enabledSkills = remember(agentSkills) { agentSkills.filter { it.enabled } }
+            val matchingSlashSkills = remember(draft, enabledSkills) {
+                val trimmed = draft.trimStart()
+                if (trimmed.startsWith("/") && !trimmed.contains(" ") && !trimmed.contains("\n")) {
+                    val q = trimmed.removePrefix("/").lowercase()
+                    enabledSkills.filter {
+                        q.isEmpty() || it.slug.contains(q, ignoreCase = true) || it.name.contains(q, ignoreCase = true)
+                    }.take(6)
+                } else {
+                    emptyList()
+                }
+            }
+            if (matchingSlashSkills.isNotEmpty() && !composerCollapsed) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(bottom = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    matchingSlashSkills.forEach { skill ->
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable { viewModel.updateDraftText("/${skill.slug} ") },
+                            shape = RoundedCornerShape(999.dp),
+                            color = garden.bambooSoft,
+                            border = BorderStroke(0.7.dp, garden.bamboo.copy(alpha = 0.35f))
+                        ) {
+                            Text(
+                                text = "/${skill.slug} · ${skill.name}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = garden.bambooDark,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
             if (composerCollapsed) {
                 Surface(
                     modifier = Modifier
@@ -884,18 +1368,40 @@ fun ChatScreen(
                     }
                 }
             } else {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = IosSquircleShape(28.dp),
-                    color = garden.paperCard,
-                    shadowElevation = if (composerFocused) 5.dp else 2.5.dp,
-                    border = BorderStroke(if (composerFocused) 1.1.dp else 0.75.dp, composerBorderColor)
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 16.dp, end = 12.dp, top = 14.dp, bottom = 10.dp)
+                val activeSeason = remember(settings.composerSeasonMode) {
+                    ComposerSeason.resolve(settings.composerSeasonMode)
+                }
+                val isDarkTheme = garden.paper.luminance() < 0.35f
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    if (activeSeason != null) {
+                        SeasonalComposerTopStrip(
+                            season = activeSeason,
+                            isDark = isDarkTheme,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(26.dp)
+                        )
+                    }
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = IosSquircleShape(28.dp),
+                        color = garden.paperCard,
+                        shadowElevation = if (composerFocused) 5.dp else 2.5.dp,
+                        border = BorderStroke(if (composerFocused) 1.1.dp else 0.75.dp, composerBorderColor)
                     ) {
+                        Box(modifier = Modifier.fillMaxWidth()) {
+                            if (activeSeason != null) {
+                                SeasonalComposerCornerOverlay(
+                                    season = activeSeason,
+                                    isDark = isDarkTheme,
+                                    modifier = Modifier.matchParentSize()
+                                )
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 16.dp, end = 12.dp, top = 14.dp, bottom = 10.dp)
+                            ) {
                         if (draftAttachments.isNotEmpty()) {
                             Row(
                                 modifier = Modifier
@@ -1020,7 +1526,7 @@ fun ChatScreen(
                             }
                             BasicTextField(
                                 value = draft,
-                                onValueChange = { draft = it },
+                                onValueChange = { viewModel.updateDraftText(it) },
                                 textStyle = MaterialTheme.typography.bodyMedium.copy(
                                     fontSize = 15.5.sp,
                                     color = garden.text,
@@ -1044,12 +1550,16 @@ fun ChatScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(end = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
                                 Surface(
                                     modifier = Modifier
-                                        .size(36.dp)
+                                        .size(34.dp)
                                         .clip(CircleShape)
                                         .clickable { attachImageLauncher.launch("image/*") },
                                     shape = CircleShape,
@@ -1059,16 +1569,36 @@ fun ChatScreen(
                                         Icon(
                                             imageVector = Icons.Default.Image,
                                             contentDescription = "添加图片",
-                                            modifier = Modifier.size(18.dp),
+                                            modifier = Modifier.size(17.dp),
                                             tint = garden.ink
                                         )
                                     }
                                 }
                                 Surface(
                                     modifier = Modifier
-                                        .size(36.dp)
+                                        .size(34.dp)
                                         .clip(CircleShape)
-                                        .clickable { attachFileLauncher.launch(arrayOf("text/*", "application/json", "*/*")) },
+                                        .clickable {
+                                            tickHaptic()
+                                            launchCameraCapture()
+                                        },
+                                    shape = CircleShape,
+                                    color = garden.paperDeep.copy(alpha = 0.65f)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Default.PhotoCamera,
+                                            contentDescription = "拍照提问",
+                                            modifier = Modifier.size(17.dp),
+                                            tint = garden.ink
+                                        )
+                                    }
+                                }
+                                Surface(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .clickable { attachFileLauncher.launch(DocumentTextExtractor.SUPPORTED_OPEN_DOCUMENT_MIMES) },
                                     shape = CircleShape,
                                     color = garden.paperDeep.copy(alpha = 0.65f)
                                 ) {
@@ -1076,7 +1606,58 @@ fun ChatScreen(
                                         Icon(
                                             imageVector = Icons.Default.AttachFile,
                                             contentDescription = "添加文件",
-                                            modifier = Modifier.size(18.dp),
+                                            modifier = Modifier.size(17.dp),
+                                            tint = garden.ink
+                                        )
+                                    }
+                                }
+                                Surface(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .clickable(enabled = !isTranscribingAudio) {
+                                            tickHaptic()
+                                            if (isRecordingAudio) {
+                                                stopRecordingAndTranscribe()
+                                            } else if (isVoiceListening) {
+                                                voiceEngine.stopListening()
+                                            } else {
+                                                val granted = ContextCompat.checkSelfPermission(
+                                                    context,
+                                                    Manifest.permission.RECORD_AUDIO
+                                                ) == PackageManager.PERMISSION_GRANTED
+                                                if (granted) {
+                                                    beginVoiceInput()
+                                                } else {
+                                                    audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                                }
+                                            }
+                                        },
+                                    shape = CircleShape,
+                                    color = if (isVoiceListening || isRecordingAudio) garden.cinnabar else garden.paperDeep.copy(alpha = 0.65f)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = if (isVoiceListening || isRecordingAudio) Icons.Default.Stop else Icons.Default.Mic,
+                                            contentDescription = if (isVoiceListening || isRecordingAudio) "停止语音输入" else "语音输入",
+                                            modifier = Modifier.size(17.dp),
+                                            tint = if (isVoiceListening || isRecordingAudio) garden.paperCard else garden.ink
+                                        )
+                                    }
+                                }
+                                Surface(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .clickable { showSnippetsSheet = true },
+                                    shape = CircleShape,
+                                    color = garden.paperDeep.copy(alpha = 0.65f)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Default.ShortText,
+                                            contentDescription = "快捷短语",
+                                            modifier = Modifier.size(17.dp),
                                             tint = garden.ink
                                         )
                                     }
@@ -1138,12 +1719,13 @@ fun ChatScreen(
                                         .size(40.dp)
                                         .clip(CircleShape)
                                         .clickable(enabled = streaming.isStreaming || canSend) {
+                                            tickHaptic()
                                             if (streaming.isStreaming) {
                                                 viewModel.stopGeneration()
                                             } else {
                                                 val toSend = draft.trim()
                                                 if (toSend.isNotEmpty() || draftAttachments.isNotEmpty()) {
-                                                    draft = ""
+                                                    viewModel.clearDraftText()
                                                     viewModel.sendMessage(toSend)
                                                 }
                                             }
@@ -1173,9 +1755,337 @@ fun ChatScreen(
                             }
                         }
                     }
+                    }
+                }
                 }
             }
         }
+    }
+
+    if (showModelSwitchSheet) {
+        val modelSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        var customModelInput by remember(settings.defaultModel) { mutableStateOf(settings.defaultModel) }
+        var fetchedModels by remember { mutableStateOf<List<String>>(emptyList()) }
+        var fetchingModels by remember { mutableStateOf(false) }
+
+        ModalBottomSheet(
+            onDismissRequest = { showModelSwitchSheet = false },
+            sheetState = modelSheetState,
+            containerColor = garden.paperCard
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "快速切换服务商与模型",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = garden.ink
+                )
+                if (settings.modelProfiles.isNotEmpty()) {
+                    Text(
+                        text = "已保存的服务商预设",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = garden.muted
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        settings.modelProfiles.forEach { profile ->
+                            val isActive = profile.id == settings.activeProfileId ||
+                                (settings.activeProfileId.isBlank() && profile.baseUrl == settings.baseUrl && profile.defaultModel == settings.defaultModel)
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        viewModel.activateModelProfile(profile.id)
+                                        showModelSwitchSheet = false
+                                    },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isActive) garden.bambooSoft else garden.paper,
+                                border = BorderStroke(0.8.dp, if (isActive) garden.bamboo else garden.lineSoft)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = profile.name,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (isActive) garden.bamboo else garden.ink
+                                        )
+                                        Text(
+                                            text = "${profile.defaultModel.ifBlank { "未设模型" }} · ${profile.baseUrl}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = garden.muted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    if (isActive) {
+                                        Icon(Icons.Default.Check, contentDescription = null, tint = garden.bamboo, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalDivider(color = garden.lineSoft)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = customModelInput,
+                        onValueChange = { customModelInput = it },
+                        label = { Text("临时切换当前模型 ID") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    GardenWindowButton(
+                        text = "应用",
+                        primary = true,
+                        onClick = {
+                            if (customModelInput.isNotBlank()) {
+                                viewModel.quickSwitchModel(customModelInput)
+                                showModelSwitchSheet = false
+                            }
+                        }
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (fetchedModels.isNotEmpty()) "点击下方模型即刻切换（共 ${fetchedModels.size} 个）" else "可从当前接口在线拉取可用模型列表",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = garden.muted
+                    )
+                    TextButton(
+                        enabled = !fetchingModels,
+                        onClick = {
+                            fetchingModels = true
+                            coroutineScope.launch {
+                                viewModel.fetchAvailableModels(settings.baseUrl)
+                                    .onSuccess { fetchedModels = it }
+                                    .onFailure { viewModel.notify(it.message ?: "拉取模型失败。") }
+                                fetchingModels = false
+                            }
+                        }
+                    ) {
+                        Text(if (fetchingModels) "拉取中…" else "拉取模型", color = garden.bamboo)
+                    }
+                }
+                if (fetchedModels.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        fetchedModels.take(30).forEach { mId ->
+                            Surface(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable {
+                                        viewModel.quickSwitchModel(mId)
+                                        showModelSwitchSheet = false
+                                    },
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (mId == settings.defaultModel) garden.bamboo else garden.paper,
+                                border = BorderStroke(0.7.dp, if (mId == settings.defaultModel) garden.bamboo else garden.lineSoft)
+                            ) {
+                                Text(
+                                    text = mId,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (mId == settings.defaultModel) garden.paperCard else garden.ink,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+            }
+        }
+    }
+
+    if (showSnippetsSheet) {
+        val snipSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        var newSnipTitle by remember { mutableStateOf("") }
+        var newSnipContent by remember { mutableStateOf("") }
+        ModalBottomSheet(
+            onDismissRequest = { showSnippetsSheet = false },
+            sheetState = snipSheetState,
+            containerColor = garden.paperCard
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "常用提示词快捷短语",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = garden.ink
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    settings.promptSnippets.forEach { snip ->
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    val merged = if (draft.isBlank()) snip.content else "${draft.trimEnd()}\n${snip.content}"
+                                    viewModel.updateDraftText(merged)
+                                    showSnippetsSheet = false
+                                },
+                            shape = RoundedCornerShape(12.dp),
+                            color = garden.paper,
+                            border = BorderStroke(0.7.dp, garden.lineSoft)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(snip.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = garden.ink)
+                                    Text(snip.content, style = MaterialTheme.typography.labelSmall, color = garden.muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }
+                                IconButton(onClick = { viewModel.deletePromptSnippet(snip.id) }, modifier = Modifier.size(28.dp)) {
+                                    Icon(Icons.Default.DeleteOutline, contentDescription = "删除短语", tint = garden.cinnabar, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalDivider(color = garden.lineSoft)
+                OutlinedTextField(
+                    value = newSnipTitle,
+                    onValueChange = { newSnipTitle = it },
+                    label = { Text("新增短语标题") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = newSnipContent,
+                        onValueChange = { newSnipContent = it },
+                        label = { Text("提示词内容") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    GardenWindowButton(
+                        text = "添加",
+                        primary = true,
+                        onClick = {
+                            if (newSnipContent.isNotBlank()) {
+                                viewModel.upsertPromptSnippet(newSnipTitle, newSnipContent)
+                                newSnipTitle = ""
+                                newSnipContent = ""
+                            }
+                        }
+                    )
+                }
+                Spacer(Modifier.height(14.dp))
+            }
+        }
+    }
+
+    extractedMemoryCandidates?.let { candidates ->
+        val selectedFlags = remember(candidates) { mutableStateListOf<Boolean>().apply { repeat(candidates.size) { add(true) } } }
+        AlertDialog(
+            onDismissRequest = { extractedMemoryCandidates = null },
+            containerColor = garden.paperCard,
+            title = { Text("提炼到 ${candidates.size} 条候选长期记忆", style = MaterialTheme.typography.titleSmall, color = garden.ink) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("勾选你希望写入本地长期记忆库的条目：", style = MaterialTheme.typography.labelSmall, color = garden.muted)
+                    candidates.forEachIndexed { idx, item ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { selectedFlags[idx] = !selectedFlags[idx] }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = selectedFlags.getOrElse(idx) { true },
+                                onCheckedChange = { selectedFlags[idx] = it }
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(item.content, style = MaterialTheme.typography.bodySmall, color = garden.ink)
+                                Text("分类：${item.category} · 重要度 ${item.importance}", style = MaterialTheme.typography.labelSmall, color = garden.muted)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val chosen = candidates.filterIndexed { idx, _ -> selectedFlags.getOrElse(idx) { false } }
+                        extractedMemoryCandidates = null
+                        viewModel.saveExtractedMemories(chosen)
+                    }
+                ) { Text("写入记忆库") }
+            },
+            dismissButton = {
+                TextButton(onClick = { extractedMemoryCandidates = null }) { Text("取消") }
+            }
+        )
+    }
+
+    editingUserMessage?.let { targetMsg ->
+        var editedText by remember(targetMsg.id) { mutableStateOf(QiYiRepository.stripAttachmentBlocks(targetMsg.content)) }
+        AlertDialog(
+            onDismissRequest = { editingUserMessage = null },
+            containerColor = garden.paperCard,
+            title = { Text("编辑并重新发送", style = MaterialTheme.typography.titleSmall, color = garden.ink) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "修改后将删除该消息之后的旧回复，并重新生成回答。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = garden.muted
+                    )
+                    OutlinedTextField(
+                        value = editedText,
+                        onValueChange = { editedText = it },
+                        minLines = 3,
+                        maxLines = 8,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = editedText.isNotBlank(),
+                    onClick = {
+                        editingUserMessage = null
+                        viewModel.editAndResendUserMessage(targetMsg, editedText)
+                    }
+                ) { Text("重发") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingUserMessage = null }) { Text("取消") }
+            }
+        )
     }
 
     if (showContextSheet) {
@@ -1188,7 +2098,11 @@ fun ChatScreen(
             ContextCompactionSheet(
                 snapshot = contextUsage,
                 windowOverride = settings.contextWindowOverride,
+                autoCompactEnabled = settings.autoCompactContext,
                 isCompacting = isCompacting,
+                onToggleAutoCompact = { enabled ->
+                    viewModel.setAgentTuningSettings(autoCompactContext = enabled)
+                },
                 onCompactWithAi = { keepRecent ->
                     viewModel.compactActiveConversation(useAi = true, keepRecentCount = keepRecent)
                 },
@@ -1201,27 +2115,6 @@ fun ChatScreen(
                 onSelectWindowLimit = { limit ->
                     viewModel.setContextWindowOverride(limit)
                 }
-            )
-        }
-    }
-
-    if (showHistorySheet) {
-        ModalBottomSheet(
-            onDismissRequest = { showHistorySheet = false },
-            containerColor = garden.paperCard
-        ) {
-            ConversationHistorySheet(
-                conversations = allConversations,
-                activeConversationId = activeConversationId,
-                onSelect = { id ->
-                    showHistorySheet = false
-                    viewModel.selectConversation(id)
-                },
-                onNewChat = {
-                    showHistorySheet = false
-                    viewModel.startNewConversation()
-                },
-                onDelete = { id -> viewModel.deleteConversation(id) }
             )
         }
     }
@@ -1305,6 +2198,29 @@ fun ChatScreen(
                             Text("授权目录文件读写、打开软件、日程闹钟与草稿起草（敏感动作强审批）", style = MaterialTheme.typography.labelSmall, color = garden.muted)
                         }
                     }
+                    HorizontalDivider(color = garden.lineSoft, modifier = Modifier.padding(vertical = 4.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable {
+                                showLinkageDialog = false
+                                showExtensionsSheet = true
+                            }
+                            .padding(vertical = 8.dp, horizontal = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("技能包 (Skill) 与 MCP 扩展", style = MaterialTheme.typography.bodyMedium, color = garden.bamboo, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "已启用 ${agentSkills.count { it.enabled }} 项技能 · ${mcpServers.count { it.enabled }} 个远程 MCP",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = garden.muted
+                            )
+                        }
+                        Text("管理 ›", style = MaterialTheme.typography.labelMedium, color = garden.bamboo)
+                    }
                 }
             },
             confirmButton = {
@@ -1313,15 +2229,15 @@ fun ChatScreen(
         )
     }
 
-    if (showGroupDialog) {
-        CreateGroupChatDialog(
-            personas = personas,
-            onDismiss = { showGroupDialog = false },
-            onCreate = { selectedIds, title ->
-                showGroupDialog = false
-                viewModel.createGroupConversation(selectedIds, title)
-            }
-        )
+    if (showExtensionsSheet) {
+        val extSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showExtensionsSheet = false },
+            sheetState = extSheetState,
+            containerColor = garden.paperCard
+        ) {
+            ExtensionsSheet(viewModel = viewModel)
+        }
     }
     lightboxImagePath?.let { path ->
         ImageLightboxDialog(
@@ -1334,11 +2250,12 @@ fun ChatScreen(
 @Composable
 private fun ApprovalTicketCard(
     ticket: ApprovalTicket,
-    onApprove: () -> Unit,
+    onApprove: (trustSession: Boolean) -> Unit,
     onReject: () -> Unit
 ) {
     val garden = LocalGardenColors.current
     var diffExpanded by remember(ticket.ticketId) { mutableStateOf(true) }
+    var trustSession by remember(ticket.ticketId) { mutableStateOf(false) }
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -1443,6 +2360,24 @@ private fun ApprovalTicketCard(
                 }
             }
 
+            if (ticket.allowSessionTrust) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { trustSession = !trustSession },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(checked = trustSession, onCheckedChange = { trustSession = it })
+                    Text(
+                        text = "允许，且本会话内对此项连续迭代自动应用",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = garden.ink
+                    )
+                }
+            }
+
             Spacer(Modifier.height(12.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1457,7 +2392,7 @@ private fun ApprovalTicketCard(
                 GardenWindowButton(
                     text = "允许执行",
                     primary = true,
-                    onClick = onApprove,
+                    onClick = { onApprove(trustSession) },
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -1624,7 +2559,23 @@ private fun MessageBubble(
     onCopy: () -> Unit,
     onRegenerate: () -> Unit,
     onWriteMail: () -> Unit,
-    onPreviewImage: (String) -> Unit
+    onPreviewImage: (String) -> Unit,
+    miniAppLookup: Map<String, com.qiyi.companion.data.db.MiniAppEntity> = emptyMap(),
+    onOpenMiniApp: (String) -> Unit = {},
+    onCopyRichText: (String, String) -> Unit = { _, _ -> },
+    onSaveHtmlAsMiniApp: (String, String) -> Unit = { _, _ -> },
+    currentPlayingTrackId: String? = null,
+    isMusicPlaying: Boolean = false,
+    resolveMusicBatch: (String) -> List<MusicTrackEntity> = { emptyList() },
+    onPlayMusicCandidate: (MusicTrackEntity, List<MusicTrackEntity>) -> Unit = { _, _ -> },
+    resolveMessagePlan: (Long) -> AgentPlanState? = { null },
+    onSaveExport: (String) -> Unit = {},
+    onShareExport: (String) -> Unit = {},
+    isSpeaking: Boolean = false,
+    onToggleSpeak: () -> Unit = {},
+    onArchiveToKnowledge: () -> Unit = {},
+    onEditResend: () -> Unit = {},
+    onShareCardImage: () -> Unit = {}
 ) {
     val isUser = message.role == "user"
     val garden = LocalGardenColors.current
@@ -1633,9 +2584,10 @@ private fun MessageBubble(
     var reasoningExpanded by remember(message.id) { mutableStateOf(false) }
 
     if (isUser) {
-        // Gemini-style clean right-aligned soft tinted pill (no noisy header clutter above!)
-        val userBubbleShape = remember {
-            RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomStart = 22.dp, bottomEnd = 6.dp)
+        // Gemini-style clean right-aligned soft tinted pill (respects theme bubbleCornerDp)
+        val userBubbleShape = remember(garden.bubbleCornerDp) {
+            val r = garden.bubbleCornerDp.dp
+            RoundedCornerShape(topStart = r, topEnd = r, bottomStart = r, bottomEnd = 6.dp)
         }
         val attachedImagePaths = remember(message.imagePathsJson) {
             if (message.imagePathsJson.isBlank()) emptyList()
@@ -1694,6 +2646,20 @@ private fun MessageBubble(
                     }
                 }
             }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onEditResend, modifier = Modifier.size(28.dp)) {
+                    Icon(Icons.Default.Edit, contentDescription = "编辑并重发", modifier = Modifier.size(15.dp), tint = garden.muted)
+                }
+                IconButton(onClick = onBranch, modifier = Modifier.size(28.dp)) {
+                    Icon(Icons.AutoMirrored.Filled.CallSplit, contentDescription = "从此分支", modifier = Modifier.size(15.dp), tint = garden.muted)
+                }
+                IconButton(onClick = onCopy, modifier = Modifier.size(28.dp)) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = "复制", modifier = Modifier.size(14.dp), tint = garden.muted)
+                }
+            }
         }
     } else {
         // Gemini-style Editorial Full-Width Unboxed Assistant Response
@@ -1723,13 +2689,28 @@ private fun MessageBubble(
                 )
             }
 
+            val savedPlan = remember(message.id) { resolveMessagePlan(message.id) }
+            if (savedPlan != null && savedPlan.steps.isNotEmpty()) {
+                AgentPlanCard(
+                    plan = savedPlan,
+                    collapsible = true,
+                    initiallyExpanded = false
+                )
+                Spacer(Modifier.height(8.dp))
+            }
+
             if (message.toolTrace.isNotBlank()) {
                 var toolExpanded by remember(message.id) { mutableStateOf(false) }
+                val stepCount = remember(message.toolTrace) {
+                    message.toolTrace.lines().count { it.isNotBlank() }
+                }
                 ReasoningBlock(
                     reasoning = message.toolTrace,
                     expanded = toolExpanded,
                     onToggle = { toolExpanded = !toolExpanded },
-                    title = "工具调用过程"
+                    title = "工具调用过程 · ${stepCount} 步",
+                    icon = Icons.Default.Build,
+                    accentColor = garden.gold
                 )
                 Spacer(Modifier.height(8.dp))
             }
@@ -1739,21 +2720,27 @@ private fun MessageBubble(
                     reasoning = message.reasoning,
                     expanded = reasoningExpanded,
                     onToggle = { reasoningExpanded = !reasoningExpanded },
-                    title = "显示思考过程"
+                    title = "显示思考过程",
+                    icon = Icons.Default.AutoAwesome
                 )
                 Spacer(Modifier.height(8.dp))
             }
 
             // Full-width unboxed typography straight on the warm Xuan-paper canvas
+            val displayMarkdown = remember(message.content) {
+                DocumentExporter.stripActionTagsForDisplay(message.content).ifBlank { message.content }
+            }
             SelectionContainer(modifier = Modifier.fillMaxWidth()) {
                 val clipboard = LocalClipboardManager.current
                 GardenMarkdownText(
-                    markdown = message.content,
+                    markdown = displayMarkdown,
                     textColor = garden.text,
                     isOnDarkBubble = false,
                     onCopyCode = { code ->
                         clipboard.setText(AnnotatedString(code))
-                    }
+                    },
+                    onCopyText = onCopyRichText,
+                    onSaveHtmlAsMiniApp = onSaveHtmlAsMiniApp
                 )
             }
 
@@ -1803,6 +2790,233 @@ private fun MessageBubble(
                 }
             }
 
+            val miniAppSlugs = remember(message.content) {
+                DocumentExporter.extractMiniAppSlugs(message.content)
+            }
+            if (miniAppSlugs.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    miniAppSlugs.forEach { slug ->
+                        val app = miniAppLookup[slug]
+                        val label = if (app != null) "${app.icon.ifBlank { "🪴" }} 打开小应用：${app.name}" else "🪴 打开小应用：$slug"
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable { onOpenMiniApp(slug) },
+                            shape = RoundedCornerShape(999.dp),
+                            color = garden.bambooSoft,
+                            border = BorderStroke(0.8.dp, garden.bamboo.copy(alpha = 0.45f))
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = garden.bambooDark,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            val exportFiles = remember(message.content) {
+                DocumentExporter.extractExportFilenames(message.content)
+            }
+            if (exportFiles.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    exportFiles.forEach { fname ->
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            color = garden.goldSoft,
+                            border = BorderStroke(0.8.dp, garden.gold.copy(alpha = 0.5f))
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "📄 $fname",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = garden.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Surface(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .clickable { onSaveExport(fname) },
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = garden.paperCard,
+                                    border = BorderStroke(0.7.dp, garden.gold.copy(alpha = 0.6f))
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(13.dp), tint = garden.ink)
+                                        Text("另存", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = garden.ink)
+                                    }
+                                }
+                                Surface(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .clickable { onShareExport(fname) },
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = garden.paperCard,
+                                    border = BorderStroke(0.7.dp, garden.lineSoft)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(13.dp), tint = garden.muted)
+                                        Text("分享", style = MaterialTheme.typography.labelSmall, color = garden.muted)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            val musicBatchIds = remember(message.content) {
+                DocumentExporter.extractMusicListBatchIds(message.content)
+            }
+            if (musicBatchIds.isNotEmpty()) {
+                musicBatchIds.forEach { batchId ->
+                    val tracks = remember(batchId) { resolveMusicBatch(batchId) }
+                    if (tracks.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            color = garden.paperCard,
+                            border = BorderStroke(0.8.dp, garden.lineSoft)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.MusicNote,
+                                        contentDescription = null,
+                                        tint = garden.bamboo,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Text(
+                                        text = "候选曲目 · 点击即播",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = garden.ink,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = "共 ${tracks.size} 首",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = garden.muted
+                                    )
+                                }
+                                tracks.forEachIndexed { idx, track ->
+                                    val isCurrent = track.id == currentPlayingTrackId
+                                    Surface(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable { onPlayMusicCandidate(track, tracks) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (isCurrent) garden.bambooSoft else garden.paper,
+                                        border = BorderStroke(
+                                            0.6.dp,
+                                            if (isCurrent) garden.bamboo.copy(alpha = 0.45f) else garden.lineSoft
+                                        )
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Surface(
+                                                shape = CircleShape,
+                                                color = if (isCurrent) garden.bamboo else garden.paperDeep,
+                                                modifier = Modifier.size(20.dp)
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    Text(
+                                                        text = "${idx + 1}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = if (isCurrent) Color.White else garden.muted
+                                                    )
+                                                }
+                                            }
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = track.title,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = garden.ink,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = "${track.artist.ifBlank { "未知歌手" }} · ${musicSourceLabel(track.source)}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = garden.muted,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            Surface(
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = garden.paperCard,
+                                                border = BorderStroke(
+                                                    0.6.dp,
+                                                    if (isCurrent) garden.bamboo.copy(alpha = 0.45f) else garden.lineSoft
+                                                )
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = if (isCurrent && isMusicPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                                        contentDescription = null,
+                                                        tint = if (isCurrent) garden.bambooDark else garden.ink,
+                                                        modifier = Modifier.size(13.dp)
+                                                    )
+                                                    Text(
+                                                        text = if (isCurrent && isMusicPlaying) "播放中" else "播放",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = if (isCurrent) garden.bambooDark else garden.ink
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             Spacer(Modifier.height(6.dp))
 
             // Clean Gemini-style minimal action icon strip
@@ -1814,6 +3028,14 @@ private fun MessageBubble(
                 IconButton(onClick = onCopy, modifier = Modifier.size(32.dp)) {
                     Icon(Icons.Default.ContentCopy, contentDescription = "复制", modifier = Modifier.size(16.dp), tint = garden.muted)
                 }
+                IconButton(onClick = onToggleSpeak, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        imageVector = if (isSpeaking) Icons.Default.StopCircle else Icons.AutoMirrored.Filled.VolumeUp,
+                        contentDescription = if (isSpeaking) "停止朗读" else "语音朗读",
+                        modifier = Modifier.size(17.dp),
+                        tint = if (isSpeaking) garden.cinnabar else garden.muted
+                    )
+                }
                 IconButton(onClick = onRegenerate, modifier = Modifier.size(32.dp)) {
                     Icon(Icons.Default.Refresh, contentDescription = "重新生成", modifier = Modifier.size(17.dp), tint = garden.muted)
                 }
@@ -1822,6 +3044,12 @@ private fun MessageBubble(
                 }
                 IconButton(onClick = onRemember, modifier = Modifier.size(32.dp)) {
                     Icon(Icons.Default.BookmarkAdd, contentDescription = "记入长期记忆", modifier = Modifier.size(17.dp), tint = garden.muted)
+                }
+                IconButton(onClick = onArchiveToKnowledge, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Default.LibraryBooks, contentDescription = "归档入书阁", modifier = Modifier.size(16.dp), tint = garden.muted)
+                }
+                IconButton(onClick = onShareCardImage, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Default.PhotoLibrary, contentDescription = "生成宣纸长图分享", modifier = Modifier.size(16.dp), tint = garden.muted)
                 }
                 IconButton(onClick = onWriteMail, modifier = Modifier.size(32.dp)) {
                     Icon(Icons.Default.MailOutline, contentDescription = "写成邮件", modifier = Modifier.size(17.dp), tint = garden.muted)
@@ -1838,6 +3066,7 @@ private fun StreamingBubble(
 ) {
     val garden = LocalGardenColors.current
     var reasoningExpanded by remember { mutableStateOf(true) }
+    var toolExpanded by remember { mutableStateOf(true) }
 
     // Same full-width unboxed Gemini layout so settling causes zero layout jump!
     Column(
@@ -1873,12 +3102,35 @@ private fun StreamingBubble(
             }
         }
 
+        if (streaming.plan.steps.isNotEmpty()) {
+            AgentPlanCard(
+                plan = streaming.plan,
+                collapsible = true,
+                initiallyExpanded = true
+            )
+            Spacer(Modifier.height(8.dp))
+        }
+
+        if (streaming.toolTrace.isNotBlank()) {
+            val stepCount = streaming.toolTrace.lines().count { it.isNotBlank() }
+            ReasoningBlock(
+                reasoning = streaming.toolTrace,
+                expanded = toolExpanded,
+                onToggle = { toolExpanded = !toolExpanded },
+                title = "工具调用过程 · ${stepCount} 步",
+                icon = Icons.Default.Build,
+                accentColor = garden.gold
+            )
+            Spacer(Modifier.height(8.dp))
+        }
+
         if (streaming.reasoning.isNotBlank()) {
             ReasoningBlock(
                 reasoning = streaming.reasoning,
                 expanded = reasoningExpanded,
                 onToggle = { reasoningExpanded = !reasoningExpanded },
-                title = "思考过程 · 推理中"
+                title = "思考过程 · 推理中",
+                icon = Icons.Default.AutoAwesome
             )
             Spacer(Modifier.height(8.dp))
         }
@@ -1887,7 +3139,8 @@ private fun StreamingBubble(
             GardenMarkdownText(
                 markdown = streaming.content,
                 textColor = garden.text,
-                isOnDarkBubble = false
+                isOnDarkBubble = false,
+                isStreaming = true
             )
         } else {
             Text(
@@ -1913,9 +3166,13 @@ private fun ReasoningBlock(
     reasoning: String,
     expanded: Boolean,
     onToggle: () -> Unit,
-    title: String = "显示思考过程"
+    title: String = "显示思考过程",
+    icon: ImageVector = Icons.Default.AutoAwesome,
+    accentColor: Color? = null
 ) {
     val garden = LocalGardenColors.current
+    val resolvedAccent = accentColor ?: garden.bamboo
+    val railColor = if (accentColor != null) resolvedAccent.copy(alpha = 0.45f) else garden.line
     Column(modifier = Modifier.fillMaxWidth()) {
         // Gemini-style minimal "Show thinking ▾" soft pill
         Surface(
@@ -1931,9 +3188,9 @@ private fun ReasoningBlock(
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 Icon(
-                    imageVector = Icons.Default.AutoAwesome,
+                    imageVector = icon,
                     contentDescription = null,
-                    tint = garden.bamboo,
+                    tint = resolvedAccent,
                     modifier = Modifier.size(13.dp)
                 )
                 Text(
@@ -1951,128 +3208,29 @@ private fun ReasoningBlock(
             }
         }
         AnimatedVisibility(visible = expanded) {
-            Row(
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = 8.dp, start = 6.dp)
-                    .height(IntrinsicSize.Min)
+                    .drawBehind {
+                        drawLine(
+                            color = railColor,
+                            start = Offset(1.dp.toPx(), 0f),
+                            end = Offset(1.dp.toPx(), size.height),
+                            strokeWidth = 2.dp.toPx()
+                        )
+                    }
+                    .heightIn(max = 260.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(start = 12.dp, bottom = 2.dp)
             ) {
-                Box(
-                    modifier = Modifier
-                        .width(2.dp)
-                        .fillMaxHeight()
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(garden.line)
-                )
                 Text(
                     text = reasoning,
                     style = MaterialTheme.typography.bodySmall.copy(lineHeight = 20.sp),
-                    color = garden.muted,
-                    modifier = Modifier.padding(start = 10.dp, bottom = 2.dp)
+                    color = garden.muted
                 )
             }
         }
-    }
-}
-
-@Composable
-private fun ConversationHistorySheet(
-    conversations: List<ConversationEntity>,
-    activeConversationId: String?,
-    onSelect: (String) -> Unit,
-    onNewChat: () -> Unit,
-    onDelete: (String) -> Unit
-) {
-    val garden = LocalGardenColors.current
-    val formatter = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text("历史对话", style = MaterialTheme.typography.titleMedium, color = garden.ink)
-            GardenWindowButton(text = "新建对话", primary = true, onClick = onNewChat)
-        }
-        Spacer(Modifier.height(10.dp))
-        if (conversations.isEmpty()) {
-            Text(
-                text = "还没有历史对话记录。",
-                style = MaterialTheme.typography.bodyMedium,
-                color = garden.muted,
-                modifier = Modifier.padding(vertical = 20.dp)
-            )
-        } else {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(320.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                items(conversations, key = { it.id }) { conv ->
-                    val selected = conv.id == activeConversationId
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onSelect(conv.id) },
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (selected) garden.bambooSoft else garden.paper,
-                        border = BorderStroke(
-                            0.9.dp,
-                            if (selected) garden.bamboo else garden.line
-                        )
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = conv.title,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                    color = garden.ink,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Spacer(Modifier.height(2.dp))
-                                Text(
-                                    text = buildString {
-                                        append(formatter.format(Date(conv.updatedAt)))
-                                        if (conv.isGroup) append(" · 群聊")
-                                        if (conv.parentConversationId != null) append(" · 分支")
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = garden.muted
-                                )
-                            }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (conv.isGroup) {
-                                    Icon(Icons.Default.Groups, contentDescription = null, tint = garden.bamboo, modifier = Modifier.size(18.dp))
-                                }
-                                IconButton(
-                                    onClick = { onDelete(conv.id) },
-                                    modifier = Modifier.size(32.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.DeleteOutline,
-                                        contentDescription = "删除对话",
-                                        tint = garden.cinnabar,
-                                        modifier = Modifier.size(17.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Spacer(Modifier.height(16.dp))
     }
 }
 
@@ -2285,4 +3443,268 @@ private fun ImageLightboxDialog(
 @Composable
 fun AvatarBadge(avatar: String, size: Int) {
     GardenSealAvatar(label = avatar, size = size.dp)
+}
+
+@Composable
+private fun AgentPlanCard(
+    plan: AgentPlanState,
+    collapsible: Boolean = false,
+    initiallyExpanded: Boolean = true
+) {
+    val garden = LocalGardenColors.current
+    var expanded by remember(plan.goal, initiallyExpanded) { mutableStateOf(initiallyExpanded) }
+    val total = plan.steps.size.coerceAtLeast(1)
+    val doneCount = plan.steps.count { it.status == "done" }
+    val allDone = doneCount == plan.steps.size && plan.steps.isNotEmpty()
+    val progress = (doneCount.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+
+    if (collapsible && !expanded) {
+        Surface(
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .clickable { expanded = true },
+            shape = RoundedCornerShape(999.dp),
+            color = if (allDone) garden.bambooSoft else garden.paperDeep.copy(alpha = 0.7f),
+            border = BorderStroke(0.7.dp, if (allDone) garden.bamboo.copy(alpha = 0.45f) else garden.lineSoft)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                if (allDone) {
+                    Surface(
+                        shape = CircleShape,
+                        color = garden.bamboo,
+                        modifier = Modifier.size(15.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(10.dp))
+                        }
+                    }
+                }
+                Text(
+                    text = "任务清单 · 已完成 $doneCount/${plan.steps.size}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (allDone) garden.bambooDark else garden.ink
+                )
+                Icon(
+                    imageVector = Icons.Default.KeyboardArrowDown,
+                    contentDescription = "展开任务清单",
+                    tint = garden.muted,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
+        }
+        return
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = IosSquircleShape(16.dp),
+        color = garden.paperCard,
+        border = BorderStroke(0.75.dp, if (allDone) garden.bamboo.copy(alpha = 0.45f) else garden.lineSoft)
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .let { m -> if (collapsible) m.clickable { expanded = false } else m },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                GardenTagPill(
+                    if (allDone) "✓ 已完成" else "任务清单",
+                    if (allDone) garden.bambooDark else garden.bamboo,
+                    garden.bambooSoft
+                )
+                Text(
+                    text = plan.goal.ifBlank { "任务拆解" },
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = garden.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "$doneCount/${plan.steps.size}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (allDone) garden.bambooDark else garden.muted
+                )
+                if (collapsible) {
+                    Icon(
+                        imageVector = Icons.Default.KeyboardArrowUp,
+                        contentDescription = "收起任务清单",
+                        tint = garden.muted,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(garden.paperDeep)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(progress)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(garden.bamboo)
+                )
+            }
+            plan.steps.forEach { step ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    when (step.status) {
+                        "done" -> {
+                            Surface(
+                                shape = CircleShape,
+                                color = garden.bamboo,
+                                modifier = Modifier.size(17.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Default.Check,
+                                        contentDescription = "已完成",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(11.dp)
+                                    )
+                                }
+                            }
+                        }
+                        "in_progress" -> {
+                            Surface(
+                                shape = CircleShape,
+                                color = garden.goldSoft,
+                                border = BorderStroke(1.dp, garden.gold),
+                                modifier = Modifier.size(17.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text("⏳", fontSize = 9.sp)
+                                }
+                            }
+                        }
+                        "failed" -> {
+                            Surface(
+                                shape = CircleShape,
+                                color = garden.cinnabarSoft,
+                                border = BorderStroke(1.dp, garden.cinnabar),
+                                modifier = Modifier.size(17.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text("✕", fontSize = 9.sp, color = garden.cinnabar, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                        else -> {
+                            Surface(
+                                shape = CircleShape,
+                                color = Color.Transparent,
+                                border = BorderStroke(1.dp, garden.line),
+                                modifier = Modifier.size(17.dp)
+                            ) {}
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "${step.index}. ${step.title}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = if (step.status == "in_progress") FontWeight.SemiBold else FontWeight.Normal,
+                            color = when (step.status) {
+                                "done" -> garden.ink.copy(alpha = 0.78f)
+                                "in_progress" -> garden.ink
+                                "failed" -> garden.cinnabar
+                                else -> garden.muted
+                            }
+                        )
+                        if (step.note.isNotBlank()) {
+                            Text(
+                                text = step.note,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = garden.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UserQuestionCard(
+    ticket: UserQuestionTicket,
+    onSubmit: (selected: List<String>, customText: String) -> Unit,
+    onSkip: () -> Unit
+) {
+    val garden = LocalGardenColors.current
+    val selected = remember(ticket.ticketId) { mutableStateListOf<String>() }
+    var customInput by remember(ticket.ticketId) { mutableStateOf("") }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = IosSquircleShape(20.dp),
+        color = garden.paperCard,
+        shadowElevation = 2.dp,
+        border = BorderStroke(1.dp, garden.bamboo.copy(alpha = 0.55f))
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GardenTagPill("确认一下", garden.bamboo, garden.bambooSoft)
+                Text(ticket.question, style = MaterialTheme.typography.titleSmall, color = garden.ink, modifier = Modifier.weight(1f))
+            }
+            if (ticket.options.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    ticket.options.forEach { opt ->
+                        val isSel = opt in selected
+                        FilterChip(
+                            selected = isSel,
+                            onClick = {
+                                if (ticket.allowMultiple) {
+                                    if (isSel) selected.remove(opt) else selected.add(opt)
+                                } else {
+                                    selected.clear()
+                                    selected.add(opt)
+                                }
+                            },
+                            label = { Text(opt) }
+                        )
+                    }
+                }
+            }
+            if (ticket.allowCustomInput) {
+                OutlinedTextField(
+                    value = customInput,
+                    onValueChange = { customInput = it },
+                    placeholder = { Text("或补充说明你的想法…") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                GardenWindowButton(text = "跳过", primary = false, onClick = onSkip, modifier = Modifier.weight(1f))
+                GardenWindowButton(
+                    text = "提交选择",
+                    primary = true,
+                    enabled = selected.isNotEmpty() || customInput.isNotBlank(),
+                    onClick = { onSubmit(selected.toList(), customInput.trim()) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
 }

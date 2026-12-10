@@ -80,6 +80,9 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY id ASC")
     suspend fun listByConversation(conversationId: String): List<MessageEntity>
 
+    @Query("SELECT * FROM messages WHERE id = :id LIMIT 1")
+    suspend fun getById(id: Long): MessageEntity?
+
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId AND id <= :upToId ORDER BY id ASC")
     suspend fun listUpTo(conversationId: String, upToId: Long): List<MessageEntity>
 
@@ -203,8 +206,14 @@ interface ScheduledTaskDao {
     @Query("SELECT * FROM scheduled_tasks ORDER BY createdAt DESC")
     fun observeAll(): Flow<List<ScheduledTaskEntity>>
 
+    @Query("SELECT * FROM scheduled_tasks ORDER BY createdAt DESC")
+    suspend fun listAll(): List<ScheduledTaskEntity>
+
     @Query("SELECT * FROM scheduled_tasks WHERE enabled = 1")
     suspend fun listEnabled(): List<ScheduledTaskEntity>
+
+    @Query("DELETE FROM scheduled_tasks WHERE personaId = :personaId")
+    suspend fun deleteByPersonaId(personaId: String)
 
     @Query("SELECT * FROM scheduled_tasks WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): ScheduledTaskEntity?
@@ -223,6 +232,9 @@ interface ScheduledTaskDao {
 interface MailDraftDao {
     @Query("SELECT * FROM mail_drafts ORDER BY updatedAt DESC")
     fun observeAll(): Flow<List<MailDraftEntity>>
+
+    @Query("SELECT * FROM mail_drafts ORDER BY updatedAt DESC")
+    suspend fun listAll(): List<MailDraftEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(draft: MailDraftEntity)
@@ -304,4 +316,208 @@ interface AgentAuditLogDao {
 
     @Query("DELETE FROM agent_audit_logs")
     suspend fun clearAll()
+}
+
+@Dao
+interface AgentSkillDao {
+    @Query("SELECT * FROM agent_skills ORDER BY slug ASC")
+    fun observeAll(): Flow<List<AgentSkillEntity>>
+
+    @Query("SELECT * FROM agent_skills ORDER BY slug ASC")
+    suspend fun listAll(): List<AgentSkillEntity>
+
+    @Query("SELECT * FROM agent_skills WHERE enabled = 1 ORDER BY slug ASC")
+    suspend fun listEnabled(): List<AgentSkillEntity>
+
+    @Query("SELECT * FROM agent_skills WHERE slug = :slug LIMIT 1")
+    suspend fun getBySlug(slug: String): AgentSkillEntity?
+
+    @Query("SELECT * FROM agent_skills WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): AgentSkillEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(skill: AgentSkillEntity)
+
+    @Query("UPDATE agent_skills SET enabled = :enabled, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun setEnabled(id: String, enabled: Boolean, updatedAt: Long)
+
+    @Query("DELETE FROM agent_skills WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
+@Dao
+interface McpServerDao {
+    @Query("SELECT * FROM mcp_servers ORDER BY createdAt DESC")
+    fun observeAll(): Flow<List<McpServerEntity>>
+
+    @Query("SELECT * FROM mcp_servers ORDER BY createdAt DESC")
+    suspend fun listAll(): List<McpServerEntity>
+
+    @Query("SELECT * FROM mcp_servers WHERE enabled = 1 ORDER BY createdAt DESC")
+    suspend fun listEnabled(): List<McpServerEntity>
+
+    @Query("SELECT * FROM mcp_servers WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): McpServerEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(server: McpServerEntity)
+
+    @Query("UPDATE mcp_servers SET enabled = :enabled WHERE id = :id")
+    suspend fun setEnabled(id: String, enabled: Boolean)
+
+    @Query("UPDATE mcp_servers SET lastSyncStatus = :status, lastSyncMessage = :message, lastSyncedAt = :syncedAt WHERE id = :id")
+    suspend fun updateSyncStatus(id: String, status: String, message: String, syncedAt: Long)
+
+    @Query("DELETE FROM mcp_servers WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
+@Dao
+interface McpCachedToolDao {
+    @Query("SELECT * FROM mcp_cached_tools ORDER BY exposedName ASC")
+    fun observeAll(): Flow<List<McpCachedToolEntity>>
+
+    @Query("SELECT * FROM mcp_cached_tools WHERE serverId = :serverId ORDER BY remoteName ASC")
+    suspend fun listByServer(serverId: String): List<McpCachedToolEntity>
+
+    @Query("SELECT * FROM mcp_cached_tools WHERE enabled = 1 ORDER BY exposedName ASC")
+    suspend fun listEnabled(): List<McpCachedToolEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(tools: List<McpCachedToolEntity>)
+
+    @Query("UPDATE mcp_cached_tools SET enabled = :enabled WHERE id = :id")
+    suspend fun setEnabled(id: String, enabled: Boolean)
+
+    @Query("DELETE FROM mcp_cached_tools WHERE serverId = :serverId")
+    suspend fun deleteByServer(serverId: String)
+}
+
+@Dao
+interface SecretMetadataDao {
+    @Query("SELECT * FROM secret_metadata ORDER BY name ASC")
+    fun observeAll(): Flow<List<SecretMetadataEntity>>
+
+    @Query("SELECT * FROM secret_metadata ORDER BY name ASC")
+    suspend fun listAll(): List<SecretMetadataEntity>
+
+    @Query("SELECT * FROM secret_metadata WHERE name = :name LIMIT 1")
+    suspend fun getByName(name: String): SecretMetadataEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(item: SecretMetadataEntity)
+
+    @Query("DELETE FROM secret_metadata WHERE name = :name")
+    suspend fun deleteByName(name: String)
+}
+
+@Dao
+interface CustomHttpToolDao {
+    @Query("SELECT * FROM custom_http_tools ORDER BY updatedAt DESC")
+    fun observeAll(): Flow<List<CustomHttpToolEntity>>
+
+    @Query("SELECT * FROM custom_http_tools ORDER BY slug ASC")
+    suspend fun listAll(): List<CustomHttpToolEntity>
+
+    @Query("SELECT * FROM custom_http_tools WHERE enabled = 1 ORDER BY slug ASC")
+    suspend fun listEnabled(): List<CustomHttpToolEntity>
+
+    @Query("SELECT * FROM custom_http_tools WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): CustomHttpToolEntity?
+
+    @Query("SELECT * FROM custom_http_tools WHERE slug = :slug LIMIT 1")
+    suspend fun getBySlug(slug: String): CustomHttpToolEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(item: CustomHttpToolEntity)
+
+    @Query("UPDATE custom_http_tools SET enabled = :enabled, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun setEnabled(id: String, enabled: Boolean, updatedAt: Long)
+
+    @Query("DELETE FROM custom_http_tools WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
+@Dao
+interface MiniAppDao {
+    @Query("SELECT * FROM mini_apps ORDER BY updatedAt DESC")
+    fun observeAll(): Flow<List<MiniAppEntity>>
+
+    @Query("SELECT * FROM mini_apps ORDER BY slug ASC")
+    suspend fun listAll(): List<MiniAppEntity>
+
+    @Query("SELECT * FROM mini_apps WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): MiniAppEntity?
+
+    @Query("SELECT * FROM mini_apps WHERE slug = :slug LIMIT 1")
+    suspend fun getBySlug(slug: String): MiniAppEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(item: MiniAppEntity)
+
+    @Query("UPDATE mini_apps SET enabled = :enabled, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun setEnabled(id: String, enabled: Boolean, updatedAt: Long)
+
+    @Query("DELETE FROM mini_apps WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
+@Dao
+interface MiniAppKvDao {
+    @Query("SELECT * FROM mini_app_kv WHERE appSlug = :appSlug ORDER BY entryKey ASC")
+    suspend fun listByApp(appSlug: String): List<MiniAppKvEntity>
+
+    @Query("SELECT * FROM mini_app_kv ORDER BY appSlug ASC, entryKey ASC")
+    suspend fun listAll(): List<MiniAppKvEntity>
+
+    @Query("SELECT * FROM mini_app_kv WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): MiniAppKvEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entry: MiniAppKvEntity)
+
+    @Query("DELETE FROM mini_app_kv WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM mini_app_kv WHERE appSlug = :appSlug")
+    suspend fun clearByApp(appSlug: String)
+}
+
+@Dao
+interface CustomThemeDao {
+    @Query("SELECT * FROM custom_themes ORDER BY updatedAt DESC")
+    fun observeAll(): Flow<List<CustomThemeEntity>>
+
+    @Query("SELECT * FROM custom_themes ORDER BY slug ASC")
+    suspend fun listAll(): List<CustomThemeEntity>
+
+    @Query("SELECT * FROM custom_themes WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): CustomThemeEntity?
+
+    @Query("SELECT * FROM custom_themes WHERE slug = :slug LIMIT 1")
+    suspend fun getBySlug(slug: String): CustomThemeEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(theme: CustomThemeEntity)
+
+    @Query("DELETE FROM custom_themes WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
+@Dao
+interface ExtensionRevisionDao {
+    @Query("SELECT * FROM extension_revisions WHERE assetKey = :assetKey ORDER BY createdAt DESC LIMIT 20")
+    fun observeByAssetKey(assetKey: String): Flow<List<ExtensionRevisionEntity>>
+
+    @Query("SELECT * FROM extension_revisions WHERE assetKey = :assetKey ORDER BY createdAt DESC")
+    suspend fun listByAssetKey(assetKey: String): List<ExtensionRevisionEntity>
+
+    @Query("SELECT * FROM extension_revisions WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): ExtensionRevisionEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(revision: ExtensionRevisionEntity)
+
+    @Query("DELETE FROM extension_revisions WHERE id = :id")
+    suspend fun deleteById(id: String)
 }

@@ -12,6 +12,10 @@ import com.qiyi.companion.data.agent.SystemActionEngine
 import com.qiyi.companion.data.agent.ToolRiskLevel
 import com.qiyi.companion.data.agent.a11y.ScreenPrivacyGuard
 import com.qiyi.companion.data.agent.a11y.ScreenTreeExtractor
+import com.qiyi.companion.data.agent.overlay.resolveOrbPalette
+import com.qiyi.companion.data.agent.runSafeActivityLaunch
+import com.qiyi.companion.data.prefs.GardenThemeMode
+import android.content.ActivityNotFoundException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
@@ -165,5 +169,42 @@ class MobileAgentTest {
 
         assertEquals("你好 世界", ScreenTreeExtractor.cleanNodeLine("  你好   世界 \n"))
         assertEquals("", ScreenTreeExtractor.cleanNodeLine("·"))
+    }
+
+    @Test
+    fun safeActivityLaunchBlocksBackgroundLaunchesAndMapsMissingComponents() {
+        var blockedMessage = ""
+        try {
+            runSafeActivityLaunch(canLaunch = false) { }
+        } catch (err: IllegalStateException) {
+            blockedMessage = err.message.orEmpty()
+        }
+        assertTrue(blockedMessage.contains("后台"))
+        assertTrue(blockedMessage.contains("悬浮窗"))
+
+        var missingMessage = ""
+        try {
+            runSafeActivityLaunch(canLaunch = true) {
+                throw ActivityNotFoundException("no handler")
+            }
+        } catch (err: IllegalStateException) {
+            missingMessage = err.message.orEmpty()
+        }
+        assertTrue(missingMessage.contains("未安装支持该操作的系统组件"))
+    }
+
+    @Test
+    fun floatingOrbPalettesAdaptToAllThemesWithoutPureWhiteLeaks() {
+        val pureWhite = 0xFFFFFFFF.toInt()
+        GardenThemeMode.entries.forEach { mode ->
+            val p = resolveOrbPalette(mode)
+            assertNotEquals(pureWhite, p.panelBg)
+            assertNotEquals(pureWhite, p.scrollBg)
+            assertNotEquals(pureWhite, p.inputBg)
+        }
+        val night = resolveOrbPalette(GardenThemeMode.NIGHT)
+        // Night palette uses dark lacquer background (#1D2925) and light ink (#F2EEE4)
+        assertTrue(((night.panelBg ushr 16) and 0xFF) < 0x30)
+        assertTrue(((night.inkColor ushr 16) and 0xFF) > 0xD0)
     }
 }

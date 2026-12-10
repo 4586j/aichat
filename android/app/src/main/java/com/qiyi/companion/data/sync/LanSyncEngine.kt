@@ -1,0 +1,343 @@
+package com.qiyi.companion.data.sync
+
+import android.content.Context
+import com.qiyi.companion.data.db.MemoryEntity
+import com.qiyi.companion.data.db.QiYiDatabase
+import com.qiyi.companion.data.diary.DiaryEntry
+import com.qiyi.companion.data.diary.DiaryJournalStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.net.URI
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+data class LanSyncProbeResult(
+    val reachable: Boolean,
+    val message: String,
+    val pcDocCount: Int = 0,
+    val pcMemoryCount: Int = 0,
+    val pcJournalCount: Int = 0
+)
+
+data class LanSyncSummary(
+    val direction: String,
+    val docsSynced: Int,
+    val memoriesSynced: Int,
+    val diariesSynced: Int,
+    val skippedDuplicates: Int,
+    val message: String
+)
+
+data class ParsedPcBackupSnapshot(
+    val documents: List<Pair<String, String>>, // title to fullText
+    val memories: List<Triple<String, String, Int>>, // content, category, importance
+    val journals: List<DiaryEntry>
+)
+
+/**
+ * LAN Bridge between Android QiYi and Desktop QiYi (`server.mjs`, default port 4317).
+ * Uses desktop's existing `/api/backup/export`, `POST /api/documents`, and `POST /api/memories`
+ * with strict deduplication so existing items on either side are never overwritten.
+ */
+class LanSyncEngine(
+    context: Context,
+    private val db: QiYiDatabase,
+    private val diaryStore: DiaryJournalStore,
+    private val importDocumentFn: suspend (title: String, rawContent: String, sourceName: String) -> Unit
+) {
+    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val json = Json { ignoreUnknownKeys = true }
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    fun getSavedPcUrl(): String = prefs.getString(KEY_PC_URL, "http://192.168.1.100:4317").orEmpty()
+
+    fun savePcUrl(url: String) {
+        prefs.edit().putString(KEY_PC_URL, url.trim()).apply()
+    }
+
+    suspend fun probePcBridge(rawUrl: String): LanSyncProbeResult = withContext(Dispatchers.IO) {
+        val baseUrl = normalizeLanBaseUrl(rawUrl)
+        savePcUrl(baseUrl)
+        runCatching {
+            val req = Request.Builder().url("$baseUrl/api/backup/export").get().build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@use LanSyncProbeResult(false, "电脑端返回 HTTP ${resp.code}，请确认服务已启动。")
+                }
+                val body = resp.body?.string().orEmpty()
+                val snap = parsePcBackupJson(body)
+                LanSyncProbeResult(
+                    reachable = true,
+                    message = "已连接电脑端栖忆！检测到书阁 ${snap.documents.size} 篇 · 记忆 ${snap.memories.size} 条 · 日记 ${snap.journals.size} 篇",
+                    pcDocCount = snap.documents.size,
+                    pcMemoryCount = snap.memories.size,
+                    pcJournalCount = snap.journals.size
+                )
+            }
+        }.getOrElse { err ->
+            LanSyncProbeResult(false, "无法连接 $baseUrl：${err.message ?: err.javaClass.simpleName}")
+        }
+    }
+
+    /**
+     * Pulls documents, memories, and daily journals from PC -> Android (incremental, deduplicated).
+     */
+    suspend fun pullFromPc(rawUrl: String): LanSyncSummary = withContext(Dispatchers.IO) {
+        val baseUrl = normalizeLanBaseUrl(rawUrl)
+        savePcUrl(baseUrl)
+        val req = Request.Builder().url("$baseUrl/api/backup/export").get().build()
+        val body = http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("拉取失败：HTTP ${resp.code}")
+            resp.body?.string().orEmpty()
+        }
+        val snap = parsePcBackupJson(body)
+
+        val existingDocTitles = db.knowledgeDao().listDocuments()
+            .map { it.title.trim().lowercase() }.toMutableSet()
+        val existingMemContents = db.memoryDao().listAll()
+            .map { it.content.trim().lowercase() }.toMutableSet()
+        val existingDiaryDates = diaryStore.listEntries()
+            .map { it.dateKey }.toMutableSet()
+
+        var docsAdded = 0
+        var memsAdded = 0
+        var diariesAdded = 0
+        var skipped = 0
+
+        for ((title, content) in snap.documents) {
+            if (title.isBlank() || content.isBlank()) continue
+            if (existingDocTitles.add(title.lowercase())) {
+                runCatching { importDocumentFn(title, content, "lan_sync_pc") }
+                    .onSuccess { docsAdded++ }
+            } else {
+                skipped++
+            }
+        }
+
+        val now = System.currentTimeMillis()
+        for ((content, category, importance) in snap.memories) {
+            if (content.isBlank()) continue
+            if (existingMemContents.add(content.lowercase())) {
+                db.memoryDao().upsert(
+                    MemoryEntity(
+                        id = "lan_" + UUID.randomUUID().toString().replace("-", "").take(10),
+                        category = category,
+                        content = content.take(500),
+                        importance = importance.coerceIn(1, 5),
+                        isPinned = false,
+                        createdAt = now,
+                        updatedAt = now
+                    )
+                )
+                memsAdded++
+            } else {
+                skipped++
+            }
+        }
+
+        for (diary in snap.journals) {
+            if (existingDiaryDates.add(diary.dateKey)) {
+                diaryStore.upsert(diary)
+                diariesAdded++
+            } else {
+                skipped++
+            }
+        }
+
+        LanSyncSummary(
+            direction = "电脑 → 手机",
+            docsSynced = docsAdded,
+            memoriesSynced = memsAdded,
+            diariesSynced = diariesAdded,
+            skippedDuplicates = skipped,
+            message = "拉取完成：新增书阁 $docsAdded 篇、记忆 $memsAdded 条、日记 $diariesAdded 篇（跳过已存在 $skipped 项）"
+        )
+    }
+
+    /**
+     * Pushes new local Android documents and memories to PC (incremental, deduplicated).
+     */
+    suspend fun pushToPc(rawUrl: String): LanSyncSummary = withContext(Dispatchers.IO) {
+        val baseUrl = normalizeLanBaseUrl(rawUrl)
+        savePcUrl(baseUrl)
+
+        // First read PC's current backup to avoid duplicating items on PC
+        val pcSnap = runCatching {
+            val req = Request.Builder().url("$baseUrl/api/backup/export").get().build()
+            http.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) parsePcBackupJson(resp.body?.string().orEmpty()) else null
+            }
+        }.getOrNull() ?: throw IllegalStateException("无法连接电脑端栖忆，请确认服务已启动。")
+
+        val pcDocTitles = pcSnap.documents.map { it.first.trim().lowercase() }.toMutableSet()
+        val pcMemContents = pcSnap.memories.map { it.first.trim().lowercase() }.toMutableSet()
+
+        val localDocs = db.knowledgeDao().listDocuments()
+        val allChunks = db.knowledgeDao().listAllChunks().groupBy { it.documentId }
+        val localMemories = db.memoryDao().listAll()
+
+        var docsPushed = 0
+        var memsPushed = 0
+        var skipped = 0
+        val jsonMedia = "application/json; charset=utf-8".toMediaType()
+
+        for (doc in localDocs) {
+            val title = doc.title.trim()
+            if (title.isEmpty()) continue
+            if (!pcDocTitles.add(title.lowercase())) {
+                skipped++
+                continue
+            }
+            val fullText = allChunks[doc.id].orEmpty()
+                .sortedBy { it.chunkIndex }
+                .joinToString("\n\n") { it.content }
+                .trim()
+            if (fullText.isEmpty()) continue
+
+            val payload = buildJsonObject {
+                put("title", title)
+                put("content", fullText.take(180_000))
+                put("source", doc.sourceName.ifBlank { "android_lan_sync" })
+            }.toString()
+            val req = Request.Builder()
+                .url("$baseUrl/api/documents")
+                .post(payload.toRequestBody(jsonMedia))
+                .build()
+            runCatching {
+                http.newCall(req).execute().use { if (it.isSuccessful) docsPushed++ }
+            }
+        }
+
+        for (mem in localMemories) {
+            val content = mem.content.trim()
+            if (content.isEmpty()) continue
+            if (!pcMemContents.add(content.lowercase())) {
+                skipped++
+                continue
+            }
+            val payload = buildJsonObject {
+                put("content", content)
+                put("kind", mem.category)
+                put("weight", mem.importance.coerceIn(1, 5))
+            }.toString()
+            val req = Request.Builder()
+                .url("$baseUrl/api/memories")
+                .post(payload.toRequestBody(jsonMedia))
+                .build()
+            runCatching {
+                http.newCall(req).execute().use { if (it.isSuccessful) memsPushed++ }
+            }
+        }
+
+        LanSyncSummary(
+            direction = "手机 → 电脑",
+            docsSynced = docsPushed,
+            memoriesSynced = memsPushed,
+            diariesSynced = 0,
+            skippedDuplicates = skipped,
+            message = "推送完成：同步书阁 $docsPushed 篇、记忆 $memsPushed 条到电脑端（跳过已存在 $skipped 项）"
+        )
+    }
+
+    companion object {
+        private const val PREFS_NAME = "qiyi_lan_sync_v1"
+        private const val KEY_PC_URL = "pc_bridge_url"
+
+        fun normalizeLanBaseUrl(raw: String): String {
+            var s = raw.trim().trimEnd('/')
+            require(s.isNotEmpty()) { "请输入电脑端栖忆地址（如 http://192.168.1.8:4317）。" }
+            if (!s.startsWith("http://") && !s.startsWith("https://")) {
+                s = "http://$s"
+            }
+            val uri = runCatching { URI(s) }.getOrNull()
+                ?: throw IllegalArgumentException("地址格式无效：$raw")
+            val host = uri.host?.trim().orEmpty()
+            require(host.isNotEmpty()) { "地址中缺少主机 IP 或域名。" }
+            val portPart = if (uri.port > 0) ":${uri.port}" else ":4317"
+            return "${uri.scheme}://$host$portPart"
+        }
+
+        fun parsePcBackupJson(rawJson: String): ParsedPcBackupSnapshot {
+            val root = runCatching {
+                Json { ignoreUnknownKeys = true }.parseToJsonElement(rawJson).jsonObject
+            }.getOrNull() ?: return ParsedPcBackupSnapshot(emptyList(), emptyList(), emptyList())
+
+            val data = (root["data"] as? JsonObject) ?: root
+
+            // Reconstruct documents from documents + chunks
+            val chunksByDoc = LinkedHashMap<String, MutableList<Pair<Int, String>>>()
+            (data["chunks"] as? JsonArray)?.forEach { el ->
+                val obj = el as? JsonObject ?: return@forEach
+                val docId = obj["documentId"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val idx = obj["chunkIndex"]?.jsonPrimitive?.intOrNull ?: 0
+                val text = obj["content"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                if (docId.isNotBlank() && text.isNotBlank()) {
+                    chunksByDoc.getOrPut(docId) { mutableListOf() }.add(idx to text)
+                }
+            }
+
+            val docs = mutableListOf<Pair<String, String>>()
+            (data["documents"] as? JsonArray)?.forEach { el ->
+                val obj = el as? JsonObject ?: return@forEach
+                val id = obj["id"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val title = (obj["title"] ?: obj["name"])?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val directContent = obj["content"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val joinedChunks = chunksByDoc[id]
+                    ?.sortedBy { it.first }
+                    ?.joinToString("\n\n") { it.second }
+                    .orEmpty()
+                val body = directContent.ifBlank { joinedChunks }
+                if (title.isNotEmpty() && body.isNotEmpty()) {
+                    docs.add(title to body)
+                }
+            }
+
+            val memories = mutableListOf<Triple<String, String, Int>>()
+            (data["memories"] as? JsonArray)?.forEach { el ->
+                val obj = el as? JsonObject ?: return@forEach
+                val content = obj["content"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                if (content.isEmpty()) return@forEach
+                val rawCat = (obj["category"] ?: obj["kind"])?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val cat = if (rawCat in setOf("fact", "preference", "event", "relationship", "habit", "plan")) rawCat else "fact"
+                val imp = ((obj["importance"] ?: obj["weight"])?.jsonPrimitive?.intOrNull ?: 3).coerceIn(1, 5)
+                memories.add(Triple(content, cat, imp))
+            }
+
+            val journals = mutableListOf<DiaryEntry>()
+            (data["journals"] as? JsonArray)?.forEach { el ->
+                val obj = el as? JsonObject ?: return@forEach
+                val dateKey = (obj["date"] ?: obj["dateKey"])?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val body = (obj["summary"] ?: obj["content"] ?: obj["body"])?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                if (dateKey.length == 10 && body.isNotEmpty()) {
+                    journals.add(
+                        DiaryEntry(
+                            dateKey = dateKey,
+                            title = obj["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifBlank { "$dateKey · 电脑端日记" },
+                            mood = obj["mood"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifBlank { "宁静" },
+                            summary = body
+                        )
+                    )
+                }
+            }
+
+            return ParsedPcBackupSnapshot(docs, memories, journals)
+        }
+    }
+}

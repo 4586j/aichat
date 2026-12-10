@@ -91,6 +91,10 @@ class QiYiMusicPlaybackService : Service() {
     override fun onDestroy() {
         stateCollectJob?.cancel()
         serviceScope.cancel()
+        if (isForegroundStarted) {
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            isForegroundStarted = false
+        }
         mediaSession?.isActive = false
         mediaSession?.release()
         mediaSession = null
@@ -224,7 +228,7 @@ class QiYiMusicPlaybackService : Service() {
         }
 
         return Notification.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_qiyi)
             .setContentTitle(track.title)
             .setContentText(subtitle)
             .setContentIntent(contentPi)
@@ -291,10 +295,7 @@ class QiYiMusicPlaybackService : Service() {
 
         fun stopService(context: Context) {
             runCatching {
-                val intent = Intent(context, QiYiMusicPlaybackService::class.java).apply {
-                    action = ACTION_STOP
-                }
-                context.startService(intent)
+                context.stopService(Intent(context, QiYiMusicPlaybackService::class.java))
             }
         }
     }

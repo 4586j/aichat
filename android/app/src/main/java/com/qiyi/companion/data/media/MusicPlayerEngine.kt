@@ -10,16 +10,22 @@ import android.media.AudioManager
 import android.media.MediaPlayer
 import android.os.Build
 import com.qiyi.companion.data.db.MusicTrackEntity
+import com.qiyi.companion.data.network.awaitResponse
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
@@ -66,6 +72,19 @@ data class MusicPlaybackState(
     val loopSingle: Boolean get() = playMode == MusicPlayMode.REPEAT_ONE
 }
 
+data class MusicMatchEvaluation(
+    val rankedTracks: List<MusicTrackEntity>,
+    val exactMatch: MusicTrackEntity?
+)
+
+fun musicSourceLabel(source: String): String = when (source.trim().lowercase()) {
+    "local" -> "本地"
+    "server" -> "服务器"
+    "qq" -> "QQ音乐"
+    "netease" -> "网易云"
+    else -> source.ifBlank { "未知" }
+}
+
 /**
  * Pure-Kotlin music request intent detector (only inspects user's pure query text, never attachments).
  */
@@ -74,6 +93,17 @@ object MusicIntentDetector {
         Regex("""(?:帮我放一首|给我放一首|帮我播一首|给我点一首|放一首|播一首|点一首|来一首|来首|听一首|帮我放|给我放|播放|想听)\s*[《「"']?([^《》「」"'，。！？\n]{1,40})[》」"']?"""),
         Regex("""(?:play\s+song|play\s+music)\s+([^\n,.;!?]{1,40})""", RegexOption.IGNORE_CASE)
     )
+    private val NOISY_VARIANT_REGEX = Regex(
+        """(伴奏|纯音乐|dj版?|翻唱|cover|铃声|片段|remix|吉他谱|钢琴版)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val TRAILING_BRACKET_REGEX = Regex("""[\s]*[（(\[【][^）)\]】]{1,24}[）)\]】]\s*$""")
+
+    private fun normalizeKey(raw: String): String =
+        raw.lowercase().replace(Regex("""[^\p{L}\p{N}]"""), "")
+
+    private fun stripVersionSuffix(rawTitle: String): String =
+        TRAILING_BRACKET_REGEX.replace(rawTitle.trim(), "").trim()
 
     fun extractSongQuery(userText: String): String? {
         val clean = userText.trim()
@@ -98,6 +128,190 @@ object MusicIntentDetector {
         return tracks.filter { t ->
             val hay = "${t.title} ${t.artist} ${t.album}".lowercase().replace(Regex("\\s+"), "")
             hay.contains(norm) || norm.contains(t.title.lowercase().replace(Regex("\\s+"), ""))
+        }
+    }
+
+    fun isExactTrackMatch(query: String, track: MusicTrackEntity): Boolean {
+        val qNorm = normalizeKey(query)
+        val titleNorm = normalizeKey(track.title)
+        val baseTitleNorm = normalizeKey(stripVersionSuffix(track.title))
+        val artistNorm = normalizeKey(track.artist)
+        if (qNorm.isEmpty() || titleNorm.isEmpty() || qNorm.length > 24) return false
+        if (NOISY_VARIANT_REGEX.containsMatchIn(track.title) && !NOISY_VARIANT_REGEX.containsMatchIn(query)) {
+            return false
+        }
+        if (titleNorm == qNorm) return true
+        if (baseTitleNorm == qNorm && baseTitleNorm.length >= 2) return true
+        if (artistNorm.isNotEmpty()) {
+            val artistTitleCombos = listOf(
+                "$artistNorm$titleNorm",
+                "$titleNorm$artistNorm",
+                "$artistNorm$baseTitleNorm",
+                "$baseTitleNorm$artistNorm",
+                "${artistNorm}的$titleNorm",
+                "${artistNorm}的$baseTitleNorm"
+            )
+            if (qNorm in artistTitleCombos) return true
+        }
+        return false
+    }
+
+    fun evaluateSearchMatch(query: String, candidates: List<MusicTrackEntity>): MusicMatchEvaluation {
+        val unique = candidates.distinctBy { it.id }
+        if (unique.isEmpty()) return MusicMatchEvaluation(emptyList(), null)
+        val qNorm = normalizeKey(query)
+        val queryWantsVariant = NOISY_VARIANT_REGEX.containsMatchIn(query)
+
+        val scored = unique.mapIndexed { idx, track ->
+            val titleNorm = normalizeKey(track.title)
+            val baseTitleNorm = normalizeKey(stripVersionSuffix(track.title))
+            val artistNorm = normalizeKey(track.artist)
+            var score = 0
+            if (qNorm.isNotEmpty() && titleNorm.isNotEmpty()) {
+                val exactArtistCombo = artistNorm.isNotEmpty() && (
+                    qNorm == "$artistNorm$titleNorm" ||
+                        qNorm == "$titleNorm$artistNorm" ||
+                        qNorm == "$artistNorm$baseTitleNorm" ||
+                        qNorm == "$baseTitleNorm$artistNorm" ||
+                        qNorm == "${artistNorm}的$titleNorm" ||
+                        qNorm == "${artistNorm}的$baseTitleNorm"
+                    )
+                if (exactArtistCombo) score += 120
+                if (titleNorm == qNorm) score += 100
+                else if (baseTitleNorm == qNorm && baseTitleNorm.length >= 2) score += 85
+                else if (qNorm.length >= 2 && (titleNorm.contains(qNorm) || qNorm.contains(titleNorm))) score += 35
+                if (artistNorm.length >= 2 && qNorm.contains(artistNorm)) score += 25
+                if (!queryWantsVariant && NOISY_VARIANT_REGEX.containsMatchIn(track.title)) score -= 40
+            }
+            Triple(track, score, idx)
+        }.sortedWith(compareByDescending<Triple<MusicTrackEntity, Int, Int>> { it.second }.thenBy { it.third })
+
+        val ranked = scored.map { it.first }
+        val exactMatch = ranked.firstOrNull { isExactTrackMatch(query, it) }
+        return MusicMatchEvaluation(rankedTracks = ranked, exactMatch = exactMatch)
+    }
+}
+
+@Serializable
+private data class CachedMusicTrack(
+    val id: String,
+    val title: String,
+    val artist: String = "",
+    val album: String = "",
+    val source: String = "local",
+    val localPath: String = "",
+    val remoteUrl: String = "",
+    val coverUrl: String = "",
+    val durationMs: Long = 0L
+) {
+    fun toEntity(): MusicTrackEntity = MusicTrackEntity(
+        id = id,
+        title = title,
+        artist = artist,
+        album = album,
+        source = source,
+        localPath = localPath,
+        remoteUrl = remoteUrl,
+        coverUrl = coverUrl,
+        durationMs = durationMs
+    )
+
+    companion object {
+        fun fromEntity(e: MusicTrackEntity): CachedMusicTrack = CachedMusicTrack(
+            id = e.id,
+            title = e.title,
+            artist = e.artist,
+            album = e.album,
+            source = e.source,
+            localPath = e.localPath,
+            remoteUrl = e.remoteUrl,
+            coverUrl = e.coverUrl,
+            durationMs = e.durationMs
+        )
+    }
+}
+
+@Serializable
+private data class CachedMusicBatch(
+    val batchId: String,
+    val query: String,
+    val createdAt: Long,
+    val tracks: List<CachedMusicTrack>
+)
+
+@Serializable
+private data class CachedMusicStorePayload(
+    val batches: List<CachedMusicBatch> = emptyList()
+)
+
+/**
+ * Thread-safe persistent store for AI music search candidate lists (`[music_list:<batchId>]`),
+ * surviving app restarts so clickable song cards in chat history keep working.
+ */
+class MusicCandidateStore(private val appFilesDir: File?) {
+    private val json = Json { ignoreUnknownKeys = true }
+    private val batches = LinkedHashMap<String, CachedMusicBatch>()
+    private val tracksById = HashMap<String, MusicTrackEntity>()
+    private var loadedFromDisk = false
+
+    private fun storeFile(): File? = appFilesDir?.let { File(it, "music_picks_cache.json") }
+
+    @Synchronized
+    private fun ensureLoaded() {
+        if (loadedFromDisk) return
+        loadedFromDisk = true
+        val file = storeFile() ?: return
+        if (!file.exists() || !file.isFile) return
+        val payload = runCatching { json.decodeFromString<CachedMusicStorePayload>(file.readText()) }.getOrNull() ?: return
+        for (batch in payload.batches) {
+            batches[batch.batchId] = batch
+            for (t in batch.tracks) {
+                tracksById[t.id] = t.toEntity()
+            }
+        }
+    }
+
+    @Synchronized
+    fun saveBatch(query: String, tracks: List<MusicTrackEntity>): String {
+        ensureLoaded()
+        val limited = tracks.distinctBy { it.id }.take(8)
+        val batchId = "mp_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+        val batch = CachedMusicBatch(
+            batchId = batchId,
+            query = query.trim().take(120),
+            createdAt = System.currentTimeMillis(),
+            tracks = limited.map { CachedMusicTrack.fromEntity(it) }
+        )
+        batches[batchId] = batch
+        for (t in limited) {
+            tracksById[t.id] = t
+        }
+        while (batches.size > 30) {
+            val eldestKey = batches.keys.firstOrNull() ?: break
+            batches.remove(eldestKey)
+        }
+        persistLocked()
+        return batchId
+    }
+
+    @Synchronized
+    fun getBatch(batchId: String): List<MusicTrackEntity> {
+        ensureLoaded()
+        return batches[batchId]?.tracks?.map { it.toEntity() }.orEmpty()
+    }
+
+    @Synchronized
+    fun findTrackById(trackId: String): MusicTrackEntity? {
+        ensureLoaded()
+        return tracksById[trackId]
+    }
+
+    private fun persistLocked() {
+        val file = storeFile() ?: return
+        runCatching {
+            file.parentFile?.mkdirs()
+            val payload = CachedMusicStorePayload(batches = batches.values.toList())
+            file.writeText(json.encodeToString(payload))
         }
     }
 }
@@ -125,37 +339,46 @@ class RemoteMusicClient(
         if (cleanBase.isEmpty()) return@withContext emptyList()
         val reqBuilder = Request.Builder().url("$cleanBase/api/library").get()
         if (apiKey.isNotBlank()) reqBuilder.header("X-API-Key", apiKey.trim())
-        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                if (resp.code == 401 || resp.code == 403) throw IllegalStateException("音乐服务鉴权失败，请检查音乐 API Key。")
-                return@withContext emptyList()
+        val call = httpClient.newCall(reqBuilder.build())
+        val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { runCatching { call.cancel() } }
+        try {
+            call.awaitResponse().use { resp ->
+                if (!resp.isSuccessful) {
+                    if (resp.code == 401 || resp.code == 403) throw IllegalStateException("音乐服务鉴权失败，请检查音乐 API Key。")
+                    return@withContext emptyList()
+                }
+                val body = resp.body?.string().orEmpty()
+                val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return@withContext emptyList()
+                val files = root["files"]?.jsonArray ?: return@withContext emptyList()
+                val allTracks = files.mapNotNull { el ->
+                    val obj = el.jsonObject
+                    val name = obj["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    if (name.isEmpty()) return@mapNotNull null
+                    val title = obj["title"]?.jsonPrimitive?.contentOrNull?.trim()?.ifEmpty { null }
+                        ?: name.substringBeforeLast('.')
+                    val artist = obj["singer"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    val album = obj["album"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    val durSec = obj["duration"]?.jsonPrimitive?.intOrNull ?: 0
+                    val encodedName = URLEncoder.encode(name, "UTF-8")
+                    MusicTrackEntity(
+                        id = "server_${sha256Short(name)}",
+                        title = title.take(160),
+                        artist = artist.take(120),
+                        album = album.take(120),
+                        source = "server",
+                        localPath = "",
+                        remoteUrl = "$cleanBase/api/local_play?name=$encodedName",
+                        durationMs = durSec * 1000L
+                    )
+                }
+                if (query.isBlank()) allTracks.take(40)
+                else MusicIntentDetector.matchLocalTracks(query, allTracks).take(20)
             }
-            val body = resp.body?.string().orEmpty()
-            val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return@withContext emptyList()
-            val files = root["files"]?.jsonArray ?: return@withContext emptyList()
-            val allTracks = files.mapNotNull { el ->
-                val obj = el.jsonObject
-                val name = obj["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                if (name.isEmpty()) return@mapNotNull null
-                val title = obj["title"]?.jsonPrimitive?.contentOrNull?.trim()?.ifEmpty { null }
-                    ?: name.substringBeforeLast('.')
-                val artist = obj["singer"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                val album = obj["album"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                val durSec = obj["duration"]?.jsonPrimitive?.intOrNull ?: 0
-                val encodedName = URLEncoder.encode(name, "UTF-8")
-                MusicTrackEntity(
-                    id = "server_${sha256Short(name)}",
-                    title = title.take(160),
-                    artist = artist.take(120),
-                    album = album.take(120),
-                    source = "server",
-                    localPath = "",
-                    remoteUrl = "$cleanBase/api/local_play?name=$encodedName",
-                    durationMs = durSec * 1000L
-                )
-            }
-            if (query.isBlank()) allTracks.take(40)
-            else MusicIntentDetector.matchLocalTracks(query, allTracks).take(20)
+        } catch (err: java.io.IOException) {
+            if (call.isCanceled()) throw CancellationException("音乐检索已取消", err)
+            throw err
+        } finally {
+            cancelHandle.dispose()
         }
     }
 
@@ -194,7 +417,7 @@ class RemoteMusicClient(
         }
     }
 
-    private fun searchSingleOnlineSource(
+    private suspend fun searchSingleOnlineSource(
         cleanBase: String,
         apiKey: String,
         query: String,
@@ -205,35 +428,44 @@ class RemoteMusicClient(
         val url = "$cleanBase/api/search?keyword=$encoded&source=$source&num=$limit&page=1"
         val reqBuilder = Request.Builder().url(url).get()
         if (apiKey.isNotBlank()) reqBuilder.header("X-API-Key", apiKey.trim())
-        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-            if (resp.code == 401 || resp.code == 403) throw IllegalStateException("音乐服务鉴权失败，请检查音乐 API Key。")
-            if (!resp.isSuccessful) throw IllegalStateException("音乐搜索返回 HTTP ${resp.code}")
-            val body = resp.body?.string().orEmpty()
-            val root = json.parseToJsonElement(body).jsonObject
-            val rows = root["songs"]?.jsonArray ?: return emptyList()
-            return rows.mapNotNull { el ->
-                val obj = el.jsonObject
-                val songmid = obj["songmid"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                val title = obj["title"]?.jsonPrimitive?.contentOrNull?.trim()?.ifEmpty { null }
-                    ?: obj["songname"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                if (songmid.isEmpty() || title.isEmpty()) return@mapNotNull null
-                val artist = obj["singer"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                val album = obj["album"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                val cover = obj["cover"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                val durSec = obj["duration"]?.jsonPrimitive?.intOrNull ?: 0
-                val streamUrl = "$cleanBase/api/stream?source=$source&songmid=${URLEncoder.encode(songmid, "UTF-8")}"
-                MusicTrackEntity(
-                    id = "remote_${source}_$songmid",
-                    title = title.take(160),
-                    artist = artist.take(120),
-                    album = album.take(120),
-                    source = source,
-                    localPath = "",
-                    remoteUrl = streamUrl,
-                    coverUrl = cover.take(400),
-                    durationMs = durSec * 1000L
-                )
+        val call = httpClient.newCall(reqBuilder.build())
+        val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { runCatching { call.cancel() } }
+        try {
+            call.awaitResponse().use { resp ->
+                if (resp.code == 401 || resp.code == 403) throw IllegalStateException("音乐服务鉴权失败，请检查音乐 API Key。")
+                if (!resp.isSuccessful) throw IllegalStateException("音乐搜索返回 HTTP ${resp.code}")
+                val body = resp.body?.string().orEmpty()
+                val root = json.parseToJsonElement(body).jsonObject
+                val rows = root["songs"]?.jsonArray ?: return emptyList()
+                return rows.mapNotNull { el ->
+                    val obj = el.jsonObject
+                    val songmid = obj["songmid"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    val title = obj["title"]?.jsonPrimitive?.contentOrNull?.trim()?.ifEmpty { null }
+                        ?: obj["songname"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    if (songmid.isEmpty() || title.isEmpty()) return@mapNotNull null
+                    val artist = obj["singer"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    val album = obj["album"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    val cover = obj["cover"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    val durSec = obj["duration"]?.jsonPrimitive?.intOrNull ?: 0
+                    val streamUrl = "$cleanBase/api/stream?source=$source&songmid=${URLEncoder.encode(songmid, "UTF-8")}"
+                    MusicTrackEntity(
+                        id = "remote_${source}_$songmid",
+                        title = title.take(160),
+                        artist = artist.take(120),
+                        album = album.take(120),
+                        source = source,
+                        localPath = "",
+                        remoteUrl = streamUrl,
+                        coverUrl = cover.take(400),
+                        durationMs = durSec * 1000L
+                    )
+                }
             }
+        } catch (err: java.io.IOException) {
+            if (call.isCanceled()) throw CancellationException("音乐搜索已取消", err)
+            throw err
+        } finally {
+            cancelHandle.dispose()
         }
     }
 
@@ -264,44 +496,53 @@ class RemoteMusicClient(
         for (url in urlsToTry) {
             val reqBuilder = Request.Builder().url(url).get()
             if (apiKey.isNotBlank()) reqBuilder.header("X-API-Key", apiKey.trim())
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                if (resp.code == 401 || resp.code == 403) {
-                    throw IllegalStateException("音乐服务鉴权失败，请检查音乐 API Key。")
-                }
-                if (resp.code == 404) {
-                    lastError = "该歌曲暂无可用音源（可能为 VIP/版权受限，可换版本或切换音源）。"
-                    return@use
-                }
-                if (!resp.isSuccessful) {
-                    lastError = "音频获取失败（HTTP ${resp.code}），请稍后重试。"
-                    return@use
-                }
-                val contentType = resp.header("Content-Type").orEmpty().lowercase()
-                if (contentType.contains("application/json") || contentType.contains("text/html")) {
-                    lastError = "该歌曲暂无可用音源，请切换音源或重试。"
-                    return@use
-                }
-                val body = resp.body ?: return@use
-                val partFile = File(streamCacheDir, "${targetFile.name}.${UUID.randomUUID()}.part")
-                try {
-                    body.byteStream().use { input ->
-                        partFile.outputStream().use { output ->
-                            input.copyTo(output, bufferSize = 16 * 1024)
+            val call = httpClient.newCall(reqBuilder.build())
+            val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { runCatching { call.cancel() } }
+            try {
+                call.awaitResponse().use { resp ->
+                    if (resp.code == 401 || resp.code == 403) {
+                        throw IllegalStateException("音乐服务鉴权失败，请检查音乐 API Key。")
+                    }
+                    if (resp.code == 404) {
+                        lastError = "该歌曲暂无可用音源（可能为 VIP/版权受限，可换版本或切换音源）。"
+                        return@use
+                    }
+                    if (!resp.isSuccessful) {
+                        lastError = "音频获取失败（HTTP ${resp.code}），请稍后重试。"
+                        return@use
+                    }
+                    val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                    if (contentType.contains("application/json") || contentType.contains("text/html")) {
+                        lastError = "该歌曲暂无可用音源，请切换音源或重试。"
+                        return@use
+                    }
+                    val body = resp.body ?: return@use
+                    val partFile = File(streamCacheDir, "${targetFile.name}.${UUID.randomUUID()}.part")
+                    try {
+                        body.byteStream().use { input ->
+                            partFile.outputStream().use { output ->
+                                input.copyTo(output, bufferSize = 16 * 1024)
+                            }
                         }
-                    }
-                    if (partFile.length() > 1024L) {
-                        if (targetFile.exists()) targetFile.delete()
-                        partFile.renameTo(targetFile)
-                        pruneCache(streamCacheDir, maxBytes = 150L * 1024L * 1024L)
-                        return@withContext targetFile
-                    } else {
+                        if (partFile.length() > 1024L) {
+                            if (targetFile.exists()) targetFile.delete()
+                            partFile.renameTo(targetFile)
+                            pruneCache(streamCacheDir, maxBytes = 150L * 1024L * 1024L)
+                            return@withContext targetFile
+                        } else {
+                            partFile.delete()
+                            lastError = "音频流为空，请换一首重试。"
+                        }
+                    } catch (err: Exception) {
                         partFile.delete()
-                        lastError = "音频流为空，请换一首重试。"
+                        throw err
                     }
-                } catch (err: Exception) {
-                    partFile.delete()
-                    throw err
                 }
+            } catch (err: java.io.IOException) {
+                if (call.isCanceled()) throw CancellationException("音频下载已取消", err)
+                throw err
+            } finally {
+                cancelHandle.dispose()
             }
         }
         throw IllegalStateException(lastError)
@@ -737,6 +978,49 @@ class MusicPlayerController(
             runCatching { appContext.unregisterReceiver(noisyReceiver) }
             noisyReceiverRegistered = false
         }
+    }
+
+    suspend fun copyAudioUriIntoAppStorage(uri: android.net.Uri): MusicTrackEntity = withContext(Dispatchers.IO) {
+        val displayName = AvatarImageHelper.queryDisplayName(appContext, uri, "本地音乐.mp3")
+        val musicDir = File(appContext.filesDir, "music_library").apply { mkdirs() }
+        val ext = displayName.substringAfterLast('.', "mp3").lowercase().take(8).ifBlank { "mp3" }
+        val id = UUID.randomUUID().toString()
+        val dest = File(musicDir, "$id.$ext")
+        val maxBytes = 150L * 1024L * 1024L
+
+        try {
+            appContext.contentResolver.openInputStream(uri)?.use { input ->
+                dest.outputStream().use { output ->
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        total += read
+                        if (total > maxBytes) {
+                            throw IllegalStateException("音频文件超过 150MB 上限，暂不支持导入。")
+                        }
+                        output.write(buf, 0, read)
+                    }
+                    output.flush()
+                }
+            } ?: throw IllegalStateException("无法读取所选音频文件。")
+            if (dest.length() <= 0L) {
+                throw IllegalStateException("音频文件内容为空。")
+            }
+        } catch (err: Exception) {
+            runCatching { dest.delete() }
+            throw err
+        }
+
+        val cleanTitle = displayName.substringBeforeLast('.').ifBlank { "本地音频" }.take(120)
+        MusicTrackEntity(
+            id = id,
+            title = cleanTitle,
+            artist = "本地曲库",
+            source = "local",
+            localPath = dest.absolutePath
+        )
     }
 
     fun copyAudioIntoAppStorage(displayName: String, inputBytes: ByteArray): MusicTrackEntity {

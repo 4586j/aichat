@@ -28,22 +28,33 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.UnfoldLess
 import androidx.compose.material.icons.filled.UnfoldMore
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import com.qiyi.companion.data.QiYiRepository
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -74,26 +85,51 @@ fun HistoryDrawerContent(
     viewModel: QiYiViewModel,
     onSelectConversationDone: () -> Unit,
     onCreateGroupChat: () -> Unit,
-    onCloseDrawer: () -> Unit
+    onCloseDrawer: () -> Unit,
+    onOpenSshHost: (String?) -> Unit = {}
 ) {
     val personas by viewModel.personas.collectAsStateWithLifecycle()
     val allConversations by viewModel.allConversations.collectAsStateWithLifecycle()
+    val sshHosts by viewModel.sshHosts.collectAsStateWithLifecycle()
     val activeConversationId by viewModel.activeConversationId.collectAsStateWithLifecycle()
     val streamingByConv by viewModel.streamingByConversation.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val pinnedIds = settings.pinnedConversationIds
     val garden = LocalGardenColors.current
+
+    var renamingConv by remember { mutableStateOf<ConversationEntity?>(null) }
+    var renameInput by remember { mutableStateOf("") }
 
     // Folder expanded state map (key = personaId or "__group__"), defaults to expanded = true
     val expandedFolders = remember { mutableStateMapOf<String, Boolean>() }
     val formatter = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
+    var searchQuery by remember { mutableStateOf("") }
+    var searchHits by remember { mutableStateOf<List<QiYiRepository.HistorySearchHit>>(emptyList()) }
 
-    val singleChatsByPersona = remember(allConversations) {
-        allConversations.filter { !it.isGroup }.groupBy { it.personaId }
+    LaunchedEffect(searchQuery) {
+        val q = searchQuery.trim()
+        if (q.isEmpty()) {
+            searchHits = emptyList()
+        } else {
+            kotlinx.coroutines.delay(180L)
+            searchHits = viewModel.searchHistory(q)
+        }
     }
-    val groupChats = remember(allConversations) {
+
+    val singleChatsByPersona = remember(allConversations, pinnedIds) {
+        allConversations.filter { !it.isGroup && !it.id.startsWith("ssh_ops_") }
+            .sortedWith(compareByDescending<ConversationEntity> { it.id in pinnedIds }.thenByDescending { it.updatedAt })
+            .groupBy { it.personaId }
+    }
+    val groupChats = remember(allConversations, pinnedIds) {
         allConversations.filter { it.isGroup }
+            .sortedWith(compareByDescending<ConversationEntity> { it.id in pinnedIds }.thenByDescending { it.updatedAt })
+    }
+    val sortedSshHosts = remember(sshHosts) {
+        sshHosts.sortedWith(compareByDescending<com.qiyi.companion.data.ssh.SshHostProfile> { it.lastConnectedAt }.thenByDescending { it.createdAt })
     }
 
-    val allFolderKeys = remember(personas) { personas.map { it.id } + GROUP_FOLDER_KEY }
+    val allFolderKeys = remember(personas) { personas.map { it.id } + GROUP_FOLDER_KEY + SSH_FOLDER_KEY }
     val anyExpanded = allFolderKeys.any { expandedFolders[it] ?: true }
 
     Column(
@@ -157,14 +193,106 @@ fun HistoryDrawerContent(
                 .background(garden.cinnabar)
         )
 
-        // Collapsible Folder Tree
-        LazyColumn(
+        // Global History Search Bar
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = { searchQuery = it },
+            placeholder = { Text("全局搜索历史对话与消息…", style = MaterialTheme.typography.bodySmall) },
+            leadingIcon = {
+                Icon(Icons.Default.Search, contentDescription = null, tint = garden.muted, modifier = Modifier.size(18.dp))
+            },
+            trailingIcon = if (searchQuery.isNotEmpty()) {
+                {
+                    IconButton(onClick = { searchQuery = "" }, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Default.Close, contentDescription = "清空搜索", tint = garden.muted, modifier = Modifier.size(16.dp))
+                    }
+                }
+            } else null,
+            singleLine = true,
+            shape = RoundedCornerShape(14.dp),
             modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp)
+        )
+
+        if (searchQuery.isNotBlank()) {
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (searchHits.isEmpty()) {
+                    item {
+                        Text(
+                            text = "未找到与「${searchQuery.trim()}」匹配的历史对话。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = garden.muted,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                } else {
+                    items(searchHits, key = { "hit_${it.conversationId}" }) { hit ->
+                        val isSelected = hit.conversationId == activeConversationId
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    viewModel.selectConversation(hit.conversationId)
+                                    searchQuery = ""
+                                    onSelectConversationDone()
+                                },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isSelected) garden.bambooSoft else garden.paper,
+                            border = BorderStroke(0.7.dp, if (isSelected) garden.bamboo else garden.lineSoft)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = if (hit.isGroup) "[群聊] ${hit.conversationTitle}" else hit.conversationTitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (isSelected) garden.bamboo else garden.ink,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = formatter.format(Date(hit.matchedAt)),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = garden.muted
+                                    )
+                                }
+                                Text(
+                                    text = hit.snippet,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = garden.muted,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Collapsible Folder Tree
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
             // 1. Persona Folders
             items(personas, key = { "folder_${it.id}" }) { role: PersonaEntity ->
                 val convs = singleChatsByPersona[role.id].orEmpty()
@@ -199,14 +327,123 @@ fun HistoryDrawerContent(
                             ConversationTreeRow(
                                 conv = conv,
                                 selected = conv.id == activeConversationId,
+                                isPinned = conv.id in pinnedIds,
                                 isGenerating = streamingByConv[conv.id]?.isStreaming == true,
                                 formattedTime = formatter.format(Date(conv.updatedAt)),
                                 onClick = {
                                     viewModel.selectConversation(conv.id)
                                     onSelectConversationDone()
                                 },
+                                onTogglePin = { viewModel.togglePinConversation(conv.id) },
+                                onRename = {
+                                    renamingConv = conv
+                                    renameInput = conv.title
+                                },
                                 onDelete = { viewModel.deleteConversation(conv.id) }
                             )
+                        }
+                    }
+                }
+            }
+
+            // 3. SSH Remote Ops Folder (远驿 SSH)
+            item(key = "folder_ssh") {
+                val expanded = expandedFolders[SSH_FOLDER_KEY] ?: true
+                FolderSectionCard(
+                    title = "远驿 SSH",
+                    subtitle = "服务器终端与 AI 运维",
+                    count = sortedSshHosts.size,
+                    expanded = expanded,
+                    leading = {
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(garden.goldSoft),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Terminal,
+                                contentDescription = null,
+                                tint = garden.gold,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    },
+                    onToggleExpand = { expandedFolders[SSH_FOLDER_KEY] = !expanded },
+                    onCreateNew = {
+                        onCloseDrawer()
+                        onOpenSshHost(null)
+                    }
+                ) {
+                    if (sortedSshHosts.isEmpty()) {
+                        Text(
+                            text = "暂无 SSH 主机，点击右侧 + 快速添加服务器",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = garden.muted,
+                            modifier = Modifier.padding(start = 26.dp, top = 4.dp, bottom = 6.dp)
+                        )
+                    } else {
+                        sortedSshHosts.forEach { host ->
+                            val sshConvId = "ssh_ops_${host.id}"
+                            val isStreaming = streamingByConv[sshConvId]?.isStreaming == true
+                            val timeStr = if (host.lastConnectedAt > 0L) formatter.format(Date(host.lastConnectedAt)) else "未连接"
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = garden.paper,
+                                border = BorderStroke(0.6.dp, garden.lineSoft),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 18.dp, top = 4.dp)
+                                    .clickable {
+                                        onCloseDrawer()
+                                        onOpenSshHost(host.id)
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(6.dp)
+                                                    .clip(CircleShape)
+                                                    .background(if (isStreaming) garden.gold else if (host.lastConnectedAt > 0L) garden.bamboo else garden.muted)
+                                            )
+                                            Text(
+                                                text = host.alias,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = garden.ink,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Text(
+                                            text = "${host.username}@${host.host}:${host.port} · $timeStr",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = garden.muted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                        contentDescription = "打开 SSH",
+                                        tint = garden.muted,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -254,11 +491,17 @@ fun HistoryDrawerContent(
                             ConversationTreeRow(
                                 conv = conv,
                                 selected = conv.id == activeConversationId,
+                                isPinned = conv.id in pinnedIds,
                                 isGenerating = streamingByConv[conv.id]?.isStreaming == true,
                                 formattedTime = formatter.format(Date(conv.updatedAt)),
                                 onClick = {
                                     viewModel.selectConversation(conv.id)
                                     onSelectConversationDone()
+                                },
+                                onTogglePin = { viewModel.togglePinConversation(conv.id) },
+                                onRename = {
+                                    renamingConv = conv
+                                    renameInput = conv.title
                                 },
                                 onDelete = { viewModel.deleteConversation(conv.id) }
                             )
@@ -266,7 +509,140 @@ fun HistoryDrawerContent(
                     }
                 }
             }
+
+            // 3. SSH Remote Ops Folder (远驿 SSH)
+            item(key = "folder_ssh") {
+                val expanded = expandedFolders[SSH_FOLDER_KEY] ?: true
+                FolderSectionCard(
+                    title = "远驿 SSH",
+                    subtitle = "服务器终端与 AI 运维",
+                    count = sortedSshHosts.size,
+                    expanded = expanded,
+                    leading = {
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(garden.goldSoft),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Terminal,
+                                contentDescription = null,
+                                tint = garden.gold,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    },
+                    onToggleExpand = { expandedFolders[SSH_FOLDER_KEY] = !expanded },
+                    onCreateNew = {
+                        onCloseDrawer()
+                        onOpenSshHost(null)
+                    }
+                ) {
+                    if (sortedSshHosts.isEmpty()) {
+                        Text(
+                            text = "暂无 SSH 主机，点击右侧 + 快速添加服务器",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = garden.muted,
+                            modifier = Modifier.padding(start = 26.dp, top = 4.dp, bottom = 6.dp)
+                        )
+                    } else {
+                        sortedSshHosts.forEach { host ->
+                            val sshConvId = "ssh_ops_${host.id}"
+                            val isStreaming = streamingByConv[sshConvId]?.isStreaming == true
+                            val timeStr = if (host.lastConnectedAt > 0L) formatter.format(Date(host.lastConnectedAt)) else "未连接"
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = garden.paper,
+                                border = BorderStroke(0.6.dp, garden.lineSoft),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 18.dp, top = 4.dp)
+                                    .clickable {
+                                        onCloseDrawer()
+                                        onOpenSshHost(host.id)
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(6.dp)
+                                                    .clip(CircleShape)
+                                                    .background(if (isStreaming) garden.gold else if (host.lastConnectedAt > 0L) garden.bamboo else garden.muted)
+                                            )
+                                            Text(
+                                                text = host.alias,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = garden.ink,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Text(
+                                            text = "${host.username}@${host.host}:${host.port} · $timeStr",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = garden.muted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                        contentDescription = "打开 SSH",
+                                        tint = garden.muted,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            }
         }
+    }
+
+    renamingConv?.let { target ->
+        AlertDialog(
+            onDismissRequest = { renamingConv = null },
+            containerColor = garden.paperCard,
+            title = { Text("重命名会话", style = MaterialTheme.typography.titleSmall, color = garden.ink) },
+            text = {
+                OutlinedTextField(
+                    value = renameInput,
+                    onValueChange = { renameInput = it },
+                    label = { Text("会话标题") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = renameInput.isNotBlank(),
+                    onClick = {
+                        viewModel.renameConversation(target.id, renameInput)
+                        renamingConv = null
+                    }
+                ) { Text("保存", color = garden.bamboo) }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingConv = null }) { Text("取消") }
+            }
+        )
     }
 }
 
@@ -376,9 +752,12 @@ private fun FolderSectionCard(
 private fun ConversationTreeRow(
     conv: ConversationEntity,
     selected: Boolean,
+    isPinned: Boolean = false,
     isGenerating: Boolean = false,
     formattedTime: String,
     onClick: () -> Unit,
+    onTogglePin: () -> Unit = {},
+    onRename: () -> Unit = {},
     onDelete: () -> Unit
 ) {
     val garden = LocalGardenColors.current
@@ -410,10 +789,18 @@ private fun ConversationTreeRow(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
+                    if (isPinned) {
+                        Icon(
+                            imageVector = Icons.Default.PushPin,
+                            contentDescription = "已置顶",
+                            tint = garden.bamboo,
+                            modifier = Modifier.size(12.dp)
+                        )
+                    }
                     Text(
                         text = conv.title,
                         style = MaterialTheme.typography.bodySmall,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        fontWeight = if (selected || isPinned) FontWeight.SemiBold else FontWeight.Normal,
                         color = if (selected) garden.bamboo else garden.ink,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -444,14 +831,36 @@ private fun ConversationTreeRow(
                 )
             }
             IconButton(
+                onClick = onTogglePin,
+                modifier = Modifier.size(24.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.PushPin,
+                    contentDescription = if (isPinned) "取消置顶" else "置顶会话",
+                    tint = if (isPinned) garden.bamboo else garden.muted.copy(alpha = 0.7f),
+                    modifier = Modifier.size(13.dp)
+                )
+            }
+            IconButton(
+                onClick = onRename,
+                modifier = Modifier.size(24.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Edit,
+                    contentDescription = "重命名",
+                    tint = garden.muted.copy(alpha = 0.85f),
+                    modifier = Modifier.size(13.dp)
+                )
+            }
+            IconButton(
                 onClick = onDelete,
-                modifier = Modifier.size(26.dp)
+                modifier = Modifier.size(24.dp)
             ) {
                 Icon(
                     imageVector = Icons.Default.DeleteOutline,
                     contentDescription = "删除会话",
                     tint = garden.cinnabar.copy(alpha = 0.85f),
-                    modifier = Modifier.size(15.dp)
+                    modifier = Modifier.size(14.dp)
                 )
             }
         }
@@ -459,3 +868,4 @@ private fun ConversationTreeRow(
 }
 
 private const val GROUP_FOLDER_KEY = "__group_chats__"
+private const val SSH_FOLDER_KEY = "__ssh_hosts__"

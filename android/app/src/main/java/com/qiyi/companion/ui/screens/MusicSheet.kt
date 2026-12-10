@@ -1,6 +1,5 @@
 package com.qiyi.companion.ui.screens
 
-import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -106,22 +105,8 @@ fun MusicAndStickerSheet(
     val audioPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            var displayName = "本地音乐.mp3"
-            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) displayName = cursor.getString(idx) ?: displayName
-                }
-            }
-            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: throw IllegalStateException("无法读取音频文件。")
-            displayName to bytes
-        }.onSuccess { (name, bytes) ->
-            viewModel.importLocalAudio(name, bytes)
-        }.onFailure {
-            viewModel.notify(it.message ?: "导入音频失败。")
+        if (uri != null) {
+            viewModel.importLocalAudioUri(uri)
         }
     }
 

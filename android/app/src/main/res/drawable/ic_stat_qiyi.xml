@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Pure white alpha-only monochrome garden leaf silhouette for Android status bar -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M19.5,3.5C13.8,3.8 8.7,6.6 6.1,11.3C4.8,13.6 4.4,16.1 4.9,18.2L3.2,19.9C2.8,20.3 2.8,20.9 3.2,21.3C3.6,21.7 4.2,21.7 4.6,21.3L6.3,19.6C8.4,20.1 10.9,19.7 13.2,18.4C17.9,15.8 20.7,10.7 21,5C21,4.2 20.3,3.5 19.5,3.5ZM12.2,16.6C10.5,17.6 8.6,17.9 7.1,17.5L13.8,10.8C14.2,10.4 14.2,9.8 13.8,9.4C13.4,9 12.8,9 12.4,9.4L5.7,16.1C5.3,14.6 5.6,12.7 6.6,11C8.8,7.1 13.1,4.9 18.8,4.6C18.5,10.3 16.3,14.4 12.2,16.6Z" />
+</vector>

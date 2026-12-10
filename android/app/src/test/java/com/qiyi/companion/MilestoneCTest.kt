@@ -69,4 +69,14 @@ class MilestoneCTest {
         assertTrue(block.contains("[固定]"))
         assertTrue(block.contains("我 — 喜欢 → 龙井茶"))
     }
+
+    @Test
+    fun webClipperBoundedReaderCapsHugeHtmlStreamsWithoutOom() {
+        val hugeHtml = "<html><title>长文</title><body><p>" + "A".repeat(1200) + "</p></body></html>"
+        val bounded = java.io.StringReader(hugeHtml).use { reader ->
+            WebClipper.readBoundedBody(reader, maxChars = 64)
+        }
+        assertEquals(64, bounded.length)
+        assertTrue(bounded.startsWith("<html><title>长文</title>"))
+    }
 }

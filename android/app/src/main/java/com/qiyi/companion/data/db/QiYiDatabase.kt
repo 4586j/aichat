@@ -23,9 +23,18 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ResumableRunEntity::class,
         AuthorizedDirectoryEntity::class,
         FileSnapshotEntity::class,
-        AgentAuditLogEntity::class
+        AgentAuditLogEntity::class,
+        AgentSkillEntity::class,
+        McpServerEntity::class,
+        McpCachedToolEntity::class,
+        SecretMetadataEntity::class,
+        CustomHttpToolEntity::class,
+        MiniAppEntity::class,
+        MiniAppKvEntity::class,
+        CustomThemeEntity::class,
+        ExtensionRevisionEntity::class
     ],
-    version = 10,
+    version = 12,
     exportSchema = false
 )
 abstract class QiYiDatabase : RoomDatabase() {
@@ -43,6 +52,15 @@ abstract class QiYiDatabase : RoomDatabase() {
     abstract fun authorizedDirectoryDao(): AuthorizedDirectoryDao
     abstract fun fileSnapshotDao(): FileSnapshotDao
     abstract fun agentAuditLogDao(): AgentAuditLogDao
+    abstract fun agentSkillDao(): AgentSkillDao
+    abstract fun mcpServerDao(): McpServerDao
+    abstract fun mcpCachedToolDao(): McpCachedToolDao
+    abstract fun secretMetadataDao(): SecretMetadataDao
+    abstract fun customHttpToolDao(): CustomHttpToolDao
+    abstract fun miniAppDao(): MiniAppDao
+    abstract fun miniAppKvDao(): MiniAppKvDao
+    abstract fun customThemeDao(): CustomThemeDao
+    abstract fun extensionRevisionDao(): ExtensionRevisionDao
 
     companion object {
         @Volatile
@@ -297,6 +315,175 @@ abstract class QiYiDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_10_11: Migration = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `agent_skills` (
+                        `id` TEXT NOT NULL,
+                        `slug` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `description` TEXT NOT NULL,
+                        `instructions` TEXT NOT NULL,
+                        `tagsJson` TEXT NOT NULL,
+                        `allowedToolsJson` TEXT NOT NULL,
+                        `source` TEXT NOT NULL,
+                        `enabled` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_agent_skills_slug` ON `agent_skills` (`slug`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `mcp_servers` (
+                        `id` TEXT NOT NULL,
+                        `slug` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `endpointUrl` TEXT NOT NULL,
+                        `transportType` TEXT NOT NULL,
+                        `authHeaderName` TEXT NOT NULL,
+                        `authSchemePrefix` TEXT NOT NULL,
+                        `trustPolicy` TEXT NOT NULL,
+                        `enabled` INTEGER NOT NULL,
+                        `lastSyncStatus` TEXT NOT NULL,
+                        `lastSyncMessage` TEXT NOT NULL,
+                        `lastSyncedAt` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_mcp_servers_slug` ON `mcp_servers` (`slug`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `mcp_cached_tools` (
+                        `id` TEXT NOT NULL,
+                        `serverId` TEXT NOT NULL,
+                        `remoteName` TEXT NOT NULL,
+                        `exposedName` TEXT NOT NULL,
+                        `description` TEXT NOT NULL,
+                        `inputSchemaJson` TEXT NOT NULL,
+                        `readOnlyHint` INTEGER NOT NULL,
+                        `destructiveHint` INTEGER NOT NULL,
+                        `enabled` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`),
+                        FOREIGN KEY(`serverId`) REFERENCES `mcp_servers`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_mcp_cached_tools_serverId` ON `mcp_cached_tools` (`serverId`)")
+            }
+        }
+
+        val MIGRATION_11_12: Migration = object : Migration(11, 12) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `secret_metadata` (
+                        `name` TEXT NOT NULL,
+                        `description` TEXT NOT NULL,
+                        `allowedHostsJson` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`name`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `custom_http_tools` (
+                        `id` TEXT NOT NULL,
+                        `slug` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `description` TEXT NOT NULL,
+                        `method` TEXT NOT NULL,
+                        `urlTemplate` TEXT NOT NULL,
+                        `headersJson` TEXT NOT NULL,
+                        `bodyTemplate` TEXT NOT NULL,
+                        `parametersSchemaJson` TEXT NOT NULL,
+                        `responseExtractMode` TEXT NOT NULL,
+                        `responseExtractExpr` TEXT NOT NULL,
+                        `riskMode` TEXT NOT NULL,
+                        `enabled` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_custom_http_tools_slug` ON `custom_http_tools` (`slug`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `mini_apps` (
+                        `id` TEXT NOT NULL,
+                        `slug` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `description` TEXT NOT NULL,
+                        `icon` TEXT NOT NULL,
+                        `htmlContent` TEXT NOT NULL,
+                        `permissionsJson` TEXT NOT NULL,
+                        `enabled` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_mini_apps_slug` ON `mini_apps` (`slug`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `mini_app_kv` (
+                        `id` TEXT NOT NULL,
+                        `appSlug` TEXT NOT NULL,
+                        `entryKey` TEXT NOT NULL,
+                        `entryValue` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_mini_app_kv_appSlug` ON `mini_app_kv` (`appSlug`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `custom_themes` (
+                        `id` TEXT NOT NULL,
+                        `slug` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `isDark` INTEGER NOT NULL,
+                        `tokensJson` TEXT NOT NULL,
+                        `bubbleCornerDp` INTEGER NOT NULL,
+                        `fontStyle` TEXT NOT NULL,
+                        `chatBackgroundPath` TEXT NOT NULL,
+                        `chatBackgroundAlpha` REAL NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_custom_themes_slug` ON `custom_themes` (`slug`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `extension_revisions` (
+                        `id` TEXT NOT NULL,
+                        `assetKey` TEXT NOT NULL,
+                        `assetType` TEXT NOT NULL,
+                        `assetId` TEXT NOT NULL,
+                        `assetSlug` TEXT NOT NULL,
+                        `summary` TEXT NOT NULL,
+                        `snapshotJson` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_extension_revisions_assetKey` ON `extension_revisions` (`assetKey`)")
+            }
+        }
+
         fun getInstance(context: Context): QiYiDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -313,7 +500,9 @@ abstract class QiYiDatabase : RoomDatabase() {
                         MIGRATION_6_7,
                         MIGRATION_7_8,
                         MIGRATION_8_9,
-                        MIGRATION_9_10
+                        MIGRATION_9_10,
+                        MIGRATION_10_11,
+                        MIGRATION_11_12
                     )
                     .build()
                     .also { instance = it }

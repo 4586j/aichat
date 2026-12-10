@@ -3,6 +3,10 @@ package com.qiyi.companion.data.context
 import com.qiyi.companion.data.db.ConversationEntity
 import com.qiyi.companion.data.db.MessageEntity
 import com.qiyi.companion.data.db.PersonaEntity
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -123,5 +127,148 @@ class ContextCompactionEngineTest {
         assertTrue(summary.contains("[附带文本附件]"))
         assertFalse(summary.contains("很长的附件正文内容"))
         assertTrue(summary.contains("望舒"))
+    }
+
+    @Test
+    fun `shouldAutoCompact triggers on token pressure, provider prompt tokens, or 36-message window boundary`() {
+        val lowSnap = ContextUsageSnapshot(
+            windowLimitTokens = 10_000,
+            systemTokens = 500,
+            activeHistoryTokens = 2_000,
+            activeMessageCount = 10
+        )
+        // Disabled returns null even when critical
+        assertNull(
+            ContextCompactionEngine.shouldAutoCompact(
+                snapshot = lowSnap.copy(activeHistoryTokens = 8_500),
+                uncompactedMessageCount = 12,
+                autoCompactEnabled = false
+            )
+        )
+        // Too few messages (< 8) returns null
+        assertNull(
+            ContextCompactionEngine.shouldAutoCompact(
+                snapshot = lowSnap.copy(activeHistoryTokens = 8_500),
+                uncompactedMessageCount = 6,
+                autoCompactEnabled = true
+            )
+        )
+        // Normal pressure and < 36 messages returns null
+        assertNull(
+            ContextCompactionEngine.shouldAutoCompact(
+                snapshot = lowSnap,
+                uncompactedMessageCount = 12,
+                autoCompactEnabled = true
+            )
+        )
+        // Local estimated usage >= 75% triggers TOKEN_THRESHOLD
+        val tokDecision = ContextCompactionEngine.shouldAutoCompact(
+            snapshot = lowSnap.copy(activeHistoryTokens = 7_200),
+            uncompactedMessageCount = 12,
+            autoCompactEnabled = true
+        )
+        assertNotNull(tokDecision)
+        assertEquals(AutoCompactReason.TOKEN_THRESHOLD, tokDecision!!.reason)
+        assertEquals(ContextCompactionEngine.AUTO_COMPACT_KEEP_RECENT, tokDecision.keepRecentCount)
+
+        // Real provider prompt tokens >= 75% also triggers TOKEN_THRESHOLD
+        val providerDecision = ContextCompactionEngine.shouldAutoCompact(
+            snapshot = lowSnap.copy(lastProviderPromptTokens = 7_800),
+            uncompactedMessageCount = 12,
+            autoCompactEnabled = true
+        )
+        assertNotNull(providerDecision)
+        assertEquals(AutoCompactReason.TOKEN_THRESHOLD, providerDecision!!.reason)
+
+        // Reaching 36 uncompacted messages triggers WINDOW_BOUNDARY before sliding window drops old turns
+        val windowDecision = ContextCompactionEngine.shouldAutoCompact(
+            snapshot = lowSnap,
+            uncompactedMessageCount = ContextCompactionEngine.MAX_ACTIVE_HISTORY_MESSAGES,
+            autoCompactEnabled = true
+        )
+        assertNotNull(windowDecision)
+        assertEquals(AutoCompactReason.WINDOW_BOUNDARY, windowDecision!!.reason)
+    }
+
+    @Test
+    fun `maskStaleToolObservations folds bulky old tool outputs while keeping recent 2 rounds and plan tools verbatim`() {
+        fun assistantToolCall(callId: String, fnName: String) = buildJsonObject {
+            put("role", "assistant")
+            put("content", "")
+            put("tool_calls", buildJsonArray {
+                add(buildJsonObject {
+                    put("id", callId)
+                    put("type", "function")
+                    put("function", buildJsonObject {
+                        put("name", fnName)
+                        put("arguments", "{}")
+                    })
+                })
+            })
+        }
+
+        fun toolResult(callId: String, body: String) = buildJsonObject {
+            put("role", "tool")
+            put("tool_call_id", callId)
+            put("content", body)
+        }
+
+        val bigHtml = "<html><body>" + "账单助手源码内容".repeat(150) + "</body></html>"
+        val bigPlan = "任务清单：" + "步骤详情".repeat(200)
+        val conversation = listOf(
+            buildJsonObject { put("role", "system"); put("content", "sys") },
+            buildJsonObject { put("role", "user"); put("content", "帮我完善账单助手") },
+            // Round 1 (old -> should mask bigHtml, preserve plan_create)
+            assistantToolCall("c1", "workshop_get_asset"),
+            toolResult("c1", bigHtml),
+            assistantToolCall("c2", "plan_create"),
+            toolResult("c2", bigPlan),
+            // Round 3 (recent #2 -> keep verbatim)
+            assistantToolCall("c3", "web_search"),
+            toolResult("c3", bigHtml),
+            // Round 4 (recent #1 -> keep verbatim)
+            assistantToolCall("c4", "workshop_update_miniapp"),
+            toolResult("c4", "已更新成功")
+        )
+
+        val (masked, count) = ContextCompactionEngine.maskStaleToolObservations(conversation)
+        assertEquals(1, count)
+
+        val c1Content = masked[3]["content"]!!.jsonPrimitive.content
+        assertTrue(c1Content.startsWith("[早期工具输出已微压缩：workshop_get_asset"))
+        assertTrue(c1Content.contains("原长 ${bigHtml.length} 字"))
+
+        // plan_create must NOT be masked even though it is old & long
+        assertEquals(bigPlan, masked[5]["content"]!!.jsonPrimitive.content)
+
+        // Recent 2 tool rounds must stay verbatim
+        assertEquals(bigHtml, masked[7]["content"]!!.jsonPrimitive.content)
+        assertEquals("已更新成功", masked[9]["content"]!!.jsonPrimitive.content)
+
+        // Re-running on already masked list is idempotent (0 newly masked)
+        val (_, secondCount) = ContextCompactionEngine.maskStaleToolObservations(masked)
+        assertEquals(0, secondCount)
+    }
+
+    @Test
+    fun `buildCompactionPrompt uses structured handoff sections and redacts raw attachment blobs`() {
+        val msgs = listOf(
+            MessageEntity(
+                id = 1L,
+                conversationId = "c1",
+                role = "user",
+                content = "请修改账单助手\n<user_attachment name=\"spec.md\">\n超长附件原文\n</user_attachment>"
+            )
+        )
+        val prompt = ContextCompactionEngine.buildCompactionPrompt(
+            existingSummary = "旧摘要内容",
+            messagesToCompact = msgs,
+            defaultPersonaName = "望舒"
+        )
+        assertEquals(2, prompt.size)
+        assertTrue(prompt[0].content.contains("核心目标与当前进展"))
+        assertTrue(prompt[0].content.contains("用户偏好、约束与避坑项"))
+        assertTrue(prompt[1].content.contains("[附带文本附件]"))
+        assertFalse(prompt[1].content.contains("超长附件原文"))
     }
 }

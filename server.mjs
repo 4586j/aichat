@@ -393,7 +393,7 @@ export async function startServer({ port = 4317, dbPath = join(ROOT, 'data', 'ag
   server.headersTimeout = 15000;
   await new Promise((resolveListen, reject) => {
     server.once('error', reject);
-    server.listen(port, '127.0.0.1', resolveListen);
+    server.listen(port, process.env.HOST || '127.0.0.1', resolveListen);
   }).catch(error => { store.close(); throw error; });
   currentPort = server.address().port;
   if (scheduler) api.scheduler.start();

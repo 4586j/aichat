@@ -26,6 +26,7 @@ import android.widget.Toast
 import com.qiyi.companion.MainActivity
 import com.qiyi.companion.QiYiApplication
 import com.qiyi.companion.data.agent.a11y.QiYiAccessibilityService
+import com.qiyi.companion.data.prefs.GardenThemeMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -34,15 +35,111 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
+internal data class OrbThemePalette(
+    val panelBg: Int,
+    val panelStroke: Int,
+    val scrollBg: Int,
+    val inputBg: Int,
+    val inputStroke: Int,
+    val inkColor: Int,
+    val textColor: Int,
+    val mutedColor: Int,
+    val primaryBtnBg: Int,
+    val primaryBtnFg: Int,
+    val secondaryBtnBg: Int,
+    val secondaryBtnFg: Int,
+    val neutralBtnBg: Int,
+    val neutralBtnFg: Int,
+    val warnBtnBg: Int,
+    val warnBtnFg: Int,
+    val dangerBtnBg: Int,
+    val dangerBtnFg: Int,
+    val orbStart: Int,
+    val orbEnd: Int,
+    val orbStroke: Int,
+    val orbText: Int
+)
+
+internal fun resolveOrbPalette(mode: GardenThemeMode): OrbThemePalette = when (mode) {
+    GardenThemeMode.SPRING -> OrbThemePalette(
+        panelBg = 0xFFFCFAF4.toInt(),
+        panelStroke = 0xFFCABFA9.toInt(),
+        scrollBg = 0xFFF4F1E8.toInt(),
+        inputBg = 0xFFF4F1E8.toInt(),
+        inputStroke = 0xFFCABFA9.toInt(),
+        inkColor = 0xFF17221E.toInt(),
+        textColor = 0xFF22302B.toInt(),
+        mutedColor = 0xFF5A6961.toInt(),
+        primaryBtnBg = 0xFF284D3B.toInt(),
+        primaryBtnFg = 0xFFFCFAF4.toInt(),
+        secondaryBtnBg = 0xFFE3ECE5.toInt(),
+        secondaryBtnFg = 0xFF1B3629.toInt(),
+        neutralBtnBg = 0xFFE9E3D4.toInt(),
+        neutralBtnFg = 0xFF22302B.toInt(),
+        warnBtnBg = 0xFFF6EEDC.toInt(),
+        warnBtnFg = 0xFF947034.toInt(),
+        dangerBtnBg = 0xFFFAECE9.toInt(),
+        dangerBtnFg = 0xFFA33227.toInt(),
+        orbStart = 0xFF284D3B.toInt(),
+        orbEnd = 0xFF1B3629.toInt(),
+        orbStroke = 0xFFDFD8C8.toInt(),
+        orbText = 0xFFFCFAF4.toInt()
+    )
+    GardenThemeMode.AUTUMN -> OrbThemePalette(
+        panelBg = 0xFFFDF9F0.toInt(),
+        panelStroke = 0xFFCBBBA2.toInt(),
+        scrollBg = 0xFFF3EDE0.toInt(),
+        inputBg = 0xFFF3EDE0.toInt(),
+        inputStroke = 0xFFCBBBA2.toInt(),
+        inkColor = 0xFF241C15.toInt(),
+        textColor = 0xFF332920.toInt(),
+        mutedColor = 0xFF6E5E4E.toInt(),
+        primaryBtnBg = 0xFF634627.toInt(),
+        primaryBtnFg = 0xFFFDF9F0.toInt(),
+        secondaryBtnBg = 0xFFEFE5D4.toInt(),
+        secondaryBtnFg = 0xFF473119.toInt(),
+        neutralBtnBg = 0xFFE6DCC7.toInt(),
+        neutralBtnFg = 0xFF332920.toInt(),
+        warnBtnBg = 0xFFF7ECD2.toInt(),
+        warnBtnFg = 0xFFAD7B26.toInt(),
+        dangerBtnBg = 0xFFFAECE7.toInt(),
+        dangerBtnFg = 0xFFA83625.toInt(),
+        orbStart = 0xFF634627.toInt(),
+        orbEnd = 0xFF473119.toInt(),
+        orbStroke = 0xFFE3D6C0.toInt(),
+        orbText = 0xFFFDF9F0.toInt()
+    )
+    GardenThemeMode.NIGHT -> OrbThemePalette(
+        panelBg = 0xFF1D2925.toInt(),
+        panelStroke = 0xFF354740.toInt(),
+        scrollBg = 0xFF151E1B.toInt(),
+        inputBg = 0xFF23322D.toInt(),
+        inputStroke = 0xFF354740.toInt(),
+        inkColor = 0xFFF2EEE4.toInt(),
+        textColor = 0xFFE2DDD0.toInt(),
+        mutedColor = 0xFF96A69E.toInt(),
+        primaryBtnBg = 0xFF396650.toInt(),
+        primaryBtnFg = 0xFFF2EEE4.toInt(),
+        secondaryBtnBg = 0xFF263B33.toInt(),
+        secondaryBtnFg = 0xFFE2DDD0.toInt(),
+        neutralBtnBg = 0xFF23322D.toInt(),
+        neutralBtnFg = 0xFFE2DDD0.toInt(),
+        warnBtnBg = 0xFF362E1F.toInt(),
+        warnBtnFg = 0xFFD4AE66.toInt(),
+        dangerBtnBg = 0xFF3D2320.toInt(),
+        dangerBtnFg = 0xFFE58C82.toInt(),
+        orbStart = 0xFF396650.toInt(),
+        orbEnd = 0xFF284A39.toInt(),
+        orbStroke = 0xFF4D695D.toInt(),
+        orbText = 0xFFF2EEE4.toInt()
+    )
+}
+
 /**
  * Classical Garden jade-seal floating orb overlay for Phase 2.
  * - Starts ONLY when user explicitly enables the floating orb & grants SYSTEM_ALERT_WINDOW.
- * - Collapses into a subtle 48dp draggable jade seal orb at screen edge.
- * - Expands into a compact Xuan-paper panel for:
- *   1) Summarize current screen
- *   2) Draft replies (fill into input box without auto-sending, or copy)
- *   3) Save screen content to local Knowledge Library
- *   4) Quick ask / Return to QiYi
+ * - Adapts seamlessly to Spring / Autumn / Night garden palettes (zero pure-white leak).
+ * - Syncs with the active persona and writes every screen/fill operation into Room agent_audit_logs.
  */
 class QiYiFloatingOrbService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -52,6 +149,7 @@ class QiYiFloatingOrbService : Service() {
     private var panelView: View? = null
     private var panelParams: WindowManager.LayoutParams? = null
     private var lastAiOutput: String = ""
+    private var pendingStrictFillConfirmed: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -87,21 +185,27 @@ class QiYiFloatingOrbService : Service() {
         resources.displayMetrics
     ).toInt()
 
+    private fun currentPalette(): OrbThemePalette {
+        val mode = (application as QiYiApplication).repository.settings.value.themeMode
+        return resolveOrbPalette(mode)
+    }
+
     private fun showOrbIfNeeded() {
         if (orbView != null) return
+        val palette = currentPalette()
         val sizePx = dp(48)
         val badge = TextView(this).apply {
             text = "栖"
-            setTextColor(Color.parseColor("#F3F8F5"))
+            setTextColor(palette.orbText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
             typeface = Typeface.SERIF
             gravity = Gravity.CENTER
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
-                intArrayOf(Color.parseColor("#3D6E59"), Color.parseColor("#244939"))
+                intArrayOf(palette.orbStart, palette.orbEnd)
             ).apply {
                 shape = GradientDrawable.OVAL
-                setStroke(dp(1), Color.parseColor("#E8DFCF"))
+                setStroke(dp(1), palette.orbStroke)
             }
             elevation = dp(6).toFloat()
             alpha = 0.88f
@@ -150,7 +254,6 @@ class QiYiFloatingOrbService : Service() {
                     if (!moved) {
                         togglePanel()
                     } else {
-                        // Snap smoothly to nearest edge
                         val screenW = resources.displayMetrics.widthPixels
                         params.x = if (params.x + sizePx / 2 < screenW / 2) dp(8) else screenW - sizePx - dp(8)
                         runCatching { windowManager.updateViewLayout(badge, params) }
@@ -181,6 +284,7 @@ class QiYiFloatingOrbService : Service() {
     }
 
     private fun removePanel() {
+        pendingStrictFillConfirmed = false
         panelView?.let { v -> runCatching { windowManager.removeView(v) } }
         panelView = null
         panelParams = null
@@ -189,16 +293,27 @@ class QiYiFloatingOrbService : Service() {
     private fun showQuickPanel() {
         val app = application as QiYiApplication
         val repo = app.repository
+        val settingsNow = repo.settings.value
+        val palette = resolveOrbPalette(settingsNow.themeMode)
+        pendingStrictFillConfirmed = false
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(14), dp(16), dp(14))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#FAF6EE"))
+                setColor(palette.panelBg)
                 cornerRadius = dp(24).toFloat()
-                setStroke(dp(1), Color.parseColor("#DCD4C4"))
+                setStroke(dp(1), palette.panelStroke)
             }
             elevation = dp(10).toFloat()
+            setOnTouchListener { _, event ->
+                if (event.action == MotionEvent.ACTION_OUTSIDE) {
+                    removePanel()
+                    true
+                } else {
+                    false
+                }
+            }
         }
 
         // Header Row
@@ -207,20 +322,20 @@ class QiYiFloatingOrbService : Service() {
             gravity = Gravity.CENTER_VERTICAL
         }
         val titleView = TextView(this).apply {
-            text = "🌿 栖忆随行助手"
-            setTextColor(Color.parseColor("#1F2A24"))
+            text = "🌿 栖忆 · 随行助手"
+            setTextColor(palette.inkColor)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val openAppBtn = pillButton("回栖忆", "#E5EFE9", "#295844") {
+        val openAppBtn = pillButton("回栖忆", palette.secondaryBtnBg, palette.secondaryBtnFg) {
             removePanel()
             val launch = Intent(this, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             }
             startActivity(launch)
         }
-        val closeBtn = pillButton("收起", "#EFE9DC", "#5C6660") {
+        val closeBtn = pillButton("收起", palette.neutralBtnBg, palette.mutedColor) {
             removePanel()
         }
         header.addView(titleView)
@@ -230,13 +345,18 @@ class QiYiFloatingOrbService : Service() {
         container.addView(header)
 
         // Status / Result Area
+        val strictNotice = if (settingsNow.deviceSecurityMode == "strict") {
+            "\n严格模式：读屏与填草稿将全程记录审计，填入输入框需二次点击确认。"
+        } else {
+            ""
+        }
         val resultText = TextView(this).apply {
             text = if (QiYiAccessibilityService.instance != null) {
-                "已连接无障碍读屏（自动屏蔽支付/密码页）。点下方按钮即可总结当前屏幕或拟回复草稿。"
+                "已连接无障碍读屏（自动屏蔽支付/密码页）。点下方按钮即可总结当前屏幕或拟回复草稿。$strictNotice"
             } else {
-                "提示：尚未开启无障碍读屏服务。仍可直接快速提问，或在「设置 → 04 手机助理」中开启读屏。"
+                "提示：尚未开启无障碍读屏服务。仍可直接快速提问，或在「设置 → 04 手机助理」中开启读屏。$strictNotice"
             }
-            setTextColor(Color.parseColor("#3B453F"))
+            setTextColor(palette.textColor)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setLineSpacing(dp(3).toFloat(), 1f)
             setPadding(dp(10), dp(8), dp(10), dp(8))
@@ -250,7 +370,7 @@ class QiYiFloatingOrbService : Service() {
                 bottomMargin = dp(10)
             }
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F3EEE3"))
+                setColor(palette.scrollBg)
                 cornerRadius = dp(14).toFloat()
             }
             addView(resultText)
@@ -262,16 +382,19 @@ class QiYiFloatingOrbService : Service() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val summarizeBtn = pillButton("读屏总结", "#2D5E4A", "#F3F8F5") {
-            runScreenAction(resultText, "请用简洁清晰的中文要点总结以下当前手机屏幕内容：")
+        val summarizeBtn = pillButton("读屏总结", palette.primaryBtnBg, palette.primaryBtnFg) {
+            pendingStrictFillConfirmed = false
+            runScreenAction(resultText, "screen_read_current", "请用简洁清晰的中文要点总结以下当前手机屏幕内容：")
         }
-        val draftReplyBtn = pillButton("帮拟回复", "#2D5E4A", "#F3F8F5") {
+        val draftReplyBtn = pillButton("帮拟回复", palette.primaryBtnBg, palette.primaryBtnFg) {
+            pendingStrictFillConfirmed = false
             runScreenAction(
                 resultText,
+                "screen_read_current",
                 "请结合当前聊天屏幕上下文，帮我拟一条自然得体、可直接发送的简短中文回复（只输出回复正文，不要多余解释）："
             )
         }
-        val saveKnowledgeBtn = pillButton("记入书阁", "#E5EFE9", "#295844") {
+        val saveKnowledgeBtn = pillButton("记入书阁", palette.secondaryBtnBg, palette.secondaryBtnFg) {
             val svc = QiYiAccessibilityService.instance
             if (svc == null) {
                 resultText.text = "请先在「设置 → 04 手机助理」中开启无障碍服务再摘录屏幕。"
@@ -284,13 +407,22 @@ class QiYiFloatingOrbService : Service() {
                 resultText.text = "正在保存到本地书阁…"
                 serviceScope.launch {
                     runCatching {
-                        withContext(Dispatchers.IO) {
+                        val doc = withContext(Dispatchers.IO) {
                             repo.importKnowledgeDocument(
                                 title = "屏幕摘录 · ${snap.packageName.substringAfterLast('.')}",
                                 rawContent = snap.formatForModel(4000),
                                 sourceName = "floating_orb:${snap.packageName}"
                             )
                         }
+                        withContext(Dispatchers.IO) {
+                            repo.recordExternalAuditLog(
+                                toolName = "orb_save_knowledge",
+                                riskLevel = "SAFE",
+                                decision = "auto",
+                                resultSummary = "摘录 ${snap.packageName} 至《${doc.title}》"
+                            )
+                        }
+                        doc
                     }.onSuccess { doc ->
                         resultText.text = "已将屏幕内容保存至本地书阁《${doc.title}》（${doc.chunkCount} 个分段）。"
                     }.onFailure { err ->
@@ -315,27 +447,48 @@ class QiYiFloatingOrbService : Service() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(8) }
         }
-        val fillBtn = pillButton("填入输入框(不代发)", "#EFE4D1", "#6D4C1D") {
+        lateinit var fillBtn: TextView
+        fillBtn = pillButton("填入输入框(不代发)", palette.warnBtnBg, palette.warnBtnFg) {
             if (lastAiOutput.isBlank()) {
                 Toast.makeText(this, "请先生成回复草稿。", Toast.LENGTH_SHORT).show()
                 return@pillButton
             }
+            val isStrict = repo.settings.value.deviceSecurityMode == "strict"
+            if (isStrict && !pendingStrictFillConfirmed) {
+                pendingStrictFillConfirmed = true
+                fillBtn.text = "确认填入草稿"
+                resultText.text = "严格模式提示：再次轻触「确认填入草稿」即可写入当前输入框（仅填草稿，绝不点击发送）。"
+                return@pillButton
+            }
+            pendingStrictFillConfirmed = false
+            fillBtn.text = "填入输入框(不代发)"
+
             val svc = QiYiAccessibilityService.instance
             if (svc != null) {
                 removePanel()
                 runCatching { svc.fillDraftIntoActiveInput(lastAiOutput) }
+                    .onSuccess { msg ->
+                        serviceScope.launch(Dispatchers.IO) {
+                            repo.recordExternalAuditLog(
+                                toolName = "screen_fill_draft",
+                                riskLevel = "SENSITIVE",
+                                decision = if (isStrict) "approved" else "auto",
+                                resultSummary = msg
+                            )
+                        }
+                    }
                     .onFailure { Toast.makeText(this, it.message ?: "填入失败", Toast.LENGTH_SHORT).show() }
             } else {
                 copyText(lastAiOutput)
                 Toast.makeText(this, "已复制到剪贴板，请手动粘贴发送。", Toast.LENGTH_SHORT).show()
             }
         }
-        val copyBtn = pillButton("复制结果", "#EFE9DC", "#49544E") {
+        val copyBtn = pillButton("复制结果", palette.neutralBtnBg, palette.neutralBtnFg) {
             val content = lastAiOutput.ifBlank { resultText.text.toString() }
             copyText(content)
             Toast.makeText(this, "已复制到剪贴板。", Toast.LENGTH_SHORT).show()
         }
-        val stopOrbBtn = pillButton("关悬浮球", "#F5E2DF", "#9E3B33") {
+        val stopOrbBtn = pillButton("关悬浮球", palette.dangerBtnBg, palette.dangerBtnFg) {
             repo.setDeviceAgentSettings(floatingOrbEnabled = false)
             stopSelf()
         }
@@ -356,21 +509,21 @@ class QiYiFloatingOrbService : Service() {
             ).apply { topMargin = dp(10) }
         }
         val promptInput = EditText(this).apply {
-            hint = "问望舒一句，或针对当前屏幕提问…"
-            setHintTextColor(Color.parseColor("#8A8578"))
-            setTextColor(Color.parseColor("#1F2A24"))
+            hint = "针对当前屏幕快速提问…"
+            setHintTextColor(palette.mutedColor)
+            setTextColor(palette.inkColor)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
             setPadding(dp(12), dp(8), dp(12), dp(8))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#FFFFFF"))
+                setColor(palette.inputBg)
                 cornerRadius = dp(16).toFloat()
-                setStroke(dp(1), Color.parseColor("#D5CEBF"))
+                setStroke(dp(1), palette.inputStroke)
             }
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val askBtn = pillButton("问", "#2D5E4A", "#F3F8F5") {
+        val askBtn = pillButton("问", palette.primaryBtnBg, palette.primaryBtnFg) {
             val q = promptInput.text.toString().trim()
             if (q.isEmpty()) return@pillButton
             promptInput.setText("")
@@ -379,13 +532,23 @@ class QiYiFloatingOrbService : Service() {
                 ?.getOrNull()
                 ?.formatForModel(2400)
                 .orEmpty()
-            resultText.text = "望舒正在思考…"
+            resultText.text = "正在思考…"
             serviceScope.launch {
                 runCatching {
-                    val persona = withContext(Dispatchers.IO) { repo.ensureDefaultPersona() }
-                    withContext(Dispatchers.IO) { repo.quickScreenAssist(persona, q, screenText) }
+                    val persona = withContext(Dispatchers.IO) { repo.getActiveOrDefaultPersona() }
+                    val answer = withContext(Dispatchers.IO) { repo.quickScreenAssist(persona, q, screenText) }
+                    withContext(Dispatchers.IO) {
+                        repo.recordExternalAuditLog(
+                            toolName = "orb_quick_ask",
+                            riskLevel = "SAFE",
+                            decision = "auto",
+                            resultSummary = "角色「${persona.name}」回答：${answer.take(120)}"
+                        )
+                    }
+                    answer
                 }.onSuccess { answer ->
                     lastAiOutput = answer
+                    pendingStrictFillConfirmed = false
                     resultText.text = answer
                 }.onFailure { err ->
                     resultText.text = "请求失败：${err.message ?: "请检查模型配置"}"
@@ -397,6 +560,12 @@ class QiYiFloatingOrbService : Service() {
         inputRow.addView(askBtn)
         container.addView(inputRow)
 
+        serviceScope.launch {
+            val activePersona = withContext(Dispatchers.IO) { repo.getActiveOrDefaultPersona() }
+            titleView.text = "🌿 ${activePersona.name} · 随行助手"
+            promptInput.hint = "问${activePersona.name}一句，或针对当前屏幕提问…"
+        }
+
         val panelWidth = (resources.displayMetrics.widthPixels * 0.9f).toInt()
         val params = WindowManager.LayoutParams(
             panelWidth,
@@ -406,6 +575,7 @@ class QiYiFloatingOrbService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.CENTER
+            @Suppress("DEPRECATION")
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         }
 
@@ -414,7 +584,7 @@ class QiYiFloatingOrbService : Service() {
         runCatching { windowManager.addView(container, params) }
     }
 
-    private fun runScreenAction(resultText: TextView, instruction: String) {
+    private fun runScreenAction(resultText: TextView, auditToolName: String, instruction: String) {
         val svc = QiYiAccessibilityService.instance
         if (svc == null) {
             resultText.text = "请先前往栖忆「设置 → 04 手机助理」开启无障碍读屏服务。"
@@ -429,10 +599,19 @@ class QiYiFloatingOrbService : Service() {
             val repo = app.repository
             serviceScope.launch {
                 runCatching {
-                    val persona = withContext(Dispatchers.IO) { repo.ensureDefaultPersona() }
-                    withContext(Dispatchers.IO) {
+                    val persona = withContext(Dispatchers.IO) { repo.getActiveOrDefaultPersona() }
+                    val answer = withContext(Dispatchers.IO) {
                         repo.quickScreenAssist(persona, instruction, snap.formatForModel(2800))
                     }
+                    withContext(Dispatchers.IO) {
+                        repo.recordExternalAuditLog(
+                            toolName = auditToolName,
+                            riskLevel = if (repo.settings.value.deviceSecurityMode == "strict") "SENSITIVE" else "SAFE",
+                            decision = "auto",
+                            resultSummary = "悬浮球读取 ${snap.packageName}（角色：${persona.name}）"
+                        )
+                    }
+                    answer
                 }.onSuccess { answer ->
                     lastAiOutput = answer
                     resultText.text = answer
@@ -443,15 +622,15 @@ class QiYiFloatingOrbService : Service() {
         }
     }
 
-    private fun pillButton(label: String, bgHex: String, textHex: String, onClick: () -> Unit): TextView {
+    private fun pillButton(label: String, bgColor: Int, textColor: Int, onClick: () -> Unit): TextView {
         return TextView(this).apply {
             text = label
-            setTextColor(Color.parseColor(textHex))
+            setTextColor(textColor)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
             setPadding(dp(11), dp(7), dp(11), dp(7))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor(bgHex))
+                setColor(bgColor)
                 cornerRadius = dp(999).toFloat()
             }
             setOnClickListener { onClick() }
@@ -482,8 +661,9 @@ class QiYiFloatingOrbService : Service() {
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, QiYiFloatingOrbService::class.java).apply { action = ACTION_STOP }
-            context.startService(intent)
+            runCatching {
+                context.stopService(Intent(context, QiYiFloatingOrbService::class.java))
+            }
         }
     }
 }

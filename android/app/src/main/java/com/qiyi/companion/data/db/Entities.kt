@@ -245,3 +245,158 @@ data class AgentAuditLogEntity(
     val snapshotId: String = "",
     val createdAt: Long = System.currentTimeMillis()
 )
+
+@Entity(
+    tableName = "agent_skills",
+    indices = [Index("slug", unique = true)]
+)
+data class AgentSkillEntity(
+    @PrimaryKey val id: String,
+    val slug: String,
+    val name: String,
+    val description: String,
+    val instructions: String,
+    val tagsJson: String = "[]",
+    val allowedToolsJson: String = "[]",
+    val source: String = "custom", // "builtin" | "imported" | "saf" | "custom"
+    val enabled: Boolean = true,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "mcp_servers",
+    indices = [Index("slug", unique = true)]
+)
+data class McpServerEntity(
+    @PrimaryKey val id: String,
+    val slug: String,
+    val name: String,
+    val endpointUrl: String,
+    val transportType: String = "auto", // "auto" | "streamable_http" | "sse"
+    val authHeaderName: String = "Authorization",
+    val authSchemePrefix: String = "Bearer ",
+    val trustPolicy: String = "auto_readonly", // "confirm_all" | "auto_readonly" | "trust_all"
+    val enabled: Boolean = true,
+    val lastSyncStatus: String = "idle", // "idle" | "ok" | "error"
+    val lastSyncMessage: String = "",
+    val lastSyncedAt: Long = 0L,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "mcp_cached_tools",
+    foreignKeys = [
+        ForeignKey(
+            entity = McpServerEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["serverId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index("serverId")]
+)
+data class McpCachedToolEntity(
+    @PrimaryKey val id: String,
+    val serverId: String,
+    val remoteName: String,
+    val exposedName: String,
+    val description: String = "",
+    val inputSchemaJson: String = "{}",
+    val readOnlyHint: Boolean = false,
+    val destructiveHint: Boolean = false,
+    val enabled: Boolean = true
+)
+
+@Entity(tableName = "secret_metadata")
+data class SecretMetadataEntity(
+    @PrimaryKey val name: String,
+    val description: String = "",
+    val allowedHostsJson: String = "[]",
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "custom_http_tools",
+    indices = [Index("slug", unique = true)]
+)
+data class CustomHttpToolEntity(
+    @PrimaryKey val id: String,
+    val slug: String,
+    val name: String,
+    val description: String = "",
+    val method: String = "GET",
+    val urlTemplate: String,
+    val headersJson: String = "{}",
+    val bodyTemplate: String = "",
+    val parametersSchemaJson: String = """{"type":"object","properties":{}}""",
+    val responseExtractMode: String = "raw", // "raw" | "json_path" | "regex"
+    val responseExtractExpr: String = "",
+    val riskMode: String = "auto", // "auto" | "confirm"
+    val enabled: Boolean = true,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "mini_apps",
+    indices = [Index("slug", unique = true)]
+)
+data class MiniAppEntity(
+    @PrimaryKey val id: String,
+    val slug: String,
+    val name: String,
+    val description: String = "",
+    val icon: String = "🪴",
+    val htmlContent: String,
+    val permissionsJson: String = "[]",
+    val enabled: Boolean = true,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "mini_app_kv",
+    indices = [Index("appSlug")]
+)
+data class MiniAppKvEntity(
+    @PrimaryKey val id: String, // "$appSlug:$entryKey"
+    val appSlug: String,
+    val entryKey: String,
+    val entryValue: String,
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "custom_themes",
+    indices = [Index("slug", unique = true)]
+)
+data class CustomThemeEntity(
+    @PrimaryKey val id: String,
+    val slug: String,
+    val name: String,
+    val isDark: Boolean = false,
+    val tokensJson: String = "{}",
+    val bubbleCornerDp: Int = 18,
+    val fontStyle: String = "serif", // "serif" | "sans" | "mono"
+    val chatBackgroundPath: String = "",
+    val chatBackgroundAlpha: Float = 0.16f,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "extension_revisions",
+    indices = [Index("assetKey")]
+)
+data class ExtensionRevisionEntity(
+    @PrimaryKey val id: String,
+    val assetKey: String, // "$assetType:$assetId"
+    val assetType: String, // "skill" | "theme" | "http_tool" | "mini_app" | "persona"
+    val assetId: String,
+    val assetSlug: String = "",
+    val summary: String = "",
+    val snapshotJson: String,
+    val createdAt: Long = System.currentTimeMillis()
+)

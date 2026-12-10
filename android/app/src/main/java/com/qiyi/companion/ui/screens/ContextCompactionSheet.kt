@@ -27,6 +27,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -69,7 +71,9 @@ private val KeepRecentPresets = listOf(2, 4, 6, 8)
 fun ContextCompactionSheet(
     snapshot: ContextUsageSnapshot,
     windowOverride: Int,
+    autoCompactEnabled: Boolean,
     isCompacting: Boolean,
+    onToggleAutoCompact: (Boolean) -> Unit,
     onCompactWithAi: (keepRecent: Int) -> Unit,
     onCompactLocally: (keepRecent: Int) -> Unit,
     onClearCompaction: () -> Unit,
@@ -332,11 +336,53 @@ fun ContextCompactionSheet(
                 }
 
                 Text(
-                    text = "将早期多轮对话折叠为高密度摘要发送给模型，显著降低 Token 消耗并延长有效记忆；本地界面仍完整保留全部原聊天记录。",
+                    text = "将早期多轮对话折叠为高密度交接摘要发送给模型，显著降低 Token 消耗并延长有效记忆；本地界面仍完整保留全部原聊天记录。",
                     style = MaterialTheme.typography.bodySmall,
                     color = garden.muted,
                     lineHeight = 18.sp
                 )
+
+                // Auto-compaction toggle row
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = garden.paperCard,
+                    border = BorderStroke(0.6.dp, garden.lineSoft)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp)
+                        ) {
+                            Text(
+                                text = "自动压缩（≥75% 或 36 条自动触发）",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = garden.ink
+                            )
+                            Text(
+                                text = "多轮工具调用同时启用微压缩，自动折叠早期冗长工具返回",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = garden.muted
+                            )
+                        }
+                        Switch(
+                            checked = autoCompactEnabled,
+                            onCheckedChange = onToggleAutoCompact,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = garden.paperCard,
+                                checkedTrackColor = garden.bamboo
+                            )
+                        )
+                    }
+                }
 
                 // Retention selector
                 Row(

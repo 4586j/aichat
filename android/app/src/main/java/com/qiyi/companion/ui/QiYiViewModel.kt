@@ -1,28 +1,45 @@
 package com.qiyi.companion.ui
 
+import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.qiyi.companion.data.QiYiRepository
 import com.qiyi.companion.data.agent.ApprovalTicket
+import com.qiyi.companion.data.agent.UserQuestionAnswer
+import com.qiyi.companion.data.agent.UserQuestionTicket
+import com.qiyi.companion.data.agent.WebSearchResult
 import com.qiyi.companion.data.chat.ChatGenerationManager
 import com.qiyi.companion.data.context.ContextCompactionEngine
 import com.qiyi.companion.data.context.ContextUsageSnapshot
+import com.qiyi.companion.data.network.AgentPlanState
 import com.qiyi.companion.data.db.AgentAuditLogEntity
+import com.qiyi.companion.data.db.AgentSkillEntity
 import com.qiyi.companion.data.db.AuthorizedDirectoryEntity
 import com.qiyi.companion.data.db.ConversationEntity
+import com.qiyi.companion.data.db.CustomHttpToolEntity
+import com.qiyi.companion.data.db.CustomThemeEntity
+import com.qiyi.companion.data.db.ExtensionRevisionEntity
 import com.qiyi.companion.data.db.FileSnapshotEntity
 import com.qiyi.companion.data.db.KnowledgeDocumentEntity
 import com.qiyi.companion.data.db.MailDraftEntity
+import com.qiyi.companion.data.db.McpCachedToolEntity
+import com.qiyi.companion.data.db.McpServerEntity
 import com.qiyi.companion.data.db.MemoryEntity
 import com.qiyi.companion.data.db.MemoryTripleEntity
 import com.qiyi.companion.data.db.MessageEntity
+import com.qiyi.companion.data.db.MiniAppEntity
 import com.qiyi.companion.data.db.MusicTrackEntity
 import com.qiyi.companion.data.db.PersonaEntity
 import com.qiyi.companion.data.db.ResumableRunEntity
 import com.qiyi.companion.data.db.ScheduledTaskEntity
+import com.qiyi.companion.data.db.SecretMetadataEntity
 import com.qiyi.companion.data.db.UsageRecordEntity
+import com.qiyi.companion.data.extensions.ParsedSkill
+import com.qiyi.companion.data.workshop.CustomThemeTokens
+import com.qiyi.companion.data.workshop.ParsedQiYiPack
+import kotlinx.serialization.json.JsonObject
 import com.qiyi.companion.data.knowledge.KnowledgeHit
 import com.qiyi.companion.data.media.MusicIntentDetector
 import com.qiyi.companion.data.media.MusicPlayMode
@@ -58,7 +75,9 @@ data class StreamingState(
     val speakerName: String = "",
     val speakerAvatar: String = "",
     val content: String = "",
-    val reasoning: String = ""
+    val reasoning: String = "",
+    val toolTrace: String = "",
+    val plan: AgentPlanState = AgentPlanState()
 )
 
 data class QuotaCheckpointState(
@@ -136,7 +155,62 @@ class QiYiViewModel(
         initialValue = emptyList()
     )
 
+    val agentSkills: StateFlow<List<AgentSkillEntity>> = repository.agentSkills.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val mcpServers: StateFlow<List<McpServerEntity>> = repository.mcpServers.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val mcpCachedTools: StateFlow<List<McpCachedToolEntity>> = repository.mcpCachedTools.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val secretMetadata: StateFlow<List<SecretMetadataEntity>> = repository.secretMetadata.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val customHttpTools: StateFlow<List<CustomHttpToolEntity>> = repository.customHttpTools.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val miniApps: StateFlow<List<MiniAppEntity>> = repository.miniApps.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val customThemes: StateFlow<List<CustomThemeEntity>> = repository.customThemes.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val activeCustomTheme: StateFlow<CustomThemeEntity?> = combine(customThemes, settings) { list, cfg ->
+        if (cfg.safeModeActive || cfg.activeCustomThemeId.isBlank()) null
+        else list.firstOrNull { it.id == cfg.activeCustomThemeId }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    private val _syncingMcpServerId = MutableStateFlow<String?>(null)
+    val syncingMcpServerId: StateFlow<String?> = _syncingMcpServerId.asStateFlow()
+
     val pendingApprovals: StateFlow<Map<String, ApprovalTicket>> = generationManager.pendingApprovals
+    val pendingQuestions: StateFlow<Map<String, UserQuestionTicket>> = generationManager.pendingQuestions
+
+    fun stopGenerationFor(conversationId: String) {
+        generationManager.stopGeneration(conversationId)
+    }
 
     private val _runningTaskId = MutableStateFlow<String?>(null)
     val runningTaskId: StateFlow<String?> = _runningTaskId.asStateFlow()
@@ -250,6 +324,29 @@ class QiYiViewModel(
     private val _draftAttachments = MutableStateFlow<List<DraftAttachment>>(emptyList())
     val draftAttachments: StateFlow<List<DraftAttachment>> = _draftAttachments.asStateFlow()
 
+    private val _draftTextByScope = MutableStateFlow<Map<String, String>>(emptyMap())
+    val draftText: StateFlow<String> = combine(
+        _draftTextByScope,
+        _activeConversationId,
+        _activePersonaId
+    ) { map, cid, pid ->
+        val key = cid ?: "new:${pid.orEmpty()}"
+        map[key].orEmpty()
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, "")
+
+    private fun currentDraftScopeKey(): String =
+        _activeConversationId.value ?: "new:${_activePersonaId.value.orEmpty()}"
+
+    fun updateDraftText(text: String) {
+        val key = currentDraftScopeKey()
+        _draftTextByScope.value = _draftTextByScope.value + (key to text)
+    }
+
+    fun clearDraftText() {
+        val key = currentDraftScopeKey()
+        _draftTextByScope.value = _draftTextByScope.value - key
+    }
+
     private val _availableModels = MutableStateFlow<List<String>>(emptyList())
     val availableModels: StateFlow<List<String>> = _availableModels.asStateFlow()
 
@@ -272,14 +369,30 @@ class QiYiViewModel(
             generationManager.quotaCheckpoints.collect { cp -> scheduleQuotaResume(cp) }
         }
         viewModelScope.launch {
-            val defaultPersona = repository.ensureDefaultPersona()
+            runCatching { repository.ensureStarterSkillsSeeded() }
+            runCatching { repository.ensureStarterMiniAppsSeeded() }
+            runCatching { repository.ensureSystemGuideSeeded() }
+        }
+        viewModelScope.launch {
+            val defaultPersona = repository.getActiveOrDefaultPersona()
             if (_activePersonaId.value == null) {
                 _activePersonaId.value = defaultPersona.id
+                repository.setLastActivePersonaId(defaultPersona.id)
             }
         }
         viewModelScope.launch {
             repository.musicTracks.collect { list ->
                 musicPlayer.updatePlaylist(list)
+            }
+        }
+        viewModelScope.launch {
+            repository.latestAgentMusicResults.collect { results ->
+                if (results.isNotEmpty()) {
+                    val favIds = musicTracks.value.filter { it.isFavorite }.map { it.id }.toSet()
+                    _onlineMusicResults.value = results.map { t ->
+                        if (t.id in favIds) t.copy(isFavorite = true) else t
+                    }
+                }
             }
         }
         // Restore persisted HTTP 429 resumable checkpoints on cold start
@@ -326,6 +439,7 @@ class QiYiViewModel(
         val prevGenerating = generationManager.isGenerating(_activeConversationId.value)
         _activePersonaId.value = personaId
         _activeConversationId.value = null
+        repository.setLastActivePersonaId(personaId)
         val roleName = personas.value.firstOrNull { it.id == personaId }?.name
         if (wasInConversation && !roleName.isNullOrBlank()) {
             val bgHint = if (prevGenerating) "（原对话仍在后台继续生成）" else ""
@@ -337,6 +451,7 @@ class QiYiViewModel(
         val target = allConversations.value.firstOrNull { it.id == conversationId }
         if (target != null) {
             _activePersonaId.value = target.personaId
+            repository.setLastActivePersonaId(target.personaId)
         }
         _activeConversationId.value = conversationId
     }
@@ -428,7 +543,7 @@ class QiYiViewModel(
             val convId: String
             val pureQuery = text.ifEmpty { "请阅读我附带的文件并给出简明总结。" }
 
-            if (isGroup && existingConv != null) {
+            if (existingConv != null && isGroup) {
                 val allMap = personas.value.associateBy { it.id }
                 val participants = existingConv.participantIds
                     .split(",")
@@ -492,13 +607,20 @@ class QiYiViewModel(
             val imageDataUris = imageAttachments.mapNotNull { it.imageDataUri }
             _draftAttachments.value = emptyList()
             repository.saveUserMessage(convId, fullUserContent, imagePathsJson)
-            maybeHandleChatMusicIntent(pureQuery)
+            val turnMusicNote = if (settings.value.musicEnabled && (!settings.value.toolsEnabled || imageDataUris.isNotEmpty())) {
+                kotlinx.coroutines.withTimeoutOrNull(4500L) {
+                    maybeHandleChatMusicIntentSync(pureQuery)
+                }.orEmpty()
+            } else {
+                ""
+            }
             runResponderQueue(
                 convId = convId,
                 responderIds = responderIds,
                 latestQuery = pureQuery,
                 isGroupChat = isGroup,
-                latestImageDataUris = imageDataUris
+                latestImageDataUris = imageDataUris,
+                turnMusicNote = turnMusicNote
             )
         }
     }
@@ -521,6 +643,83 @@ class QiYiViewModel(
             )
         }
     }
+
+    fun editAndResendUserMessage(message: MessageEntity, newContent: String) {
+        val convId = message.conversationId
+        if (generationManager.isGenerating(convId)) {
+            notify("当前对话正在生成回复，请先停止生成。")
+            return
+        }
+        val clean = newContent.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch {
+            val conv = repository.getConversation(convId) ?: return@launch
+            runCatching {
+                repository.editUserMessageAndTruncateAfter(convId, message, clean)
+            }.onSuccess {
+                val responderIds = if (conv.isGroup) {
+                    val pIds = conv.participantIds.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                    pIds.ifEmpty { listOf(conv.personaId) }
+                } else {
+                    listOf(conv.personaId)
+                }
+                runResponderQueue(
+                    convId = convId,
+                    responderIds = responderIds,
+                    latestQuery = clean,
+                    isGroupChat = conv.isGroup
+                )
+            }.onFailure {
+                notify(it.message ?: "编辑重发失败。")
+            }
+        }
+    }
+
+    fun archiveMessageToKnowledge(message: MessageEntity) {
+        val clean = QiYiRepository.stripAttachmentBlocks(message.content).trim()
+        if (clean.isEmpty()) {
+            notify("该消息没有可归档的正文。")
+            return
+        }
+        viewModelScope.launch {
+            val title = "对话收藏：" + clean.replace(Regex("""[#*`>\s]+"""), " ").trim().take(24)
+            runCatching {
+                repository.importKnowledgeDocument(
+                    title = title,
+                    rawContent = clean,
+                    sourceName = "对话收藏"
+                )
+            }.onSuccess { doc ->
+                notify("已归档至书阁：《${doc.title}》（${doc.chunkCount} 片）")
+            }.onFailure {
+                notify(it.message ?: "归档至书阁失败。")
+            }
+        }
+    }
+
+    suspend fun searchHistory(query: String): List<QiYiRepository.HistorySearchHit> =
+        runCatching { repository.searchHistory(query) }.getOrDefault(emptyList())
+
+    suspend fun listChunksForDocument(documentId: String) =
+        runCatching { repository.listChunksForDocument(documentId) }.getOrDefault(emptyList())
+
+    fun rechunkKnowledgeDocument(documentId: String, onDone: (Int) -> Unit = {}) {
+        viewModelScope.launch {
+            runCatching { repository.rechunkKnowledgeDocument(documentId) }
+                .onSuccess { count ->
+                    notify("已按结构感知切片器重新切分（共 $count 片）。")
+                    onDone(count)
+                }
+                .onFailure { notify(it.message ?: "重新切片失败。") }
+        }
+    }
+
+    suspend fun importScannedPdfWithVisionOcr(
+        displayName: String,
+        pages: List<Pair<Int, String>>,
+        onProgress: (Int, Int) -> Unit = { _, _ -> }
+    ): Result<com.qiyi.companion.data.db.KnowledgeDocumentEntity> =
+        runCatching { repository.importScannedPdfWithVisionOcr(displayName, pages, onProgress) }
 
     fun deleteConversation(conversationId: String) {
         if (generationManager.isGenerating(conversationId)) {
@@ -559,14 +758,16 @@ class QiYiViewModel(
         responderIds: List<String>,
         latestQuery: String,
         isGroupChat: Boolean,
-        latestImageDataUris: List<String> = emptyList()
+        latestImageDataUris: List<String> = emptyList(),
+        turnMusicNote: String = ""
     ) {
         generationManager.startResponderQueue(
             convId = convId,
             responderIds = responderIds,
             latestQuery = latestQuery,
             isGroupChat = isGroupChat,
-            latestImageDataUris = latestImageDataUris
+            latestImageDataUris = latestImageDataUris,
+            turnMusicNote = turnMusicNote
         )
     }
 
@@ -724,6 +925,7 @@ class QiYiViewModel(
                 .onSuccess { imported ->
                     _activePersonaId.value = imported.id
                     _activeConversationId.value = null
+                    repository.setLastActivePersonaId(imported.id)
                     notify("已导入角色卡「${imported.name}」")
                 }
                 .onFailure { notify(it.message ?: "导入角色卡失败。") }
@@ -760,6 +962,150 @@ class QiYiViewModel(
         }
     }
 
+    fun upsertModelProfile(
+        existingId: String?,
+        name: String,
+        baseUrl: String,
+        defaultModel: String,
+        embeddingModel: String = "",
+        newApiKey: String? = null,
+        clearApiKey: Boolean = false,
+        activate: Boolean = true
+    ) {
+        runCatching {
+            repository.upsertModelProfile(existingId, name, baseUrl, defaultModel, embeddingModel, newApiKey, clearApiKey, activate)
+        }.onSuccess { p ->
+            notify("已保存服务商预设「${p.name}」（API Key 仅存于 Keystore）。")
+        }.onFailure {
+            notify(it.message ?: "保存模型预设失败。")
+        }
+    }
+
+    fun activateModelProfile(profileId: String) {
+        val ok = runCatching { repository.activateModelProfile(profileId) }.getOrDefault(false)
+        if (ok) {
+            val active = settings.value.modelProfiles.firstOrNull { it.id == profileId }
+            notify("已切换至预设「${active?.name ?: profileId}」(${settings.value.defaultModel.ifBlank { "未设模型" }})")
+        }
+    }
+
+    fun deleteModelProfile(profileId: String) {
+        runCatching { repository.deleteModelProfile(profileId) }
+            .onSuccess { notify("已删除模型预设。") }
+            .onFailure { notify(it.message ?: "删除模型预设失败。") }
+    }
+
+    fun quickSwitchModel(modelId: String) {
+        val clean = modelId.trim()
+        if (clean.isEmpty()) return
+        repository.quickSwitchModel(clean)
+        notify("已切换当前模型为：$clean")
+    }
+
+    suspend fun fetchAvailableModels(baseUrl: String, apiKey: String? = null): Result<List<String>> =
+        runCatching { repository.fetchAvailableModels(baseUrl, apiKey) }
+
+    fun recordLastBackupNow() = repository.recordLastBackupNow()
+
+    fun setFontScalePreset(preset: String) = repository.setFontScalePreset(preset)
+
+    fun setHapticFeedbackEnabled(enabled: Boolean) = repository.setHapticFeedbackEnabled(enabled)
+
+    fun setComposerSeasonMode(mode: String) = repository.setComposerSeasonMode(mode)
+
+    fun togglePinConversation(conversationId: String) {
+        val pinned = repository.togglePinConversation(conversationId)
+        notify(if (pinned) "已置顶该对话。" else "已取消置顶。")
+    }
+
+    fun renameConversation(conversationId: String, newTitle: String) {
+        viewModelScope.launch {
+            runCatching { repository.renameConversation(conversationId, newTitle) }
+                .onSuccess { notify("已重命名对话。") }
+                .onFailure { notify(it.message ?: "重命名失败。") }
+        }
+    }
+
+    fun upsertPromptSnippet(title: String, content: String) {
+        runCatching { repository.upsertPromptSnippet(title, content) }
+            .onSuccess { notify("已添加快捷短语「${it.title}」。") }
+            .onFailure { notify(it.message ?: "保存快捷短语失败。") }
+    }
+
+    fun deletePromptSnippet(snippetId: String) {
+        repository.deletePromptSnippet(snippetId)
+        notify("已删除快捷短语。")
+    }
+
+    fun saveSttSettings(
+        baseUrl: String,
+        model: String,
+        newApiKey: String?,
+        clearApiKey: Boolean
+    ) {
+        repository.saveSttSettings(baseUrl, model, newApiKey, clearApiKey)
+        notify(
+            if (model.isNotBlank()) "已保存语音转文字设置（$model），录音将直接走接口识别。"
+            else "已清空语音模型，麦克风将回退使用系统语音识别。"
+        )
+    }
+
+    suspend fun transcribeRecordedAudio(audioFile: java.io.File): Result<String> =
+        runCatching { repository.transcribeRecordedAudio(audioFile) }
+
+    private val _knowledgeTagsVersion = MutableStateFlow(0)
+    val knowledgeTagsVersion: StateFlow<Int> = _knowledgeTagsVersion.asStateFlow()
+
+    fun allKnowledgeTags(): List<String> = repository.knowledgeTagStore.allTags()
+
+    fun docTagsMap(): Map<String, List<String>> = repository.knowledgeTagStore.allDocTagsMap()
+
+    fun tagsForDocument(docId: String): List<String> = repository.knowledgeTagStore.tagsForDocument(docId)
+
+    fun addTagToDocument(docId: String, tag: String) {
+        repository.knowledgeTagStore.addTagToDocument(docId, tag)
+        _knowledgeTagsVersion.value += 1
+    }
+
+    fun removeTagFromDocument(docId: String, tag: String) {
+        repository.knowledgeTagStore.removeTagFromDocument(docId, tag)
+        _knowledgeTagsVersion.value += 1
+    }
+
+    fun scopeTagsForConversation(conversationId: String?): Set<String> =
+        if (conversationId.isNullOrBlank()) emptySet()
+        else repository.knowledgeTagStore.scopeTagsForConversation(conversationId)
+
+    fun setConversationScopeTags(conversationId: String, tags: Set<String>) {
+        repository.knowledgeTagStore.setConversationScopeTags(conversationId, tags)
+        _knowledgeTagsVersion.value += 1
+        notify(if (tags.isEmpty()) "知识库范围已切回「全书阁」。" else "本对话仅检索标签：${tags.joinToString("、")}")
+    }
+
+    suspend fun extractMemoryCandidatesFromConversation(conversationId: String): Result<List<QiYiRepository.MemoryCandidate>> =
+        runCatching { repository.extractMemoryCandidatesFromConversation(conversationId) }
+
+    fun saveExtractedMemories(candidates: List<QiYiRepository.MemoryCandidate>) {
+        if (candidates.isEmpty()) return
+        viewModelScope.launch {
+            val pid = _activePersonaId.value
+            var saved = 0
+            for (c in candidates) {
+                runCatching {
+                    repository.saveMemory(
+                        existingId = null,
+                        personaId = pid,
+                        category = c.category,
+                        content = c.content,
+                        importance = c.importance,
+                        isPinned = false
+                    )
+                }.onSuccess { saved++ }
+            }
+            notify("已写入 $saved 条长期记忆。")
+        }
+    }
+
     fun testModelConnection(baseUrl: String, apiKey: String?, model: String) {
         if (_isTestingConnection.value) return
         viewModelScope.launch {
@@ -777,8 +1123,10 @@ class QiYiViewModel(
     }
 
     fun setUserAvatar(avatar: String) {
-        repository.setUserAvatar(avatar)
-        notify("已更新我的头像")
+        viewModelScope.launch {
+            repository.setUserAvatar(avatar)
+            notify("已更新我的头像")
+        }
     }
 
     fun importKnowledgeDocument(title: String, rawContent: String, sourceName: String = "", onSaved: () -> Unit = {}) {
@@ -929,27 +1277,66 @@ class QiYiViewModel(
         }
     }
 
-    private fun maybeHandleChatMusicIntent(pureQuery: String) {
-        if (!settings.value.musicEnabled) return
-        val songQuery = MusicIntentDetector.extractSongQuery(pureQuery) ?: return
+    private suspend fun maybeHandleChatMusicIntentSync(pureQuery: String): String {
+        if (!settings.value.musicEnabled) return ""
+        val songQuery = MusicIntentDetector.extractSongQuery(pureQuery) ?: return ""
+        val localMatches = MusicIntentDetector.matchLocalTracks(songQuery, repository.listMusicTracks())
+        val onlineMatches = if (settings.value.musicBaseUrl.isNotBlank()) {
+            runCatching { repository.searchOnlineMusic(songQuery) }.getOrNull().orEmpty()
+        } else {
+            emptyList()
+        }
+        val combined = (localMatches + onlineMatches).distinctBy { it.id }
+        if (combined.isEmpty()) return ""
+
+        val eval = MusicIntentDetector.evaluateSearchMatch(songQuery, combined)
+        val shown = eval.rankedTracks.take(8)
+        val favIds = musicTracks.value.filter { it.isFavorite }.map { it.id }.toSet()
+        _onlineMusicResults.value = shown.map { t -> if (t.id in favIds) t.copy(isFavorite = true) else t }
+
+        val exact = eval.exactMatch
+        if (exact != null) {
+            musicPlayer.play(exact, repository.getMusicApiKey())
+            runCatching { repository.touchTrackPlayed(exact) }
+            val note = "已为你点播《${exact.title}${if (exact.artist.isNotBlank()) " - ${exact.artist}" else ""}》"
+            notify(note)
+            return note
+        }
+
+        val batchId = repository.saveMusicPickBatch(songQuery, shown)
+        val listText = shown.mapIndexed { idx, t ->
+            val artistPart = if (t.artist.isNotBlank()) " - ${t.artist}" else ""
+            "${idx + 1}. 《${t.title}》$artistPart"
+        }.joinToString("；")
+        notify("找到 ${shown.size} 首候选曲目，请点击选择播放")
+        return "未找到与「$songQuery」完全精确匹配的曲目，已取消自动播放；检索到候选：$listText。请将这些候选列给用户选择，并在回复正文末尾单独另起一行附上 `[music_list:$batchId]`。"
+    }
+
+    fun resolveMusicPickBatch(batchId: String): List<MusicTrackEntity> =
+        repository.resolveMusicPickBatch(batchId)
+
+    fun playCandidateTrack(track: MusicTrackEntity, batch: List<MusicTrackEntity>) {
+        if (musicState.value.currentTrack?.id == track.id) {
+            togglePlayPause()
+            return
+        }
+        val queue = batch.ifEmpty { listOf(track) }
+        val startIdx = queue.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
+        replaceQueueAndPlay(queue, startIndex = startIdx)
+        val artistPart = if (track.artist.isNotBlank()) " - ${track.artist}" else ""
+        notify("正在播放《${track.title}$artistPart》")
+    }
+
+    fun importLocalAudioUri(uri: Uri) {
         viewModelScope.launch {
-            val localMatches = MusicIntentDetector.matchLocalTracks(songQuery, repository.listMusicTracks())
-            if (localMatches.isNotEmpty()) {
-                val track = localMatches.first()
-                musicPlayer.play(track, repository.getMusicApiKey())
-                notify("已为你播放本地曲目《${track.title}》")
-                return@launch
-            }
-            if (settings.value.musicBaseUrl.isNotBlank()) {
-                runCatching { repository.searchOnlineMusic(songQuery) }
-                    .onSuccess { results ->
-                        if (results.isNotEmpty()) {
-                            _onlineMusicResults.value = results
-                            val track = results.first()
-                            musicPlayer.play(track, repository.getMusicApiKey())
-                            notify("已为你点播《${track.title}》")
-                        }
-                    }
+            runCatching {
+                val track = musicPlayer.copyAudioUriIntoAppStorage(uri)
+                repository.saveMusicTrack(track)
+                track
+            }.onSuccess { track ->
+                notify("已导入歌曲《${track.title}》")
+            }.onFailure {
+                notify(it.message ?: "导入音频失败。")
             }
         }
     }
@@ -1205,10 +1592,16 @@ class QiYiViewModel(
         }
     }
 
-    fun resolveApproval(ticketId: String, approved: Boolean) {
-        val ok = generationManager.resolveApproval(ticketId, approved)
+    fun resolveApproval(ticketId: String, approved: Boolean, trustSession: Boolean = false) {
+        val ok = generationManager.resolveApproval(ticketId, approved, trustSession)
         if (ok) {
-            notify(if (approved) "已允许执行该设备指令。" else "已拒绝该设备指令。")
+            notify(
+                when {
+                    !approved -> "已拒绝该项执行。"
+                    trustSession -> "已允许执行，本会话内同类迭代将自动应用。"
+                    else -> "已允许执行该指令。"
+                }
+            )
         }
     }
 
@@ -1254,6 +1647,623 @@ class QiYiViewModel(
     }
 
     fun listInstalledAppsCount(): Int = repository.listInstalledAppsCount()
+
+    fun saveSkill(
+        existingId: String?,
+        slug: String,
+        name: String,
+        description: String,
+        instructions: String
+    ) {
+        viewModelScope.launch {
+            runCatching {
+                repository.saveSkill(existingId, slug, name, description, instructions)
+            }.onSuccess { s ->
+                notify("已保存技能「${s.name}」(/ ${s.slug})")
+            }.onFailure { notify(it.message ?: "保存技能失败。") }
+        }
+    }
+
+    fun importParsedSkill(parsed: ParsedSkill) {
+        viewModelScope.launch {
+            runCatching { repository.importParsedSkill(parsed) }
+                .onSuccess { s -> notify("已导入技能「${s.name}」(/ ${s.slug})") }
+                .onFailure { notify(it.message ?: "导入技能失败。") }
+        }
+    }
+
+    fun setSkillEnabled(id: String, enabled: Boolean) {
+        viewModelScope.launch {
+            runCatching { repository.setSkillEnabled(id, enabled) }
+                .onFailure { notify(it.message ?: "切换技能状态失败。") }
+        }
+    }
+
+    fun deleteSkill(id: String) {
+        viewModelScope.launch {
+            runCatching { repository.deleteSkill(id) }
+                .onSuccess { notify("已删除技能。") }
+                .onFailure { notify(it.message ?: "删除技能失败。") }
+        }
+    }
+
+    fun scanAuthorizedDirectoriesForSkills(appContext: Context) {
+        viewModelScope.launch {
+            runCatching { repository.scanAuthorizedDirectoriesForSkills(appContext) }
+                .onSuccess { count ->
+                    notify(if (count > 0) "已从授权目录扫描导入 $count 个 SKILL.md 技能。" else "授权目录内暂未发现 SKILL.md 文件。")
+                }
+                .onFailure { notify(it.message ?: "扫描技能目录失败。") }
+        }
+    }
+
+    fun saveMcpServer(
+        existingId: String?,
+        name: String,
+        slug: String,
+        endpointUrl: String,
+        transportType: String,
+        authHeaderName: String,
+        authSchemePrefix: String,
+        trustPolicy: String,
+        newSecret: String?,
+        clearSecret: Boolean
+    ) {
+        viewModelScope.launch {
+            runCatching {
+                repository.saveMcpServer(
+                    existingId, name, slug, endpointUrl, transportType,
+                    authHeaderName, authSchemePrefix, trustPolicy, newSecret, clearSecret
+                )
+            }.onSuccess { srv ->
+                notify("已保存 MCP 服务「${srv.name}」，可点击「测试并同步」拉取工具。")
+            }.onFailure { notify(it.message ?: "保存 MCP 服务失败。") }
+        }
+    }
+
+    fun setMcpServerEnabled(serverId: String, enabled: Boolean) {
+        viewModelScope.launch {
+            runCatching { repository.setMcpServerEnabled(serverId, enabled) }
+                .onFailure { notify(it.message ?: "更新 MCP 服务状态失败。") }
+        }
+    }
+
+    fun setMcpToolEnabled(toolId: String, enabled: Boolean) {
+        viewModelScope.launch {
+            runCatching { repository.setMcpToolEnabled(toolId, enabled) }
+                .onFailure { notify(it.message ?: "更新 MCP 工具开关失败。") }
+        }
+    }
+
+    fun deleteMcpServer(serverId: String) {
+        viewModelScope.launch {
+            runCatching { repository.deleteMcpServer(serverId) }
+                .onSuccess { notify("已移除 MCP 服务配置及其加密密钥。") }
+                .onFailure { notify(it.message ?: "删除 MCP 服务失败。") }
+        }
+    }
+
+    fun syncMcpServer(serverId: String) {
+        if (_syncingMcpServerId.value != null) return
+        viewModelScope.launch {
+            _syncingMcpServerId.value = serverId
+            try {
+                val res = repository.syncMcpServer(serverId)
+                notify("MCP 同步成功（${res.negotiatedTransport}）：获取 ${res.tools.size} 个工具。")
+            } catch (err: Exception) {
+                notify(err.message ?: "同步 MCP 工具失败。")
+            } finally {
+                _syncingMcpServerId.value = null
+            }
+        }
+    }
+
+    fun hasMcpSecret(serverId: String): Boolean = repository.hasMcpSecret(serverId)
+
+    // --- Workshop Actions ---
+
+    fun markAppLaunchHealthy() = repository.markAppLaunchHealthy()
+
+    fun exitSafeMode() {
+        repository.exitSafeMode()
+        notify("已退出安全模式，自定义扩展与主题已恢复加载。")
+    }
+
+    suspend fun listRevisions(assetType: String, assetId: String): List<ExtensionRevisionEntity> =
+        repository.listRevisions(assetType, assetId)
+
+    fun restoreRevision(revisionId: String) {
+        viewModelScope.launch {
+            runCatching { repository.restoreRevision(revisionId) }
+                .onSuccess { msg -> notify(msg) }
+                .onFailure { notify(it.message ?: "回滚快照失败。") }
+        }
+    }
+
+    fun saveVaultSecret(name: String, description: String, allowedHostsRaw: String, secretValue: String?) {
+        viewModelScope.launch {
+            runCatching { repository.saveVaultSecret(name, description, allowedHostsRaw, secretValue) }
+                .onSuccess { s -> notify("已安全保存凭据 {{secret:${s.name}}} 到 Keystore") }
+                .onFailure { notify(it.message ?: "保存凭据失败。") }
+        }
+    }
+
+    fun deleteVaultSecret(name: String) {
+        viewModelScope.launch {
+            runCatching { repository.deleteVaultSecret(name) }
+                .onSuccess { notify("已移除凭据「$name」及其密钥。") }
+                .onFailure { notify(it.message ?: "删除凭据失败。") }
+        }
+    }
+
+    fun hasVaultSecretValue(name: String): Boolean = repository.hasVaultSecretValue(name)
+
+    fun saveCustomHttpTool(
+        existingId: String?,
+        name: String,
+        slug: String,
+        description: String,
+        method: String,
+        urlTemplate: String,
+        headersJson: String,
+        bodyTemplate: String,
+        parametersSchemaJson: String,
+        responseExtractMode: String,
+        responseExtractExpr: String,
+        riskMode: String
+    ) {
+        viewModelScope.launch {
+            runCatching {
+                repository.saveCustomHttpTool(
+                    existingId, name, slug, description, method, urlTemplate,
+                    headersJson, bodyTemplate, parametersSchemaJson, responseExtractMode, responseExtractExpr, riskMode
+                )
+            }.onSuccess { t -> notify("已保存 HTTP 工具 http__${t.slug}") }
+                .onFailure { notify(it.message ?: "保存 HTTP 工具失败。") }
+        }
+    }
+
+    fun setCustomHttpToolEnabled(id: String, enabled: Boolean) {
+        viewModelScope.launch {
+            runCatching { repository.setCustomHttpToolEnabled(id, enabled) }
+                .onFailure { notify(it.message ?: "切换 HTTP 工具状态失败。") }
+        }
+    }
+
+    fun deleteCustomHttpTool(id: String) {
+        viewModelScope.launch {
+            runCatching { repository.deleteCustomHttpTool(id) }
+                .onSuccess { notify("已删除 HTTP 工具。") }
+                .onFailure { notify(it.message ?: "删除 HTTP 工具失败。") }
+        }
+    }
+
+    suspend fun testCustomHttpTool(tool: CustomHttpToolEntity, sampleArgs: JsonObject): Result<String> =
+        runCatching { repository.testCustomHttpTool(tool, sampleArgs) }
+
+    fun saveMiniApp(
+        existingId: String?,
+        slug: String,
+        name: String,
+        description: String,
+        icon: String,
+        htmlContent: String,
+        permissions: List<String> = listOf("kv", "ai", "kb")
+    ) {
+        viewModelScope.launch {
+            runCatching {
+                repository.saveMiniApp(existingId, slug, name, description, icon, htmlContent, permissions)
+            }.onSuccess { app -> notify("已保存小应用「${app.icon} ${app.name}」") }
+                .onFailure { notify(it.message ?: "保存小应用失败。") }
+        }
+    }
+
+    fun setMiniAppEnabled(id: String, enabled: Boolean) {
+        viewModelScope.launch {
+            runCatching { repository.setMiniAppEnabled(id, enabled) }
+                .onFailure { notify(it.message ?: "更新小应用开关失败。") }
+        }
+    }
+
+    fun deleteMiniApp(id: String) {
+        viewModelScope.launch {
+            runCatching { repository.deleteMiniApp(id) }
+                .onSuccess { notify("已删除小应用及其 KV 数据。") }
+                .onFailure { notify(it.message ?: "删除小应用失败。") }
+        }
+    }
+
+    suspend fun getMiniAppKv(appSlug: String, key: String): String? = repository.getMiniAppKv(appSlug, key)
+    suspend fun setMiniAppKv(appSlug: String, key: String, value: String) = repository.setMiniAppKv(appSlug, key, value)
+    suspend fun deleteMiniAppKv(appSlug: String, key: String) = repository.deleteMiniAppKv(appSlug, key)
+    suspend fun listMiniAppKv(appSlug: String): Map<String, String> = repository.listMiniAppKv(appSlug)
+    fun clearMiniAppKv(appSlug: String) {
+        viewModelScope.launch {
+            runCatching { repository.clearMiniAppKv(appSlug) }
+                .onSuccess { notify("已清空小应用本地存储。") }
+                .onFailure { notify(it.message ?: "清空失败。") }
+        }
+    }
+
+    suspend fun quickAskForMiniApp(prompt: String): String = repository.quickAskForMiniApp(prompt)
+    suspend fun searchKnowledgeForMiniApp(query: String, topK: Int = 5) = repository.searchKnowledge(query, topK)
+    suspend fun invokeToolForMiniApp(toolName: String, args: JsonObject): String =
+        repository.invokeToolForMiniApp(toolName, args, generationManager.approvalBroker)
+
+    fun saveCustomTheme(
+        existingId: String?,
+        slug: String,
+        name: String,
+        isDark: Boolean,
+        tokens: CustomThemeTokens,
+        bubbleCornerDp: Int,
+        fontStyle: String,
+        chatBackgroundPath: String,
+        chatBackgroundAlpha: Float,
+        activate: Boolean
+    ) {
+        viewModelScope.launch {
+            runCatching {
+                repository.saveCustomTheme(
+                    existingId, slug, name, isDark, tokens,
+                    bubbleCornerDp, fontStyle, chatBackgroundPath, chatBackgroundAlpha, activate
+                )
+            }.onSuccess { t -> notify("已保存主题「${t.name}」${if (activate) "并启用" else ""}") }
+                .onFailure { notify(it.message ?: "保存主题失败。") }
+        }
+    }
+
+    fun selectCustomTheme(themeId: String) {
+        repository.selectCustomTheme(themeId)
+        notify(if (themeId.isBlank()) "已切回内置默认园林主题。" else "已切换为自定义主题。")
+    }
+
+    fun deleteCustomTheme(id: String) {
+        viewModelScope.launch {
+            runCatching { repository.deleteCustomTheme(id) }
+                .onSuccess { notify("已删除自定义主题。") }
+                .onFailure { notify(it.message ?: "删除主题失败。") }
+        }
+    }
+
+    fun exportWorkshopPackBytes(packName: String, onReady: (ByteArray) -> Unit) {
+        viewModelScope.launch {
+            runCatching { repository.exportWorkshopPackZip(packName) }
+                .onSuccess(onReady)
+                .onFailure { notify(it.message ?: "导出扩展包失败。") }
+        }
+    }
+
+    fun importWorkshopPackBytes(bytes: ByteArray) {
+        viewModelScope.launch {
+            runCatching { repository.importWorkshopPackZip(bytes) }
+                .onSuccess { p: ParsedQiYiPack ->
+                    val missing = p.manifest.requiredSecrets.filter { !repository.hasVaultSecretValue(it) }
+                    val secNote = if (missing.isNotEmpty()) {
+                        "；请到凭据库补充：${missing.joinToString()}"
+                    } else ""
+                    notify("已导入扩展包：技能 ${p.skills.size}、HTTP 工具 ${p.httpTools.size}、小应用 ${p.miniApps.size}、主题 ${p.themes.size}$secNote")
+                }
+                .onFailure { notify(it.message ?: "导入扩展包失败。") }
+        }
+    }
+
+    fun scanAuthorizedDirectoriesForWorkshop(appContext: Context) {
+        viewModelScope.launch {
+            runCatching { repository.scanAuthorizedDirectoriesForWorkshop(appContext) }
+                .onSuccess { msg -> notify(msg) }
+                .onFailure { notify(it.message ?: "扫描工坊目录失败。") }
+        }
+    }
+
+    fun answerUserQuestion(ticketId: String, selectedOptions: List<String>, customText: String, skipped: Boolean = false) {
+        val ok = generationManager.answerQuestion(
+            ticketId,
+            UserQuestionAnswer(selectedOptions = selectedOptions, customText = customText, skipped = skipped)
+        )
+        if (ok) {
+            notify(if (skipped) "已跳过该问题，继续思考…" else "已提交选择，继续执行…")
+        }
+    }
+
+    fun saveWebSearchSettings(provider: String, endpoint: String, newApiKey: String?, clearApiKey: Boolean) {
+        repository.saveWebSearchSettings(provider, endpoint, newApiKey, clearApiKey)
+        notify("已保存联网搜索设置。")
+    }
+
+    suspend fun testWebSearch(provider: String, endpoint: String, apiKeyInput: String?): Result<List<WebSearchResult>> =
+        runCatching { repository.testWebSearch("今日科技要闻", provider, endpoint, apiKeyInput) }
+
+    fun setAgentTuningSettings(
+        maxAgentRounds: Int? = null,
+        criticEnabled: Boolean? = null,
+        backgroundTasksEnabled: Boolean? = null,
+        autoCompactContext: Boolean? = null
+    ) {
+        viewModelScope.launch {
+            runCatching {
+                repository.setAgentTuningSettings(
+                    maxAgentRounds = maxAgentRounds,
+                    criticEnabled = criticEnabled,
+                    backgroundTasksEnabled = backgroundTasksEnabled,
+                    autoCompactContext = autoCompactContext
+                )
+            }
+                .onFailure { notify(it.message ?: "更新 Agent 配置失败。") }
+        }
+    }
+
+    fun resolveExportedDocument(safeFilename: String) = repository.resolveExportedDocument(safeFilename)
+
+    fun listExportedDocuments(): List<java.io.File> = repository.listExportedDocuments()
+
+    fun deleteExportedDocument(safeFilename: String): Boolean = repository.deleteExportedDocument(safeFilename)
+
+    fun getMessagePlan(messageId: Long): AgentPlanState? = repository.getMessagePlan(messageId)
+
+    // --- SSH Remote Ops (v1.5.0 -> v1.7.0) ---
+    val sshHosts: StateFlow<List<com.qiyi.companion.data.ssh.SshHostProfile>> =
+        repository.sshHostStore?.hosts ?: MutableStateFlow(emptyList())
+
+    val sshCommandRecords: StateFlow<List<com.qiyi.companion.data.ssh.SshCommandRecord>> =
+        repository.sshCommandHistoryStore?.records ?: MutableStateFlow(emptyList())
+
+    fun observeSshOpsMessages(hostId: String): kotlinx.coroutines.flow.Flow<List<MessageEntity>> =
+        repository.observeMessages("ssh_ops_$hostId")
+
+    fun sendSshAgentMessage(
+        host: com.qiyi.companion.data.ssh.SshHostProfile,
+        userText: String,
+        metricsSummary: String = "",
+        recentManualLogs: String = ""
+    ) {
+        val clean = userText.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch {
+            runCatching {
+                val persona = repository.getActiveOrDefaultPersona()
+                val convId = repository.ensureSshOpsConversation(host, persona.id)
+                val contextHeader = buildString {
+                    append("[当前 SSH 焦点主机：别名「${host.alias}」(${host.username}@${host.host}:${host.port})，请直接调用 ssh_exec / ssh_host_health / ssh_read_file / ssh_write_file 在该主机上排查或执行。")
+                    if (metricsSummary.isNotBlank()) append(" 实时状态：$metricsSummary。")
+                    if (recentManualLogs.isNotBlank()) append("\n近期手动终端记录：\n$recentManualLogs")
+                    append("]\n\n")
+                }
+                repository.saveUserMessage(convId, clean)
+                generationManager.startResponderQueue(
+                    convId = convId,
+                    responderIds = listOf(persona.id),
+                    latestQuery = contextHeader + clean,
+                    isGroupChat = false
+                )
+            }.onFailure {
+                notify(it.message ?: "启动 SSH AI 运维失败。")
+            }
+        }
+    }
+
+    fun toggleSshCommandPin(recordId: String) {
+        val pinned = repository.sshCommandHistoryStore?.togglePin(recordId) ?: return
+        notify(if (pinned) "已收藏并钉选至终端快捷条。" else "已取消快捷收藏。")
+    }
+
+    fun deleteSshCommandRecord(recordId: String) {
+        repository.sshCommandHistoryStore?.deleteRecord(recordId)
+    }
+
+    fun clearSshHistoryForHost(hostId: String) {
+        repository.sshCommandHistoryStore?.clearForHost(hostId)
+        notify("已清空该主机的非收藏命令记录。")
+    }
+
+    fun archiveSshHistoryToLibrary(host: com.qiyi.companion.data.ssh.SshHostProfile) {
+        val records = repository.sshCommandHistoryStore?.listForHost(host.id).orEmpty()
+        if (records.isEmpty()) {
+            notify("该主机暂无可归档的执行记录。")
+            return
+        }
+        viewModelScope.launch {
+            runCatching {
+                val md = com.qiyi.companion.data.ssh.SshCommandHistoryStore.buildMarkdownArchive(
+                    hostAlias = host.alias,
+                    hostEndpoint = "${host.username}@${host.host}:${host.port}",
+                    records = records.take(60)
+                )
+                val dateStr = com.qiyi.companion.data.diary.DiaryJournalStore.dateKeyFor()
+                repository.importKnowledgeDocument(
+                    title = "SSH 运维复盘 · ${host.alias} ($dateStr)",
+                    rawContent = md,
+                    sourceName = "ssh_ops_archive"
+                )
+            }.onSuccess { doc ->
+                notify("已归档至书阁：《${doc.title}》（${doc.chunkCount} 切片）")
+            }.onFailure {
+                notify(it.message ?: "归档运维记录失败。")
+            }
+        }
+    }
+
+    fun hasSshSecret(profile: com.qiyi.companion.data.ssh.SshHostProfile): Boolean =
+        repository.sshHostStore?.hasSecretConfigured(profile) == true
+
+    fun saveSshHost(
+        id: String? = null,
+        alias: String,
+        host: String,
+        port: Int = 22,
+        username: String = "root",
+        authType: String = "password",
+        tags: String = "",
+        note: String = "",
+        password: String? = null,
+        privateKey: String? = null,
+        passphrase: String? = null,
+        onSaved: () -> Unit = {}
+    ) {
+        val store = repository.sshHostStore ?: return
+        runCatching {
+            store.saveHost(
+                id = id,
+                alias = alias,
+                host = host,
+                port = port,
+                username = username,
+                authType = authType,
+                tags = tags,
+                note = note,
+                password = password,
+                privateKey = privateKey,
+                passphrase = passphrase
+            )
+        }.onSuccess { saved ->
+            notify("已保存 SSH 主机「${saved.alias}」")
+            onSaved()
+        }.onFailure {
+            notify(it.message ?: "保存 SSH 主机失败。")
+        }
+    }
+
+    fun deleteSshHost(hostId: String) {
+        repository.sshHostStore?.deleteHost(hostId)
+        notify("已删除 SSH 主机及其本地加密凭据。")
+    }
+
+    fun resetSshFingerprint(hostId: String) {
+        repository.sshHostStore?.resetTrustedFingerprint(hostId)
+        notify("已清除该主机的 TOFU 指纹记录，下次连接将重新校验。")
+    }
+
+    suspend fun testSshConnection(profile: com.qiyi.companion.data.ssh.SshHostProfile): com.qiyi.companion.data.ssh.SshConnectionTestResult {
+        val engine = repository.sshClientEngine
+            ?: return com.qiyi.companion.data.ssh.SshConnectionTestResult(false, "SSH 引擎未初始化。")
+        return engine.testConnection(profile)
+    }
+
+    suspend fun execSshCommand(profile: com.qiyi.companion.data.ssh.SshHostProfile, command: String): Result<com.qiyi.companion.data.ssh.SshExecResult> {
+        val engine = repository.sshClientEngine ?: return Result.failure(IllegalStateException("SSH 引擎未初始化。"))
+        val (risk, _) = com.qiyi.companion.data.ssh.SshClientEngine.classifyCommand(command)
+        return runCatching { engine.execCommand(profile, command) }.onSuccess { res ->
+            repository.sshCommandHistoryStore?.record(
+                hostId = profile.id,
+                hostAlias = profile.alias,
+                command = res.command,
+                source = "manual",
+                risk = risk,
+                exitCode = res.exitCode,
+                durationMs = res.durationMs,
+                stdout = res.stdout,
+                stderr = res.stderr
+            )
+        }
+    }
+
+    suspend fun collectSshHostHealth(profile: com.qiyi.companion.data.ssh.SshHostProfile): Result<com.qiyi.companion.data.ssh.SshExecResult> {
+        val engine = repository.sshClientEngine ?: return Result.failure(IllegalStateException("SSH 引擎未初始化。"))
+        return runCatching { engine.collectHostHealth(profile) }.onSuccess { res ->
+            repository.sshCommandHistoryStore?.record(
+                hostId = profile.id,
+                hostAlias = profile.alias,
+                command = "[一键健康巡检]",
+                source = "manual",
+                risk = com.qiyi.companion.data.ssh.SshCommandRisk.SAFE,
+                exitCode = res.exitCode,
+                durationMs = res.durationMs,
+                stdout = res.stdout,
+                stderr = res.stderr
+            )
+        }
+    }
+
+    suspend fun fetchSshHostMetrics(profile: com.qiyi.companion.data.ssh.SshHostProfile): Result<com.qiyi.companion.data.ssh.SshHostMetrics> {
+        val engine = repository.sshClientEngine ?: return Result.failure(IllegalStateException("SSH 引擎未初始化。"))
+        return runCatching { engine.fetchHostMetrics(profile) }
+    }
+
+    suspend fun readSshRemoteFile(profile: com.qiyi.companion.data.ssh.SshHostProfile, remotePath: String): Result<String> {
+        val engine = repository.sshClientEngine ?: return Result.failure(IllegalStateException("SSH 引擎未初始化。"))
+        return runCatching { engine.readRemoteFile(profile, remotePath) }
+    }
+
+    // --- 流光日记 / 每日回响 (v1.6.0) ---
+    val diaryEntries: StateFlow<List<com.qiyi.companion.data.diary.DiaryEntry>> =
+        repository.diaryJournalStore?.entries ?: MutableStateFlow(emptyList())
+
+    private val _isGeneratingDiary = MutableStateFlow(false)
+    val isGeneratingDiary: StateFlow<Boolean> = _isGeneratingDiary.asStateFlow()
+
+    fun generateDailyEcho(dateKey: String = com.qiyi.companion.data.diary.DiaryJournalStore.dateKeyFor()) {
+        if (_isGeneratingDiary.value) return
+        _isGeneratingDiary.value = true
+        viewModelScope.launch {
+            runCatching { repository.generateDailyEcho(dateKey) }
+                .onSuccess { entry -> notify("已生成「${entry.title}」") }
+                .onFailure { notify(it.message ?: "生成流光日记失败。") }
+            _isGeneratingDiary.value = false
+        }
+    }
+
+    fun saveDiaryEntry(entry: com.qiyi.companion.data.diary.DiaryEntry, onSaved: () -> Unit = {}) {
+        repository.diaryJournalStore?.upsert(entry)
+        notify("已保存 ${entry.dateKey} 流光日记。")
+        onSaved()
+    }
+
+    fun deleteDiaryEntry(dateKey: String) {
+        repository.diaryJournalStore?.delete(dateKey)
+        notify("已删除 $dateKey 日记。")
+    }
+
+    // --- 本地文档闪卡复习 (SM-2, v1.6.0) ---
+    val flashcards: StateFlow<List<com.qiyi.companion.data.knowledge.FlashcardItem>> =
+        repository.flashcardStore?.cards ?: MutableStateFlow(emptyList())
+
+    private val _isGeneratingFlashcards = MutableStateFlow(false)
+    val isGeneratingFlashcards: StateFlow<Boolean> = _isGeneratingFlashcards.asStateFlow()
+
+    fun generateFlashcardsFromDocument(docId: String) {
+        if (_isGeneratingFlashcards.value) return
+        _isGeneratingFlashcards.value = true
+        viewModelScope.launch {
+            runCatching { repository.generateFlashcardsFromDocument(docId) }
+                .onSuccess { count -> notify(if (count > 0) "已从文档生成 $count 张复习闪卡！" else "未产生新的不重复闪卡。") }
+                .onFailure { notify(it.message ?: "生成闪卡失败。") }
+            _isGeneratingFlashcards.value = false
+        }
+    }
+
+    fun addManualFlashcard(card: com.qiyi.companion.data.knowledge.FlashcardItem) {
+        repository.flashcardStore?.addCards(listOf(card))
+        notify("已添加闪卡。")
+    }
+
+    fun reviewFlashcard(cardId: String, quality: Int) {
+        repository.flashcardStore?.recordReview(cardId, quality)
+    }
+
+    fun deleteFlashcard(cardId: String) {
+        repository.flashcardStore?.deleteCard(cardId)
+        notify("已删除闪卡。")
+    }
+
+    // --- 局域网双端同步 (LAN Bridge, v1.6.0) ---
+    fun getSavedLanSyncUrl(): String =
+        repository.lanSyncEngine?.getSavedPcUrl() ?: "http://192.168.1.100:4317"
+
+    suspend fun probeLanSync(rawUrl: String): com.qiyi.companion.data.sync.LanSyncProbeResult {
+        val engine = repository.lanSyncEngine
+            ?: return com.qiyi.companion.data.sync.LanSyncProbeResult(false, "同步引擎未初始化。")
+        return engine.probePcBridge(rawUrl)
+    }
+
+    suspend fun pullFromPcLan(rawUrl: String): Result<com.qiyi.companion.data.sync.LanSyncSummary> {
+        val engine = repository.lanSyncEngine ?: return Result.failure(IllegalStateException("同步引擎未初始化。"))
+        return runCatching { engine.pullFromPc(rawUrl) }
+    }
+
+    suspend fun pushToPcLan(rawUrl: String): Result<com.qiyi.companion.data.sync.LanSyncSummary> {
+        val engine = repository.lanSyncEngine ?: return Result.failure(IllegalStateException("同步引擎未初始化。"))
+        return runCatching { engine.pushToPc(rawUrl) }
+    }
 
     fun notify(message: String) {
         _notices.tryEmit(message)

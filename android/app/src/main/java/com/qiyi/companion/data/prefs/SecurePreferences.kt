@@ -7,6 +7,29 @@ import androidx.security.crypto.MasterKey
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
+import java.security.KeyStore
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+@Serializable
+data class ModelProfile(
+    val id: String,
+    val name: String,
+    val baseUrl: String,
+    val defaultModel: String,
+    val embeddingModel: String = "",
+    val hasApiKey: Boolean = false
+)
+
+@Serializable
+data class PromptSnippet(
+    val id: String,
+    val title: String,
+    val content: String
+)
 
 enum class GardenThemeMode(val key: String, val label: String, val subtitle: String) {
     SPRING("spring", "春园", "暖宣青绿 · 日间"),
@@ -38,7 +61,27 @@ data class AppSettings(
     val deviceAgentEnabled: Boolean = false,
     val deviceSecurityMode: String = "standard", // "standard" | "strict"
     val allowDirectAppLaunch: Boolean = true,
-    val floatingOrbEnabled: Boolean = false
+    val floatingOrbEnabled: Boolean = false,
+    val activeCustomThemeId: String = "",
+    val safeModeActive: Boolean = false,
+    val webSearchProvider: String = "auto", // "auto" | "tavily" | "brave" | "bocha" | "searxng" | "disabled"
+    val webSearchEndpoint: String = "",
+    val hasWebSearchApiKey: Boolean = false,
+    val maxAgentRounds: Int = 15,
+    val criticEnabled: Boolean = false,
+    val backgroundTasksEnabled: Boolean = true,
+    val autoCompactContext: Boolean = true,
+    val modelProfiles: List<ModelProfile> = emptyList(),
+    val activeProfileId: String = "",
+    val lastBackupAt: Long = 0L,
+    val fontScalePreset: String = "standard", // "compact" | "standard" | "large"
+    val hapticFeedbackEnabled: Boolean = true,
+    val pinnedConversationIds: Set<String> = emptySet(),
+    val promptSnippets: List<PromptSnippet> = SecurePreferences.DEFAULT_PROMPT_SNIPPETS,
+    val sttBaseUrl: String = "",
+    val sttModel: String = "",
+    val hasSttApiKey: Boolean = false,
+    val composerSeasonMode: String = "auto" // "auto" | "spring" | "summer" | "autumn" | "winter" | "off"
 )
 
 /**
@@ -52,16 +95,36 @@ class SecurePreferences(context: Context) {
         appContext.getSharedPreferences("qiyi_settings", Context.MODE_PRIVATE)
 
     private val secretPrefs: SharedPreferences by lazy {
-        val masterKey = MasterKey.Builder(appContext)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-        EncryptedSharedPreferences.create(
-            appContext,
-            "qiyi_secure_keys",
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-        )
+        createSafeSecretPrefs(appContext)
+    }
+
+    private fun createSafeSecretPrefs(context: Context): SharedPreferences {
+        fun buildEncrypted(): SharedPreferences {
+            val masterKey = MasterKey.Builder(context)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            return EncryptedSharedPreferences.create(
+                context,
+                SECURE_PREFS_NAME,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+            )
+        }
+
+        return runCatching { buildEncrypted() }.getOrElse {
+            // Self-heal corrupted Keystore/EncryptedSharedPreferences (e.g. ROM upgrade / lockscreen reset)
+            runCatching { context.deleteSharedPreferences(SECURE_PREFS_NAME) }
+            runCatching {
+                val ks = KeyStore.getInstance("AndroidKeyStore")
+                ks.load(null)
+                ks.deleteEntry(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
+            }
+            runCatching { buildEncrypted() }.getOrElse {
+                // Absolute last-resort in-memory fallback: NEVER persist secrets in plaintext on disk
+                InMemorySharedPreferences()
+            }
+        }
     }
 
     private val _settings = MutableStateFlow(readSnapshot())
@@ -86,12 +149,275 @@ class SecurePreferences(context: Context) {
         deviceAgentEnabled = plainPrefs.getBoolean(KEY_DEVICE_AGENT_ENABLED, false),
         deviceSecurityMode = plainPrefs.getString(KEY_DEVICE_SECURITY_MODE, "standard") ?: "standard",
         allowDirectAppLaunch = plainPrefs.getBoolean(KEY_ALLOW_DIRECT_APP_LAUNCH, true),
-        floatingOrbEnabled = plainPrefs.getBoolean(KEY_FLOATING_ORB_ENABLED, false)
+        floatingOrbEnabled = plainPrefs.getBoolean(KEY_FLOATING_ORB_ENABLED, false),
+        activeCustomThemeId = plainPrefs.getString(KEY_ACTIVE_CUSTOM_THEME_ID, "") ?: "",
+        safeModeActive = plainPrefs.getBoolean(KEY_SAFE_MODE_ACTIVE, false),
+        webSearchProvider = plainPrefs.getString(KEY_WEB_SEARCH_PROVIDER, "auto") ?: "auto",
+        webSearchEndpoint = plainPrefs.getString(KEY_WEB_SEARCH_ENDPOINT, "") ?: "",
+        hasWebSearchApiKey = getWebSearchApiKey().isNotBlank(),
+        maxAgentRounds = plainPrefs.getInt(KEY_MAX_AGENT_ROUNDS, 15).coerceIn(0, 50),
+        criticEnabled = plainPrefs.getBoolean(KEY_CRITIC_ENABLED, false),
+        backgroundTasksEnabled = plainPrefs.getBoolean(KEY_BACKGROUND_TASKS_ENABLED, true),
+        autoCompactContext = plainPrefs.getBoolean(KEY_AUTO_COMPACT_CONTEXT, true),
+        modelProfiles = readModelProfilesInternal(),
+        activeProfileId = plainPrefs.getString(KEY_ACTIVE_PROFILE_ID, "") ?: "",
+        lastBackupAt = plainPrefs.getLong(KEY_LAST_BACKUP_AT, 0L),
+        fontScalePreset = plainPrefs.getString(KEY_FONT_SCALE_PRESET, "standard") ?: "standard",
+        hapticFeedbackEnabled = plainPrefs.getBoolean(KEY_HAPTIC_FEEDBACK_ENABLED, true),
+        pinnedConversationIds = plainPrefs.getStringSet(KEY_PINNED_CONVERSATION_IDS, emptySet()).orEmpty().toSet(),
+        promptSnippets = readPromptSnippetsInternal(),
+        sttBaseUrl = plainPrefs.getString(KEY_STT_BASE_URL, "") ?: "",
+        sttModel = plainPrefs.getString(KEY_STT_MODEL, "") ?: "",
+        hasSttApiKey = getSttApiKey().isNotBlank(),
+        composerSeasonMode = plainPrefs.getString(KEY_COMPOSER_SEASON_MODE, "auto") ?: "auto"
     )
+
+    fun setComposerSeasonMode(mode: String) {
+        val clean = if (mode in setOf("auto", "spring", "summer", "autumn", "winter", "off")) mode else "auto"
+        plainPrefs.edit().putString(KEY_COMPOSER_SEASON_MODE, clean).apply()
+        _settings.value = readSnapshot()
+    }
+
+    fun getSttApiKey(): String = secretPrefs.getString(KEY_STT_API_KEY, "") ?: ""
+
+    fun saveSttSettings(
+        baseUrl: String,
+        model: String,
+        newApiKey: String?,
+        clearApiKey: Boolean
+    ) {
+        plainPrefs.edit()
+            .putString(KEY_STT_BASE_URL, baseUrl.trim().trimEnd('/'))
+            .putString(KEY_STT_MODEL, model.trim())
+            .apply()
+        if (clearApiKey) {
+            secretPrefs.edit().remove(KEY_STT_API_KEY).apply()
+        } else if (!newApiKey.isNullOrBlank()) {
+            secretPrefs.edit().putString(KEY_STT_API_KEY, newApiKey.trim()).apply()
+        }
+        _settings.value = readSnapshot()
+    }
+
+    private fun readPromptSnippetsInternal(): List<PromptSnippet> {
+        val raw = plainPrefs.getString(KEY_PROMPT_SNIPPETS_JSON, "").orEmpty()
+        if (raw.isBlank()) return DEFAULT_PROMPT_SNIPPETS
+        return runCatching {
+            profileJson.decodeFromString(ListSerializer(PromptSnippet.serializer()), raw)
+        }.getOrDefault(DEFAULT_PROMPT_SNIPPETS)
+    }
+
+    fun setFontScalePreset(preset: String) {
+        val clean = if (preset in setOf("compact", "standard", "large")) preset else "standard"
+        plainPrefs.edit().putString(KEY_FONT_SCALE_PRESET, clean).apply()
+        _settings.value = readSnapshot()
+    }
+
+    fun setHapticFeedbackEnabled(enabled: Boolean) {
+        plainPrefs.edit().putBoolean(KEY_HAPTIC_FEEDBACK_ENABLED, enabled).apply()
+        _settings.value = readSnapshot()
+    }
+
+    fun togglePinConversation(conversationId: String): Boolean {
+        val clean = conversationId.trim()
+        if (clean.isEmpty()) return false
+        val current = plainPrefs.getStringSet(KEY_PINNED_CONVERSATION_IDS, emptySet()).orEmpty().toMutableSet()
+        val pinned = if (clean in current) {
+            current.remove(clean)
+            false
+        } else {
+            current.add(clean)
+            true
+        }
+        plainPrefs.edit().putStringSet(KEY_PINNED_CONVERSATION_IDS, current).apply()
+        _settings.value = readSnapshot()
+        return pinned
+    }
+
+    fun upsertPromptSnippet(title: String, content: String): PromptSnippet {
+        val cleanTitle = title.trim().ifEmpty { "快捷短语" }.take(24)
+        val cleanContent = content.trim().take(1000)
+        require(cleanContent.isNotEmpty()) { "短语内容不能为空。" }
+        val list = readPromptSnippetsInternal().toMutableList()
+        val item = PromptSnippet(
+            id = UUID.randomUUID().toString().take(10),
+            title = cleanTitle,
+            content = cleanContent
+        )
+        list.add(0, item)
+        val encoded = profileJson.encodeToString(ListSerializer(PromptSnippet.serializer()), list.take(24))
+        plainPrefs.edit().putString(KEY_PROMPT_SNIPPETS_JSON, encoded).apply()
+        _settings.value = readSnapshot()
+        return item
+    }
+
+    fun deletePromptSnippet(snippetId: String) {
+        val list = readPromptSnippetsInternal().filterNot { it.id == snippetId }
+        val encoded = profileJson.encodeToString(ListSerializer(PromptSnippet.serializer()), list)
+        plainPrefs.edit().putString(KEY_PROMPT_SNIPPETS_JSON, encoded).apply()
+        _settings.value = readSnapshot()
+    }
+
+    private fun readModelProfilesInternal(): List<ModelProfile> {
+        val raw = plainPrefs.getString(KEY_MODEL_PROFILES_JSON, "").orEmpty()
+        val parsed = if (raw.isNotBlank()) {
+            runCatching {
+                profileJson.decodeFromString(ListSerializer(ModelProfile.serializer()), raw)
+            }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+        val list = if (parsed.isEmpty()) {
+            val baseUrl = plainPrefs.getString(KEY_BASE_URL, "https://api.openai.com/v1") ?: "https://api.openai.com/v1"
+            val model = plainPrefs.getString(KEY_DEFAULT_MODEL, "") ?: ""
+            val emb = plainPrefs.getString(KEY_EMBEDDING_MODEL, "") ?: ""
+            if (model.isNotBlank() || getApiKey().isNotBlank()) {
+                listOf(
+                    ModelProfile(
+                        id = DEFAULT_PROFILE_ID,
+                        name = "默认配置",
+                        baseUrl = baseUrl,
+                        defaultModel = model,
+                        embeddingModel = emb,
+                        hasApiKey = getApiKey().isNotBlank()
+                    )
+                )
+            } else {
+                emptyList()
+            }
+        } else {
+            parsed
+        }
+        return list.map { p ->
+            val keyPresent = if (p.id == DEFAULT_PROFILE_ID) {
+                getProfileApiKey(p.id).isNotBlank() || getApiKey().isNotBlank()
+            } else {
+                getProfileApiKey(p.id).isNotBlank()
+            }
+            p.copy(hasApiKey = keyPresent)
+        }
+    }
+
+    private fun writeModelProfilesInternal(profiles: List<ModelProfile>, activeId: String) {
+        val sanitized = profiles.map { it.copy(hasApiKey = false) }
+        val encoded = profileJson.encodeToString(ListSerializer(ModelProfile.serializer()), sanitized)
+        plainPrefs.edit()
+            .putString(KEY_MODEL_PROFILES_JSON, encoded)
+            .putString(KEY_ACTIVE_PROFILE_ID, activeId)
+            .apply()
+    }
+
+    fun getProfileApiKey(profileId: String): String {
+        if (profileId.isBlank()) return ""
+        return secretPrefs.getString("$KEY_PROFILE_API_KEY_PREFIX$profileId", "") ?: ""
+    }
+
+    fun upsertModelProfile(
+        existingId: String?,
+        name: String,
+        baseUrl: String,
+        defaultModel: String,
+        embeddingModel: String = "",
+        newApiKey: String? = null,
+        clearApiKey: Boolean = false,
+        activate: Boolean = true
+    ): ModelProfile {
+        val cleanName = name.trim().ifEmpty { "自定义预设" }.take(40)
+        val cleanUrl = baseUrl.trim().trimEnd('/').ifEmpty { "https://api.openai.com/v1" }
+        val cleanModel = defaultModel.trim()
+        val cleanEmb = embeddingModel.trim()
+        val currentList = readModelProfilesInternal().toMutableList()
+        val targetId = existingId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString().take(12)
+
+        if (clearApiKey) {
+            secretPrefs.edit().remove("$KEY_PROFILE_API_KEY_PREFIX$targetId").apply()
+        } else if (!newApiKey.isNullOrBlank()) {
+            secretPrefs.edit().putString("$KEY_PROFILE_API_KEY_PREFIX$targetId", newApiKey.trim()).apply()
+        } else if (targetId == DEFAULT_PROFILE_ID && getProfileApiKey(targetId).isBlank() && getApiKey().isNotBlank()) {
+            secretPrefs.edit().putString("$KEY_PROFILE_API_KEY_PREFIX$targetId", getApiKey()).apply()
+        }
+
+        val item = ModelProfile(
+            id = targetId,
+            name = cleanName,
+            baseUrl = cleanUrl,
+            defaultModel = cleanModel,
+            embeddingModel = cleanEmb,
+            hasApiKey = getProfileApiKey(targetId).isNotBlank()
+        )
+        val idx = currentList.indexOfFirst { it.id == targetId }
+        if (idx >= 0) currentList[idx] = item else currentList.add(item)
+
+        val nextActiveId = if (activate) targetId else (plainPrefs.getString(KEY_ACTIVE_PROFILE_ID, "").orEmpty().ifEmpty { targetId })
+        writeModelProfilesInternal(currentList, nextActiveId)
+        if (activate) {
+            applyProfileToActiveSettings(item)
+        } else {
+            _settings.value = readSnapshot()
+        }
+        return item
+    }
+
+    fun activateModelProfile(profileId: String): Boolean {
+        val list = readModelProfilesInternal()
+        val target = list.firstOrNull { it.id == profileId } ?: return false
+        writeModelProfilesInternal(list, target.id)
+        applyProfileToActiveSettings(target)
+        return true
+    }
+
+    fun deleteModelProfile(profileId: String) {
+        val list = readModelProfilesInternal().filterNot { it.id == profileId }
+        secretPrefs.edit().remove("$KEY_PROFILE_API_KEY_PREFIX$profileId").apply()
+        val curActive = plainPrefs.getString(KEY_ACTIVE_PROFILE_ID, "").orEmpty()
+        val nextActive = if (curActive == profileId) list.firstOrNull()?.id.orEmpty() else curActive
+        writeModelProfilesInternal(list, nextActive)
+        val nextProfile = list.firstOrNull { it.id == nextActive }
+        if (nextProfile != null && curActive == profileId) {
+            applyProfileToActiveSettings(nextProfile)
+        } else {
+            _settings.value = readSnapshot()
+        }
+    }
+
+    fun quickSwitchDefaultModel(modelId: String) {
+        val clean = modelId.trim()
+        if (clean.isEmpty()) return
+        plainPrefs.edit().putString(KEY_DEFAULT_MODEL, clean).apply()
+        val activeId = plainPrefs.getString(KEY_ACTIVE_PROFILE_ID, "").orEmpty()
+        if (activeId.isNotBlank()) {
+            val list = readModelProfilesInternal().map {
+                if (it.id == activeId) it.copy(defaultModel = clean) else it
+            }
+            writeModelProfilesInternal(list, activeId)
+        }
+        _settings.value = readSnapshot()
+    }
+
+    fun recordLastBackupNow() {
+        plainPrefs.edit().putLong(KEY_LAST_BACKUP_AT, System.currentTimeMillis()).apply()
+        _settings.value = readSnapshot()
+    }
+
+    private fun applyProfileToActiveSettings(profile: ModelProfile) {
+        plainPrefs.edit()
+            .putString(KEY_BASE_URL, profile.baseUrl)
+            .putString(KEY_DEFAULT_MODEL, profile.defaultModel)
+            .putString(KEY_EMBEDDING_MODEL, profile.embeddingModel)
+            .apply()
+        val key = getProfileApiKey(profile.id)
+        if (key.isNotBlank()) {
+            secretPrefs.edit().putString(KEY_API_KEY, key).apply()
+        } else if (profile.id != DEFAULT_PROFILE_ID) {
+            secretPrefs.edit().remove(KEY_API_KEY).apply()
+        }
+        _settings.value = readSnapshot()
+    }
 
     fun getApiKey(): String = secretPrefs.getString(KEY_API_KEY, "") ?: ""
 
     fun getMusicApiKey(): String = secretPrefs.getString(KEY_MUSIC_API_KEY, "") ?: ""
+
+    fun getWebSearchApiKey(): String = secretPrefs.getString(KEY_WEB_SEARCH_API_KEY, "") ?: ""
 
     fun saveModelSettings(
         baseUrl: String,
@@ -190,6 +516,150 @@ class SecurePreferences(context: Context) {
         _settings.value = readSnapshot()
     }
 
+    fun getLastActivePersonaId(): String =
+        plainPrefs.getString(KEY_LAST_ACTIVE_PERSONA_ID, "") ?: ""
+
+    fun setLastActivePersonaId(personaId: String) {
+        if (personaId.isBlank()) return
+        plainPrefs.edit().putString(KEY_LAST_ACTIVE_PERSONA_ID, personaId.trim()).apply()
+    }
+
+    fun hasSeededStarterSkills(): Boolean =
+        plainPrefs.getBoolean(KEY_STARTER_SKILLS_SEEDED, false)
+
+    fun markStarterSkillsSeeded() {
+        plainPrefs.edit().putBoolean(KEY_STARTER_SKILLS_SEEDED, true).apply()
+    }
+
+    fun saveMcpSecret(serverId: String, newSecret: String?, clearSecret: Boolean = false) {
+        val key = "$KEY_MCP_SECRET_PREFIX$serverId"
+        if (clearSecret) {
+            secretPrefs.edit().remove(key).apply()
+        } else if (!newSecret.isNullOrBlank()) {
+            secretPrefs.edit().putString(key, newSecret.trim()).apply()
+        }
+    }
+
+    fun getMcpSecret(serverId: String): String {
+        if (serverId.isBlank()) return ""
+        return secretPrefs.getString("$KEY_MCP_SECRET_PREFIX$serverId", "") ?: ""
+    }
+
+    fun hasMcpSecret(serverId: String): Boolean = getMcpSecret(serverId).isNotBlank()
+
+    fun deleteMcpSecret(serverId: String) {
+        if (serverId.isBlank()) return
+        secretPrefs.edit().remove("$KEY_MCP_SECRET_PREFIX$serverId").apply()
+    }
+
+    fun setActiveCustomThemeId(themeId: String) {
+        plainPrefs.edit().putString(KEY_ACTIVE_CUSTOM_THEME_ID, themeId.trim()).apply()
+        _settings.value = readSnapshot()
+    }
+
+    fun hasSeededStarterMiniApps(): Boolean =
+        plainPrefs.getBoolean(KEY_STARTER_MINI_APPS_SEEDED, false)
+
+    fun markStarterMiniAppsSeeded() {
+        plainPrefs.edit().putBoolean(KEY_STARTER_MINI_APPS_SEEDED, true).apply()
+    }
+
+    fun getSystemGuideVersion(): Int =
+        plainPrefs.getInt(KEY_SYSTEM_GUIDE_VERSION, 0)
+
+    fun setSystemGuideVersion(version: Int) {
+        plainPrefs.edit().putInt(KEY_SYSTEM_GUIDE_VERSION, version).apply()
+    }
+
+    fun saveVaultSecret(name: String, secretValue: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        if (secretValue.isBlank()) {
+            secretPrefs.edit().remove("$KEY_VAULT_SECRET_PREFIX$clean").apply()
+        } else {
+            secretPrefs.edit().putString("$KEY_VAULT_SECRET_PREFIX$clean", secretValue.trim()).apply()
+        }
+    }
+
+    fun getVaultSecret(name: String): String {
+        val clean = name.trim()
+        if (clean.isEmpty()) return ""
+        return secretPrefs.getString("$KEY_VAULT_SECRET_PREFIX$clean", "") ?: ""
+    }
+
+    fun hasVaultSecret(name: String): Boolean = getVaultSecret(name).isNotBlank()
+
+    fun deleteVaultSecret(name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        secretPrefs.edit().remove("$KEY_VAULT_SECRET_PREFIX$clean").apply()
+    }
+
+    fun onAppLaunchStarted() {
+        val pending = plainPrefs.getInt(KEY_PENDING_LAUNCH_CRASHES, 0)
+        if (pending >= 2) {
+            plainPrefs.edit()
+                .putBoolean(KEY_SAFE_MODE_ACTIVE, true)
+                .putInt(KEY_PENDING_LAUNCH_CRASHES, 0)
+                .commit()
+        } else {
+            plainPrefs.edit()
+                .putInt(KEY_PENDING_LAUNCH_CRASHES, pending + 1)
+                .commit()
+        }
+        _settings.value = readSnapshot()
+    }
+
+    fun markAppLaunchHealthy() {
+        if (plainPrefs.getInt(KEY_PENDING_LAUNCH_CRASHES, 0) != 0) {
+            plainPrefs.edit().putInt(KEY_PENDING_LAUNCH_CRASHES, 0).apply()
+        }
+    }
+
+    fun exitSafeMode() {
+        plainPrefs.edit()
+            .putBoolean(KEY_SAFE_MODE_ACTIVE, false)
+            .putInt(KEY_PENDING_LAUNCH_CRASHES, 0)
+            .apply()
+        _settings.value = readSnapshot()
+    }
+
+    fun saveWebSearchSettings(
+        provider: String,
+        endpoint: String,
+        newApiKey: String?,
+        clearApiKey: Boolean
+    ) {
+        val cleanProvider = provider.trim().lowercase().takeIf {
+            it in setOf("auto", "tavily", "brave", "bocha", "searxng", "disabled")
+        } ?: "auto"
+        plainPrefs.edit()
+            .putString(KEY_WEB_SEARCH_PROVIDER, cleanProvider)
+            .putString(KEY_WEB_SEARCH_ENDPOINT, endpoint.trim().trimEnd('/'))
+            .apply()
+        if (clearApiKey) {
+            secretPrefs.edit().remove(KEY_WEB_SEARCH_API_KEY).apply()
+        } else if (!newApiKey.isNullOrBlank()) {
+            secretPrefs.edit().putString(KEY_WEB_SEARCH_API_KEY, newApiKey.trim()).apply()
+        }
+        _settings.value = readSnapshot()
+    }
+
+    fun setAgentTuningSettings(
+        maxAgentRounds: Int? = null,
+        criticEnabled: Boolean? = null,
+        backgroundTasksEnabled: Boolean? = null,
+        autoCompactContext: Boolean? = null
+    ) {
+        val editor = plainPrefs.edit()
+        if (maxAgentRounds != null) editor.putInt(KEY_MAX_AGENT_ROUNDS, maxAgentRounds.coerceIn(0, 50))
+        if (criticEnabled != null) editor.putBoolean(KEY_CRITIC_ENABLED, criticEnabled)
+        if (backgroundTasksEnabled != null) editor.putBoolean(KEY_BACKGROUND_TASKS_ENABLED, backgroundTasksEnabled)
+        if (autoCompactContext != null) editor.putBoolean(KEY_AUTO_COMPACT_CONTEXT, autoCompactContext)
+        editor.apply()
+        _settings.value = readSnapshot()
+    }
+
     companion object {
         private const val KEY_BASE_URL = "base_url"
         private const val KEY_DEFAULT_MODEL = "default_model"
@@ -210,5 +680,92 @@ class SecurePreferences(context: Context) {
         private const val KEY_DEVICE_SECURITY_MODE = "device_security_mode"
         private const val KEY_ALLOW_DIRECT_APP_LAUNCH = "allow_direct_app_launch"
         private const val KEY_FLOATING_ORB_ENABLED = "floating_orb_enabled"
+        private const val SECURE_PREFS_NAME = "qiyi_secure_keys"
+        private const val KEY_LAST_ACTIVE_PERSONA_ID = "last_active_persona_id"
+        private const val KEY_STARTER_SKILLS_SEEDED = "starter_skills_seeded"
+        private const val KEY_MCP_SECRET_PREFIX = "mcp_secret_"
+        private const val KEY_ACTIVE_CUSTOM_THEME_ID = "active_custom_theme_id"
+        private const val KEY_STARTER_MINI_APPS_SEEDED = "starter_mini_apps_seeded"
+        private const val KEY_VAULT_SECRET_PREFIX = "vault_secret_"
+        private const val KEY_PENDING_LAUNCH_CRASHES = "pending_launch_crashes"
+        private const val KEY_SAFE_MODE_ACTIVE = "safe_mode_active"
+        private const val KEY_WEB_SEARCH_PROVIDER = "web_search_provider"
+        private const val KEY_WEB_SEARCH_ENDPOINT = "web_search_endpoint"
+        private const val KEY_WEB_SEARCH_API_KEY = "web_search_api_key"
+        private const val KEY_MAX_AGENT_ROUNDS = "max_agent_rounds"
+        private const val KEY_CRITIC_ENABLED = "critic_enabled"
+        private const val KEY_BACKGROUND_TASKS_ENABLED = "background_tasks_enabled"
+        private const val KEY_AUTO_COMPACT_CONTEXT = "auto_compact_context"
+        private const val KEY_SYSTEM_GUIDE_VERSION = "system_guide_version"
+        private const val KEY_MODEL_PROFILES_JSON = "model_profiles_json"
+        private const val KEY_ACTIVE_PROFILE_ID = "active_profile_id"
+        private const val KEY_PROFILE_API_KEY_PREFIX = "profile_api_key_"
+        private const val KEY_LAST_BACKUP_AT = "last_backup_at"
+        private const val KEY_FONT_SCALE_PRESET = "font_scale_preset"
+        private const val KEY_HAPTIC_FEEDBACK_ENABLED = "haptic_feedback_enabled"
+        private const val KEY_PINNED_CONVERSATION_IDS = "pinned_conversation_ids"
+        private const val KEY_PROMPT_SNIPPETS_JSON = "prompt_snippets_json"
+        private const val KEY_STT_BASE_URL = "stt_base_url"
+        private const val KEY_STT_MODEL = "stt_model"
+        private const val KEY_STT_API_KEY = "stt_api_key"
+        private const val KEY_COMPOSER_SEASON_MODE = "composer_season_mode"
+        const val DEFAULT_PROFILE_ID = "default"
+        private val profileJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+        val DEFAULT_PROMPT_SNIPPETS = listOf(
+            PromptSnippet("snip_summary", "提炼3条要点", "请用 3 条简洁要点总结上面的核心结论与下一步行动："),
+            PromptSnippet("snip_polish", "润色职场回复", "请帮我将下面这段话润色为得体、简洁、有礼貌的职场沟通表达：\n"),
+            PromptSnippet("snip_debug", "逐行排错分析", "请帮我逐行分析下面这段代码的逻辑，指出潜在 Bug 并给出修复方案：\n"),
+            PromptSnippet("snip_compare", "生成对比表格", "请将以下选项的核心优缺点、适用场景与推荐结论整理成清晰的对比表格：\n")
+        )
+    }
+}
+
+/**
+ * Pure in-memory SharedPreferences fallback used only if Android Keystore is permanently unavailable.
+ * Guarantees zero crash on cold start and zero plaintext key persistence on disk.
+ */
+private class InMemorySharedPreferences : SharedPreferences {
+    private val map = ConcurrentHashMap<String, Any?>()
+
+    override fun getAll(): MutableMap<String, *> = HashMap(map)
+    override fun getString(key: String?, defValue: String?): String? = (map[key] as? String) ?: defValue
+    @Suppress("UNCHECKED_CAST")
+    override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+        (map[key] as? Set<String>)?.toMutableSet() ?: defValues
+    override fun getInt(key: String?, defValue: Int): Int = (map[key] as? Int) ?: defValue
+    override fun getLong(key: String?, defValue: Long): Long = (map[key] as? Long) ?: defValue
+    override fun getFloat(key: String?, defValue: Float): Float = (map[key] as? Float) ?: defValue
+    override fun getBoolean(key: String?, defValue: Boolean): Boolean = (map[key] as? Boolean) ?: defValue
+    override fun contains(key: String?): Boolean = key != null && map.containsKey(key)
+    override fun edit(): SharedPreferences.Editor = InMemoryEditor(map)
+    override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+    override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+
+    private class InMemoryEditor(private val target: ConcurrentHashMap<String, Any?>) : SharedPreferences.Editor {
+        private val pending = HashMap<String, Any?>()
+        private var clearAll = false
+
+        override fun putString(key: String?, value: String?) = apply { if (key != null) pending[key] = value }
+        override fun putStringSet(key: String?, values: MutableSet<String>?) = apply {
+            if (key != null) pending[key] = values?.toSet()
+        }
+        override fun putInt(key: String?, value: Int) = apply { if (key != null) pending[key] = value }
+        override fun putLong(key: String?, value: Long) = apply { if (key != null) pending[key] = value }
+        override fun putFloat(key: String?, value: Float) = apply { if (key != null) pending[key] = value }
+        override fun putBoolean(key: String?, value: Boolean) = apply { if (key != null) pending[key] = value }
+        override fun remove(key: String?) = apply { if (key != null) pending[key] = null }
+        override fun clear() = apply { clearAll = true }
+        override fun commit(): Boolean {
+            apply()
+            return true
+        }
+        override fun apply() {
+            if (clearAll) target.clear()
+            for ((k, v) in pending) {
+                if (v == null) target.remove(k) else target[k] = v
+            }
+            pending.clear()
+        }
     }
 }

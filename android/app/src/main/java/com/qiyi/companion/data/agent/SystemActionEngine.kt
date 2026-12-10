@@ -9,6 +9,8 @@ import android.net.Uri
 import android.os.BatteryManager
 import android.provider.AlarmClock
 import android.provider.CalendarContract
+import android.provider.Settings
+import com.qiyi.companion.QiYiApplication
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
@@ -21,7 +23,12 @@ import java.time.format.DateTimeFormatter
  * - Calendar event prefill (CalendarContract ACTION_INSERT, zero calendar read permission needed)
  * - Message draft prefill (SMS ACTION_SENDTO or Android Share sheet — never auto-sends!)
  */
-class SystemActionEngine(private val appContext: Context) {
+class SystemActionEngine(
+    private val appContext: Context,
+    private val canLaunchActivity: () -> Boolean = {
+        QiYiApplication.isForeground || Settings.canDrawOverlays(appContext)
+    }
+) {
 
     fun getDeviceStatus(): String {
         val bm = appContext.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
@@ -74,7 +81,9 @@ class SystemActionEngine(private val appContext: Context) {
                     putExtra(AlarmClock.EXTRA_SKIP_UI, false)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                appContext.startActivity(intent)
+                runSafeActivityLaunch(canLaunchActivity()) {
+                    appContext.startActivity(intent)
+                }
                 "已为你拉起系统计时器：${secs} 秒（标签：$cleanLabel）。"
             }
             "alarm" -> {
@@ -87,7 +96,9 @@ class SystemActionEngine(private val appContext: Context) {
                     putExtra(AlarmClock.EXTRA_SKIP_UI, false)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                appContext.startActivity(intent)
+                runSafeActivityLaunch(canLaunchActivity()) {
+                    appContext.startActivity(intent)
+                }
                 val timeStr = String.format("%02d:%02d", h, m)
                 "已为你拉起系统闹钟确认页：$timeStr（标签：$cleanLabel）。"
             }
@@ -119,7 +130,9 @@ class SystemActionEngine(private val appContext: Context) {
             if (description.isNotBlank()) putExtra(CalendarContract.Events.DESCRIPTION, description.trim())
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        appContext.startActivity(intent)
+        runSafeActivityLaunch(canLaunchActivity()) {
+            appContext.startActivity(intent)
+        }
         return "已为你预填系统日历日程「$cleanTitle」（$startIso），请在系统日历界面确认保存。"
     }
 
@@ -139,7 +152,9 @@ class SystemActionEngine(private val appContext: Context) {
                     putExtra("sms_body", cleanText)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                appContext.startActivity(intent)
+                runSafeActivityLaunch(canLaunchActivity()) {
+                    appContext.startActivity(intent)
+                }
                 "已为你打开短信草稿页并填入内容（收件人：${recipient.ifBlank { "待选" }}），请核对后手动点击发送。"
             }
             "share" -> {
@@ -150,7 +165,9 @@ class SystemActionEngine(private val appContext: Context) {
                 val chooser = Intent.createChooser(sendIntent, "选择应用发送消息草稿").apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                appContext.startActivity(chooser)
+                runSafeActivityLaunch(canLaunchActivity()) {
+                    appContext.startActivity(chooser)
+                }
                 "已为你拉起系统分享面板并填入草稿（可选择微信/QQ/短信好友），请亲自确认发送。"
             }
             else -> throw IllegalArgumentException("channel 仅支持 sms 或 share。")

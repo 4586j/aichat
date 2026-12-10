@@ -2,9 +2,16 @@ package com.qiyi.companion.data.chat
 
 import android.content.Context
 import com.qiyi.companion.data.QiYiRepository
+import com.qiyi.companion.data.agent.AgentPlanStore
 import com.qiyi.companion.data.agent.ApprovalBroker
 import com.qiyi.companion.data.agent.ApprovalTicket
+import com.qiyi.companion.data.agent.IntentCritic
+import com.qiyi.companion.data.agent.UserQuestionAnswer
+import com.qiyi.companion.data.agent.UserQuestionBroker
+import com.qiyi.companion.data.agent.UserQuestionTicket
 import com.qiyi.companion.data.media.StickerCatalog
+import com.qiyi.companion.data.network.AgentPlanState
+import com.qiyi.companion.data.network.ChatPromptMessage
 import com.qiyi.companion.data.network.ModelServiceException
 import com.qiyi.companion.data.network.StreamChunk
 import com.qiyi.companion.data.usage.UsageAnalytics
@@ -40,6 +47,8 @@ class ChatGenerationManager(
     private val activeJobs = ConcurrentHashMap<String, Job>()
     val approvalBroker = ApprovalBroker()
     val pendingApprovals: StateFlow<Map<String, ApprovalTicket>> = approvalBroker.pendingTickets
+    val questionBroker = UserQuestionBroker()
+    val pendingQuestions: StateFlow<Map<String, UserQuestionTicket>> = questionBroker.pendingTickets
 
     private val _streamingByConversation = MutableStateFlow<Map<String, StreamingState>>(emptyMap())
     val streamingByConversation: StateFlow<Map<String, StreamingState>> = _streamingByConversation.asStateFlow()
@@ -50,8 +59,12 @@ class ChatGenerationManager(
     private val _quotaCheckpoints = MutableSharedFlow<QuotaCheckpointState>(extraBufferCapacity = 8)
     val quotaCheckpoints: SharedFlow<QuotaCheckpointState> = _quotaCheckpoints.asSharedFlow()
 
-    fun resolveApproval(ticketId: String, approved: Boolean): Boolean {
-        return approvalBroker.resolve(ticketId, approved)
+    fun resolveApproval(ticketId: String, approved: Boolean, trustSession: Boolean = false): Boolean {
+        return approvalBroker.resolve(ticketId, approved, trustSession)
+    }
+
+    fun answerQuestion(ticketId: String, answer: UserQuestionAnswer): Boolean {
+        return questionBroker.answer(ticketId, answer)
     }
 
     fun isGenerating(conversationId: String?): Boolean {
@@ -62,6 +75,7 @@ class ChatGenerationManager(
     fun stopGeneration(conversationId: String?) {
         if (conversationId.isNullOrBlank()) return
         approvalBroker.cancelConversation(conversationId)
+        questionBroker.cancelConversation(conversationId)
         activeJobs[conversationId]?.cancel()
     }
 
@@ -70,7 +84,8 @@ class ChatGenerationManager(
         responderIds: List<String>,
         latestQuery: String,
         isGroupChat: Boolean,
-        latestImageDataUris: List<String> = emptyList()
+        latestImageDataUris: List<String> = emptyList(),
+        turnMusicNote: String = ""
     ): Boolean {
         if (responderIds.isEmpty()) return false
         if (isGenerating(convId)) return false
@@ -79,18 +94,10 @@ class ChatGenerationManager(
             try {
                 for ((index, pid) in responderIds.withIndex()) {
                     val persona = repository.getPersona(pid) ?: continue
-                    val promptContext = repository.buildPromptContext(
-                        persona = persona,
-                        conversationId = convId,
-                        latestQuery = latestQuery,
-                        isGroupChat = isGroupChat,
-                        latestImageDataUris = latestImageDataUris
-                    )
-                    val promptMessages = promptContext.messages
-
                     val contentBuilder = StringBuilder()
                     val reasoningBuilder = StringBuilder()
                     val toolSteps = mutableListOf<String>()
+                    var latestPlan = AgentPlanState()
                     val startedAt = System.currentTimeMillis()
                     var promptTok = 0
                     var cachedTok = 0
@@ -112,9 +119,38 @@ class ChatGenerationManager(
                     )
                     syncForegroundNotification(persona.name)
 
+                    if (index == 0) {
+                        val autoCompacted = repository.autoCompactIfNeeded(
+                            conversationId = convId,
+                            persona = persona,
+                            onCompactingStart = {
+                                updateStreamContent(
+                                    convId,
+                                    toolTrace = "自动整理早期上下文中…"
+                                )
+                            }
+                        )
+                        if (autoCompacted != null) {
+                            val modeLabel = if (autoCompacted.usedAi) "AI 交接摘要" else "本地快速摘要"
+                            val stepLine = "自动压缩上下文（$modeLabel）：已折叠较早 ${autoCompacted.foldedCount} 条对话，保留近 ${autoCompacted.keptCount} 条原文（约省 ${autoCompacted.savedTokensEstimate} tokens）"
+                            toolSteps.add(stepLine)
+                            updateStreamContent(convId, toolTrace = toolSteps.joinToString("\n"))
+                        }
+                    }
+
+                    val promptContext = repository.buildPromptContext(
+                        persona = persona,
+                        conversationId = convId,
+                        latestQuery = latestQuery,
+                        isGroupChat = isGroupChat,
+                        latestImageDataUris = latestImageDataUris,
+                        turnMusicNote = turnMusicNote
+                    )
+                    val promptMessages = promptContext.messages
+
                     try {
                         val settingsNow = repository.settings.value
-                        val useTools = settingsNow.toolsEnabled && latestImageDataUris.isEmpty()
+                        val useTools = settingsNow.toolsEnabled
                         repository.streamReply(
                             persona = persona,
                             promptMessages = promptMessages,
@@ -127,6 +163,18 @@ class ChatGenerationManager(
                                 } else {
                                     syncForegroundNotification(persona.name)
                                 }
+                            },
+                            userQuestionBroker = questionBroker,
+                            onWaitingQuestion = { q ->
+                                if (q != null) {
+                                    syncForegroundNotification("等待选择：${q.question}")
+                                } else {
+                                    syncForegroundNotification(persona.name)
+                                }
+                            },
+                            onPlanUpdate = { nextPlan ->
+                                latestPlan = nextPlan
+                                updateStreamPlan(convId, nextPlan)
                             }
                         ).collect { chunk ->
                             when (chunk) {
@@ -140,8 +188,18 @@ class ChatGenerationManager(
                                 }
                                 is StreamChunk.ToolStep -> {
                                     toolSteps.add(chunk.summary)
-                                    reasoningBuilder.append("\n[工具] ").append(chunk.summary)
-                                    updateStreamContent(convId, reasoning = reasoningBuilder.toString())
+                                    if (reasoningBuilder.isNotEmpty() && !reasoningBuilder.endsWith("\n")) {
+                                        reasoningBuilder.append("\n\n")
+                                    }
+                                    updateStreamContent(
+                                        convId,
+                                        reasoning = reasoningBuilder.toString(),
+                                        toolTrace = toolSteps.joinToString("\n")
+                                    )
+                                }
+                                is StreamChunk.PlanUpdate -> {
+                                    latestPlan = chunk.plan
+                                    updateStreamPlan(convId, chunk.plan)
                                 }
                                 is StreamChunk.Usage -> {
                                     usageFromProvider = true
@@ -155,8 +213,45 @@ class ChatGenerationManager(
                             }
                         }
 
+                        var finalContent = contentBuilder.toString().trim()
+                        if (settingsNow.criticEnabled && !isGroupChat && finalContent.isNotBlank() && (toolSteps.isNotEmpty() || finalContent.length > 260)) {
+                            val verdict = repository.runIntentCriticCheck(
+                                persona = persona,
+                                userQuery = latestQuery,
+                                draftAnswer = finalContent,
+                                toolSteps = toolSteps
+                            )
+                            if (!verdict.passed) {
+                                reasoningBuilder.append("\n\n[自检] 发现偏差：").append(verdict.issues).append("\n")
+                                updateStreamContent(convId, reasoning = reasoningBuilder.toString())
+                                val refined = StringBuilder()
+                                val refineMsgs = promptMessages + listOf(
+                                    ChatPromptMessage("assistant", finalContent),
+                                    ChatPromptMessage(
+                                        "user",
+                                        "质量自检发现以下问题：${verdict.issues}\n请按此修正建议直接重新输出完整、准确的最终中文回答：${verdict.fixHint}"
+                                    )
+                                )
+                                updateStreamContent(convId, content = "")
+                                repository.streamPlainFix(persona, refineMsgs).collect { chunk ->
+                                    if (chunk is StreamChunk.ContentDelta) {
+                                        refined.append(chunk.text)
+                                        updateStreamContent(convId, content = refined.toString())
+                                    } else if (chunk is StreamChunk.Usage) {
+                                        promptTok += chunk.promptTokens
+                                        completionTok += chunk.completionTokens
+                                        totalTok += chunk.totalTokens
+                                    }
+                                }
+                                val refinedStr = refined.toString().trim()
+                                if (refinedStr.isNotEmpty()) {
+                                    finalContent = refinedStr
+                                } else {
+                                    updateStreamContent(convId, content = finalContent)
+                                }
+                            }
+                        }
                         val elapsedMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
-                        val finalContent = contentBuilder.toString().trim()
                         val finalReasoning = reasoningBuilder.toString().trim()
                         if (finalContent.isNotEmpty() || finalReasoning.isNotEmpty()) {
                             val matchedSticker = if (repository.settings.value.stickerEnabled) {
@@ -164,7 +259,7 @@ class ChatGenerationManager(
                             } else {
                                 ""
                             }
-                            repository.saveAssistantMessage(
+                            val savedMsgId = repository.saveAssistantMessage(
                                 conversationId = convId,
                                 content = finalContent.ifEmpty { "（模型未返回正文）" },
                                 reasoning = finalReasoning,
@@ -174,6 +269,12 @@ class ChatGenerationManager(
                                 citationsJson = promptContext.citationsJson,
                                 toolTrace = toolSteps.joinToString("\n")
                             )
+                            if (latestPlan.steps.isNotEmpty()) {
+                                repository.saveMessagePlan(
+                                    savedMsgId,
+                                    AgentPlanStore.finalizeCompletedPlan(latestPlan)
+                                )
+                            }
                             val estPrompt = if (usageFromProvider && promptTok > 0) promptTok
                             else promptMessages.sumOf { UsageAnalytics.estimateTextTokens(it.content) + 4 }.coerceAtLeast(1)
                             val estReasoning = if (usageFromProvider && reasoningTok > 0) reasoningTok
@@ -203,7 +304,8 @@ class ChatGenerationManager(
                                 content = "$partialContent\n\n（已手动停止生成）",
                                 reasoning = partialReasoning,
                                 senderPersonaId = persona.id,
-                                senderName = persona.name
+                                senderName = persona.name,
+                                toolTrace = toolSteps.joinToString("\n")
                             )
                         }
                         _notices.tryEmit("已停止生成。")
@@ -216,7 +318,8 @@ class ChatGenerationManager(
                                 content = "$partialContent\n\n（连接中断，已保留已生成内容）",
                                 reasoning = reasoningBuilder.toString().trim(),
                                 senderPersonaId = persona.id,
-                                senderName = persona.name
+                                senderName = persona.name,
+                                toolTrace = toolSteps.joinToString("\n")
                             )
                         }
                         if (err.isQuotaLimit) {
@@ -244,7 +347,8 @@ class ChatGenerationManager(
                                 content = "$partialContent\n\n（网络异常，已保留已生成内容）",
                                 reasoning = reasoningBuilder.toString().trim(),
                                 senderPersonaId = persona.id,
-                                senderName = persona.name
+                                senderName = persona.name,
+                                toolTrace = toolSteps.joinToString("\n")
                             )
                         }
                         _notices.tryEmit(err.message ?: "生成回复失败，请检查网络或模型配置。")
@@ -253,6 +357,7 @@ class ChatGenerationManager(
                 }
             } finally {
                 approvalBroker.cancelConversation(convId)
+                questionBroker.cancelConversation(convId)
                 activeJobs.remove(convId)
                 _streamingByConversation.update { it - convId }
                 syncForegroundNotification("")
@@ -266,13 +371,26 @@ class ChatGenerationManager(
         _streamingByConversation.update { it + (convId to state) }
     }
 
-    private fun updateStreamContent(convId: String, content: String? = null, reasoning: String? = null) {
+    private fun updateStreamContent(
+        convId: String,
+        content: String? = null,
+        reasoning: String? = null,
+        toolTrace: String? = null
+    ) {
         _streamingByConversation.update { map ->
             val prev = map[convId] ?: return@update map
             map + (convId to prev.copy(
                 content = content ?: prev.content,
-                reasoning = reasoning ?: prev.reasoning
+                reasoning = reasoning ?: prev.reasoning,
+                toolTrace = toolTrace ?: prev.toolTrace
             ))
+        }
+    }
+
+    private fun updateStreamPlan(convId: String, plan: AgentPlanState) {
+        _streamingByConversation.update { map ->
+            val prev = map[convId] ?: return@update map
+            map + (convId to prev.copy(plan = plan))
         }
     }
 

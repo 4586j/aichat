@@ -45,13 +45,17 @@
   - **严禁将 API Key 等机密凭据明文持久化存储在 SQLite 数据库中**。API Key 仅能保存在受操作系统权限控制的独立本地文件（如 `data/model-key.local`）或作为内存临时凭据。
 
 ### 3. 检索与知识库架构 (Retrieval & Knowledge Base)
-- **选型**：轻量级内嵌 BM25 分词索引 + 启发式语义分块 + 向量嵌入 (Vector Embeddings) 扩展接口。
+- **选型**：SQLite FTS5 全文索引 + 启发式语义分块 + RRF (Reciprocal Rank Fusion) 混合向量检索 ([`lib/knowledge.mjs`](file:///e:/tools/wangshen/ai-companion/lib/knowledge.mjs))。
 - **检索设计**：
   - **两段式精细检索**：第一阶段进行标题与结构化分块过滤；第二阶段进行重叠滑动窗口全文检索。
-  - **向量库演进约束**：向量化支持必须设计为可插拔式混合召回（RRF - Reciprocal Rank Fusion），当未配置外部向量服务或本地模型时，系统必须平滑降级为高效的本地内嵌分词索引，确保离线全功能可用。
+  - **向量库演进约束**：向量化支持必须设计为可插拔式混合召回（RRF），当未配置外部向量服务或本地模型时，系统必须平滑降级为高效的本地内嵌 FTS5/分词索引，确保离线全功能可用。
 
-### 4. ReAct 多轮推理循环引擎 (Agent Loop Engine)
-- **选型**：自研轻量级可解释 ReAct (Reasoning + Action) 循环引擎 ([`lib/agent-loop.mjs`](file:///e:/tools/wangshen/ai-companion/lib/agent-loop.mjs))。
+### 4. ReAct 多轮推理循环、回合管线与审核闭环
+- **核心模块**：
+  - **ReAct 多轮循环引擎** ([`lib/agent-loop.mjs`](file:///e:/tools/wangshen/ai-companion/lib/agent-loop.mjs))：自研轻量级可解释 ReAct (Reasoning + Action) 引擎。
+  - **独立意图审核器 (Intent Critic)** ([`lib/intent-critic.mjs`](file:///e:/tools/wangshen/ai-companion/lib/intent-critic.mjs))：对模型回答进行意图对齐、确定性工具核查与事实一致性审核，必要时触发打回重修。
+  - **统一对话回合管线** ([`lib/turn-pipeline.mjs`](file:///e:/tools/wangshen/ai-companion/lib/turn-pipeline.mjs))：负责上下文构建、提示词组装、AgentLoop 编排与 `/api/traces` 指标记录。
+  - **模型客户端适配** ([`lib/model.mjs`](file:///e:/tools/wangshen/ai-companion/lib/model.mjs))：OpenAI 兼容协议适配，支持首包前退避重试与多模型路由。
 - **关键参数与约束**：
   - **动态可调轮数 (0～100 轮)**：默认 20 轮。当用户配置为 `0` 时，系统自动旁路跳过工具调用逻辑，直接单轮回复。
   - **5 次连续调用熔断 (5-Time Duplicate Breaker)**：通过规范化 JSON 序列化工具入参哈希指纹，连续 5 次发起相同调用的死循环将被立即熔断，强制模型根据已有观测结果收敛输出。
@@ -62,16 +66,20 @@
 - **选型**：密码学凭据驱动的指令安全拦截系统 ([`lib/instruction-inspector.mjs`](file:///e:/tools/wangshen/ai-companion/lib/instruction-inspector.mjs))。
 - **安全等级**：支持 `'strict'`、`'standard'`（默认）、`'loose'` 三档。
 - **审批 Ticket 机制**：
-  - 安全工具（如 `calculator`、`knowledge_deep_search`、`get_system_time`）评级为 `safe` 直接放行。
+  - 安全工具（如 `calculator`、`data_stats`、`date_calculator`、`knowledge_deep_search`、`get_system_time`）评级为 `safe` 直接放行。
   - 高危破坏性工具（如执行命令、写文件、删库删表、发信）评级为 `sensitive` 或 `critical`，自动拦截并签发凭据。
   - Ticket 具备 **64 位密码级随机 Token**、**10 分钟 TTL 过期时效**，且必须通过 `consume()` 实现**防重放（Anti-Replay）一次性原子消费**。
 
 ### 6. Skill 注册中心与 MCP (Model Context Protocol) 体系
 - **选型**：统一工具注册中心 ([`lib/tool-registry.mjs`](file:///e:/tools/wangshen/ai-companion/lib/tool-registry.mjs)) + Stdio JSON-RPC 2.0 MCP 客户端 ([`lib/mcp-manager.mjs`](file:///e:/tools/wangshen/ai-companion/lib/mcp-manager.mjs))。
-- **内置 Skill 安全原则**：
-  - `calculator`：必须使用词法白名单 + 严格沙箱解析器 [`safeEvaluateMath`](file:///e:/tools/wangshen/ai-companion/lib/tool-registry.mjs#L1-L20)，严禁直接使用裸 `eval()` 或未受限的 `Function()`，阻断沙箱逃逸与原型链污染。
+- **内置 Skill 清单与安全原则**：
+  - `calculator`：采用词法白名单 + 严格沙箱解析器 [`safeEvaluateMath`](file:///e:/tools/wangshen/ai-companion/lib/tool-registry.mjs#L100-L134)，带 IEEE-754 浮点精度规范化，严禁使用裸 `eval()` 或未受限 `Function()`，阻断代码注入与原型链污染。
+  - `data_stats`：纯原生确定性批量数据描述性统计（计数、求和、均值、中位数、极值、极差、方差、标准差）。
+  - `date_calculator`：纯原生确定性日历天数差值（`diff`）与日期偏移推算（`offset`）。
+  - `knowledge_deep_search`：两段式知识库精细化检索。
+  - `get_system_time`：系统时间标准化受控输出。
 - **MCP 服务接入原则**：
-  - 支持通过 stdio 管道接入标准 MCP 外部进程，严格遵循 JSON-RPC 2.0 协议规范，并受全局调用超时（默认 15s）与 AbortController 信号控制。
+  - 支持通过 stdio 管道接入标准 MCP 外部进程，严格遵循 JSON-RPC 2.0 协议规范（含初始化握手、`tools/list` 动态拉取与统一工具注册中心同步），并受全局调用超时（默认 15s）与 `AbortController` 信号控制。
 
 ### 7. 前端视觉与设计系统 (Frontend & Classical Garden UI)
 - **选型**：原生 HTML5 + CSS Variables + 经典中国古典园林视觉设计系统 ([`public/garden.css`](file:///e:/tools/wangshen/ai-companion/public/garden.css))。
@@ -88,36 +96,42 @@
 
 ```
 ai-companion/
-├── CONSTRAINTS.md             # 本规范约束文件（项目架构治理基准）
+├── GEMINI.md                  # AI 协同常驻硬规则精简版（由 Agent 自动加载）
+├── CONSTRAINTS.md             # 本架构治理与完整约束参考手册
 ├── README.md                  # 项目主说明文档
 ├── package.json               # 项目元数据与依赖定义（零多余运行时依赖）
 ├── playwright.config.mjs      # Playwright 端到端浏览器测试配置
 ├── server.mjs                 # 主 HTTP/SSE 服务入口与路由网关
 ├── lib/                       # 核心领域逻辑与服务层（ESM）
-│   ├── agent-loop.mjs         # ReAct 多轮推理循环引擎（熔断/阻断/可解释流）
+│   ├── agent-loop.mjs         # ReAct 多轮推理循环引擎（熔断/阻断/工具链与 Critic 闭环）
 │   ├── chat-state.mjs         # 会话短期情感与意图状态机
 │   ├── chat-stream.mjs        # 流式传输协议与可见正文解析
 │   ├── instruction-inspector.mjs # 指令安全检测与凭据生命周期
-│   ├── knowledge.mjs          # 本地知识库切片、索引与检索
+│   ├── intent-critic.mjs      # 回答意图对齐与事实一致性独立审核器 (Intent Critic)
+│   ├── knowledge.mjs          # 本地知识库切片、FTS5 全文索引与 RRF 混合向量检索
 │   ├── mail.mjs               # 本地/SMTP 邮件收发与草稿引擎
 │   ├── mcp-manager.mjs        # MCP JSON-RPC 2.0 客户端与外部进程管理
 │   ├── media.mjs              # 音乐搜索播放与表情包资源管理
 │   ├── memory.mjs             # 长期记忆衰减、图谱与召回
-│   ├── model.mjs              # OpenAI 兼容大模型客户端协议适配
+│   ├── model.mjs              # OpenAI 兼容大模型客户端（首包前退避重试与多模型路由）
 │   ├── pets.mjs               # 桌面宠物伴侣交互与动作调度
 │   ├── response-policy.mjs    # 伴侣回应策略与意图裁决
-│   ├── scheduler.mjs          # 本地定时任务调度器
+│   ├── scheduler.mjs          # 本地定时任务调度器（支持后台静默模式）
 │   ├── semantic-answer.mjs    # 语义对话编排与知识图谱融合
 │   ├── service.mjs            # 核心业务聚合 API 服务层
-│   ├── store.mjs              # SQLite 数据库模型与事务底座
-│   └── tool-registry.mjs      # 统一 Skill/MCP 工具注册中心与沙箱安全计算
+│   ├── store.mjs              # SQLite 数据库模型、PRAGMA user_version 迁移与事务底座
+│   ├── tool-registry.mjs      # 统一 Skill/MCP 工具注册中心与确定性工具集
+│   └── turn-pipeline.mjs      # 统一对话回合管线（上下文构建、提示词组装与 Trace 记录）
 ├── public/                    # 前端原生静态资源（零构建）
 │   ├── index.html             # 单页应用入口与 SVG 园林窗格图案定义
 │   ├── app.js                 # 前端核心交互控制器与组件渲染
 │   ├── styles.css             # 基础工作台布局与样式
 │   ├── garden.css             # 中国古典园林色彩与视觉系统（核心）
 │   ├── media.css / mail.css / pets.css / chat-state.css ... # 模块化样式
+│   ├── sse-protocol.js        # 前后端共享的 SSE 事件与阶段枚举协议契约
 │   └── streaming.js           # 前端 SSE 流解析器
+├── android/                   # Android 客户端工程（Kotlin / Jetpack Compose）
+├── scripts/                   # 辅助维护与检查脚本
 ├── docs/                      # 架构评审、演进方案与工程复盘文档
 │   ├── system-architecture-and-remediation-analysis-2026-11-02.md # 系统缺陷与深度修复架构分析
 │   ├── vector-knowledge-base-analysis-2026-11-02.md               # 向量知识库选型与混合检索原理分析
@@ -141,6 +155,8 @@ ai-companion/
 - **禁止密钥入库**：任何新增功能中，涉及 API Key、密码、Token 的字段，严禁写入 `agent.sqlite` 的任何数据表。
 - **禁止裸代码执行**：严禁在代码中直接使用 `eval(...)`、`new Function(rawUserInput)` 执行不可信字符串。数学表达式计算必须经过词法分析白名单过滤。
 - **外部输入隔离**：由用户导入的文档、外部检索的网页、记忆片段在组装进 Prompt 时，一律视为**不可信参考资料**，必须通过系统级前置提示词进行指令边界隔离，防止 Prompt 注入攻击。
+- **敏感指令强审批**：凡涉及执行外部系统命令、覆写本地文件、删除持久化数据或向外发送邮件的工具调用，必须挂起并签发一次性防重放审批 Ticket，等待用户明确确认。
+- **确定性优先（代码/工具优先于模型心算）**：凡涉及非平凡数学计算、批量统计聚合、精确日期/星期推算、当前系统时间或本地资料精确核实，必须交由确定性代码或只读工具完成（并在首轮 System Prompt 与 Intent Critic 审核中强制约束），严禁由大模型概率心算或凭记忆猜测。
 
 ### 2. 状态与并发控制 (Concurrency & Lifecycle)
 - **会话单并发互斥锁**：针对同一 `conversationId`，在模型生成中必须上锁（`chatLocks.add(id)`），阻断并发重叠提问，生成完成或异常终止时必须在 `finally` 块释放。
@@ -204,6 +220,20 @@ flowchart TD
 ### 两级测试执行标准
 1. **第一级（子任务门禁，轻量快速）**：开发中仅运行当前子任务涉及的模块专项测试（如 `node --test tests/xxx.test.mjs`），不进行耗时较长的全量 800+ 项测试与浏览器端到端模拟测试，保持极低调试时延与敏捷心流。
 2. **第二级（特性交付门禁，严密完整）**：当该特性的全部子任务开发完毕、准备整体合流提交时，必须统一执行全量测试套件（800+ 单元测试与 7 大用户旅程端到端模拟测试），并通过后及时清理测试临时产物。
+
+### 真实用户全链路操作模拟测试 7 大核心场景 (`tests/user-journey-simulation.spec.mjs`)
+每次重大特性演进或架构重构后，需在真实 Chromium 浏览器与完整 HTTP/SSE + SQLite 实例下覆盖以下 7 大用户旅程：
+1. **设置工作台与古典园林三主题切换**：覆盖 `01 模型连接`、`02 记忆设置`、`03 Agent 推理与指令安全`、`04 园林外观与主题` 四大分区，验证表单项（含 `criticEnabled`、`criticMaxRetries` 等）修改触发脏状态提示，且 `春园`/`秋庭`/`夜雨` 切换无硬编码 `#ffffff` 白底泄露。
+2. **人设创建、双轨选择器与对话状态折叠面板**：验证新建角色同步至双轨角色选择器 (`#persona-picker-trigger`)，`#toggle-chat-status` 与 `#chat-status-drawer` 的 `aria-expanded` 显隐严格同步，弹窗关闭无遮挡。
+3. **新会话剪贴板粘贴附件 + 多轮 ReAct 工具调用 + Critic 审核反思闭环**：验证未创建会话 ID（`new:${personaId}`）时粘贴附件后首条消息不丢失并渲染 `.attachment-chip.is-message`；验证工具执行与 Critic 重修轨迹持久化至 `<details class="message-reasoning">`，`/api/traces` 准确记录回合指标。
+4. **流式生成中途点击“停止”与会话锁释放恢复**：验证点击「停止生成」立即中断上游请求、保留草稿，后端 `chatLocks` 在 `finally` 释放，随后立即重发不触发 `409 Conflict`。
+5. **知识库 FTS5 + 混合向量检索、记忆三元组与定时任务后台运行**：验证 Markdown 导入后中英文混合检索精准召回；定时任务在 `isBackgroundTask: true` 下自动跳过交互式工具与 Critic 审批并记录执行日志。
+6. **移动端极窄视口 (`320×568` / `390×844`) 自适应与闭合 `<dialog>` 零穿透**：验证无横向滚动条、底部输入区稳固锚定，且所有 `dialog:not([open])` 均为 `display: none`。
+7. **严格模式敏感指令实时审批卡片交互闭环**：验证 `strict` 模式或敏感指令触发 SSE `approval_requested`，后端 `inspector.waitForDecision` 挂起，前端 `#live-reply` 弹出 `.approval-ticket-card`，点击后经 `/api/chat/approve` 放行并完成回复。
+
+### 附件隔离与测试产物清理细则
+- **附件与上下文隔离**：未创建会话时添加的 `state.attachments` 与 `state.drafts` 发送首条消息时须从 `new:${personaId}` 迁移至新 `conversationId`；图片附件保留完整 Base64 预览且严禁混入 `<user_attachment>` 文本上下文；`guides.search`、`knowledge.search`、`memory.recall`、`responsePolicy.plan`、`media.prepare` 仅针对纯净提问 `queryText` 执行。
+- **测试产物清理**：Playwright 端到端或视觉回归后须清理 `test-reports/`、`test-results/`、`playwright-report/` 及 `data/` 下非必要测试快照（如 `data/pet-scale-review/`、`data/pet-*.png`、`data/pet-cadence-profile.jsonl`）；**严禁误删** `data/agent.sqlite`（含 `-wal`/`-shm`）、`data/model-key.local`、`data/music-cache/`。
 
 ### 提交格式标准 (Conventional Commits)
 - `feat(...)`: 新功能或扩展特性（如 `feat(agent): 实现多轮可解释推理循环引擎`）

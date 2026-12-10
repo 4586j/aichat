@@ -67,16 +67,16 @@ object DeterministicToolRegistry {
         ))
         add(toolDef(
             name = "date_calculator",
-            description = "精确日历推算工具：支持 diff（计算两个 YYYY-MM-DD 日期相差天数）或 offset（从基准日期加减天数并给出星期）。",
+            description = "精确日历推算工具：支持 diff（计算两个 YYYY-MM-DD 日期相差天数）、offset（从基准日期加减天数并给出星期）或 weekday（查询指定日期是星期几）。",
             params = buildJsonObject {
                 put("type", "object")
                 put("properties", buildJsonObject {
                     put("mode", buildJsonObject {
                         put("type", "string")
-                        put("enum", buildJsonArray { add(JsonPrimitive("diff")); add(JsonPrimitive("offset")) })
+                        put("enum", buildJsonArray { add(JsonPrimitive("diff")); add(JsonPrimitive("offset")); add(JsonPrimitive("weekday")) })
                     })
-                    put("start_date", buildJsonObject { put("type", "string"); put("description", "起始日期 YYYY-MM-DD") })
-                    put("end_date", buildJsonObject { put("type", "string"); put("description", "结束日期 YYYY-MM-DD（diff 模式）") })
+                    put("start_date", buildJsonObject { put("type", "string"); put("description", "起始/目标日期 YYYY-MM-DD") })
+                    put("end_date", buildJsonObject { put("type", "string"); put("description", "结束日期 YYYY-MM-DD（diff 模式必填）") })
                     put("days", buildJsonObject { put("type", "integer"); put("description", "偏移天数，可为负数（offset 模式）") })
                 })
                 put("required", buildJsonArray { add(JsonPrimitive("mode")); add(JsonPrimitive("start_date")) })
@@ -189,10 +189,18 @@ object DeterministicToolRegistry {
     }
 
     fun calculateDate(mode: String, startDateStr: String, endDateStr: String = "", daysOffset: Int = 0): String {
-        val start = LocalDate.parse(startDateStr.trim())
-        return when (mode.lowercase()) {
+        val cleanStart = startDateStr.trim()
+        require(cleanStart.isNotEmpty()) { "start_date 不能为空，请传入 YYYY-MM-DD 格式日期。" }
+        val start = runCatching { LocalDate.parse(cleanStart) }.getOrElse {
+            throw IllegalArgumentException("start_date 格式必须为 YYYY-MM-DD，收到：$cleanStart")
+        }
+        return when (mode.trim().lowercase()) {
             "diff" -> {
-                val end = LocalDate.parse(endDateStr.trim())
+                val cleanEnd = endDateStr.trim()
+                require(cleanEnd.isNotEmpty()) { "diff 模式必须提供 end_date（格式 YYYY-MM-DD）。" }
+                val end = runCatching { LocalDate.parse(cleanEnd) }.getOrElse {
+                    throw IllegalArgumentException("end_date 格式必须为 YYYY-MM-DD，收到：$cleanEnd")
+                }
                 val diff = ChronoUnit.DAYS.between(start, end)
                 "从 $start（${chineseWeekday(start.dayOfWeek)}）到 $end（${chineseWeekday(end.dayOfWeek)}）相差 $diff 天（约 ${diff / 7} 周余 ${abs(diff % 7)} 天）。"
             }
@@ -200,7 +208,8 @@ object DeterministicToolRegistry {
                 val target = start.plusDays(daysOffset.toLong())
                 "$start 偏移 $daysOffset 天后是 $target（${chineseWeekday(target.dayOfWeek)}）。"
             }
-            else -> throw IllegalArgumentException("mode 仅支持 diff 或 offset。")
+            "weekday" -> "$start 是${chineseWeekday(start.dayOfWeek)}。"
+            else -> throw IllegalArgumentException("mode 仅支持 diff、offset 或 weekday。")
         }
     }
 

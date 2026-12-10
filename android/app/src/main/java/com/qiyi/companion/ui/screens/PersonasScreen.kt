@@ -44,6 +44,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,6 +60,9 @@ import com.qiyi.companion.ui.theme.GardenSealAvatar
 import com.qiyi.companion.ui.theme.GardenTagPill
 import com.qiyi.companion.ui.theme.GardenWindowButton
 import com.qiyi.companion.ui.theme.LocalGardenColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private val AvatarPresets = listOf("🌿", "🏮", "🎋", "🌙", "🍵", "📖", "🦊", "✨")
 
@@ -69,6 +73,7 @@ fun PersonasScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val personas by viewModel.personas.collectAsStateWithLifecycle()
     val activePersonaId by viewModel.activePersonaId.collectAsStateWithLifecycle()
     val availableModels by viewModel.availableModels.collectAsStateWithLifecycle()
@@ -83,13 +88,17 @@ fun PersonasScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                ?: throw IllegalStateException("无法读取所选文件。")
-        }.onSuccess { raw ->
-            viewModel.importPersonaCard(raw)
-        }.onFailure {
-            viewModel.notify(it.message ?: "读取角色卡文件失败。")
+        coroutineScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                AvatarImageHelper.readBoundedUtf8FromUri(context, uri, maxChars = 1_000_000, fallbackName = "persona.json").second
+            }
+            withContext(Dispatchers.Main) {
+                result.onSuccess { raw ->
+                    viewModel.importPersonaCard(raw)
+                }.onFailure {
+                    viewModel.notify(it.message ?: "读取角色卡文件失败。")
+                }
+            }
         }
     }
 
@@ -99,13 +108,18 @@ fun PersonasScreen(
         val json = pendingExportJson
         pendingExportJson = null
         if (uri == null || json == null) return@rememberLauncherForActivityResult
-        runCatching {
-            context.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { it.write(json) }
-                ?: throw IllegalStateException("无法写入目标文件。")
-        }.onSuccess {
-            viewModel.notify("角色卡已导出（与 PC 端栖忆 100% 互通）。")
-        }.onFailure {
-            viewModel.notify(it.message ?: "导出角色卡失败。")
+        coroutineScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                context.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { it.write(json) }
+                    ?: throw IllegalStateException("无法写入目标文件。")
+            }
+            withContext(Dispatchers.Main) {
+                result.onSuccess {
+                    viewModel.notify("角色卡已导出（与 PC 端栖忆 100% 互通）。")
+                }.onFailure {
+                    viewModel.notify(it.message ?: "导出角色卡失败。")
+                }
+            }
         }
     }
 
@@ -348,6 +362,7 @@ private fun PersonaEditorDialog(
     onSave: (name: String, desc: String, tone: String, greeting: String, prompt: String, avatar: String, model: String) -> Unit
 ) {
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     var name by remember(initial) { mutableStateOf(initial?.name.orEmpty()) }
     var description by remember(initial) { mutableStateOf(initial?.description.orEmpty()) }
     var tone by remember(initial) { mutableStateOf(initial?.tone.orEmpty()) }
@@ -360,8 +375,12 @@ private fun PersonaEditorDialog(
         contract = ActivityResultContracts.GetContent()
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching { AvatarImageHelper.saveSquareAvatar(context, uri, "persona_avatar") }
-            .onSuccess { path -> avatar = path }
+        coroutineScope.launch(Dispatchers.IO) {
+            val result = runCatching { AvatarImageHelper.saveSquareAvatar(context, uri, "persona_avatar") }
+            withContext(Dispatchers.Main) {
+                result.onSuccess { path -> avatar = path }
+            }
+        }
     }
 
     AlertDialog(

@@ -29,29 +29,33 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -61,6 +65,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.qiyi.companion.data.agent.a11y.QiYiAccessibilityService
 import com.qiyi.companion.data.agent.overlay.QiYiFloatingOrbService
+import com.qiyi.companion.data.backup.BackupCodec
 import com.qiyi.companion.data.media.AvatarImageHelper
 import com.qiyi.companion.data.prefs.GardenThemeMode
 import com.qiyi.companion.ui.QiYiViewModel
@@ -70,6 +75,9 @@ import com.qiyi.companion.ui.theme.GardenWindowButton
 import com.qiyi.companion.ui.theme.IosSquircleShape
 import com.qiyi.companion.ui.theme.LiquidGlassSegmentedControl
 import com.qiyi.companion.ui.theme.LocalGardenColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private val UserAvatarPresets = listOf("我", "🍵", "🌙", "🌿", "📚", "🖋️", "☁️", "✨")
 private val SettingsWindowPresets = listOf(
@@ -81,6 +89,7 @@ private val SettingsWindowPresets = listOf(
     1_000_000 to "1M"
 )
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     viewModel: QiYiViewModel,
@@ -97,14 +106,19 @@ fun SettingsScreen(
     val authorizedDirs by viewModel.authorizedDirectories.collectAsStateWithLifecycle()
     val fileSnapshots by viewModel.fileSnapshots.collectAsStateWithLifecycle()
     val auditLogs by viewModel.agentAuditLogs.collectAsStateWithLifecycle()
+    val agentSkills by viewModel.agentSkills.collectAsStateWithLifecycle()
+    val mcpServers by viewModel.mcpServers.collectAsStateWithLifecycle()
+    val mcpCachedTools by viewModel.mcpCachedTools.collectAsStateWithLifecycle()
     val a11yRunning by QiYiAccessibilityService.serviceRunning.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val garden = LocalGardenColors.current
 
     var statusRefreshTick by remember { mutableIntStateOf(0) }
     var showRestrictedGuide by rememberSaveable { mutableStateOf(false) }
     var showAuditLogs by rememberSaveable { mutableStateOf(false) }
+    var showExtensionsSheet by rememberSaveable { mutableStateOf(false) }
     val installedAppsCount = remember(statusRefreshTick) { viewModel.listInstalledAppsCount() }
     val isA11yEnabled = remember(a11yRunning, statusRefreshTick) {
         a11yRunning || QiYiAccessibilityService.isEnabledInSettings(context)
@@ -122,23 +136,49 @@ fun SettingsScreen(
     // 0 = 我的 (Profile, Theme, Local Data & Backup), 1 = 设置 (Model, Music, Chat Preferences)
     var subTab by rememberSaveable { mutableIntStateOf(0) }
 
-    var baseUrl by remember { mutableStateOf(settings.baseUrl) }
-    var defaultModel by remember { mutableStateOf(settings.defaultModel) }
-    var embeddingModel by remember { mutableStateOf(settings.embeddingModel) }
+    var baseUrl by rememberSaveable { mutableStateOf(settings.baseUrl) }
+    var defaultModel by rememberSaveable { mutableStateOf(settings.defaultModel) }
+    var embeddingModel by rememberSaveable { mutableStateOf(settings.embeddingModel) }
     var apiKeyInput by remember { mutableStateOf("") }
     var clearApiKey by remember { mutableStateOf(false) }
+    var syncedBaseUrl by remember { mutableStateOf(settings.baseUrl) }
+    var syncedDefaultModel by remember { mutableStateOf(settings.defaultModel) }
+    var syncedEmbeddingModel by remember { mutableStateOf(settings.embeddingModel) }
     var pendingBackupJson by remember { mutableStateOf<String?>(null) }
 
-    var musicBaseUrl by remember(settings.musicBaseUrl) { mutableStateOf(settings.musicBaseUrl) }
-    var musicSource by remember(settings.musicSource) { mutableStateOf(settings.musicSource) }
+    var musicBaseUrl by rememberSaveable { mutableStateOf(settings.musicBaseUrl) }
+    var musicSource by rememberSaveable { mutableStateOf(settings.musicSource) }
     var musicKeyInput by remember { mutableStateOf("") }
     var clearMusicKey by remember { mutableStateOf(false) }
+    var syncedMusicBaseUrl by remember { mutableStateOf(settings.musicBaseUrl) }
+    var syncedMusicSource by remember { mutableStateOf(settings.musicSource) }
 
     LaunchedEffect(settings.baseUrl, settings.defaultModel, settings.embeddingModel) {
-        if (baseUrl.isBlank()) baseUrl = settings.baseUrl
-        if (defaultModel.isBlank()) defaultModel = settings.defaultModel
-        if (embeddingModel.isBlank()) embeddingModel = settings.embeddingModel
+        if (baseUrl == syncedBaseUrl) baseUrl = settings.baseUrl
+        if (defaultModel == syncedDefaultModel) defaultModel = settings.defaultModel
+        if (embeddingModel == syncedEmbeddingModel) embeddingModel = settings.embeddingModel
+        syncedBaseUrl = settings.baseUrl
+        syncedDefaultModel = settings.defaultModel
+        syncedEmbeddingModel = settings.embeddingModel
     }
+
+    LaunchedEffect(settings.musicBaseUrl, settings.musicSource) {
+        if (musicBaseUrl == syncedMusicBaseUrl) musicBaseUrl = settings.musicBaseUrl
+        if (musicSource == syncedMusicSource) musicSource = settings.musicSource
+        syncedMusicBaseUrl = settings.musicBaseUrl
+        syncedMusicSource = settings.musicSource
+    }
+
+    val modelDirty = baseUrl.trim().trimEnd('/') != settings.baseUrl ||
+        defaultModel.trim() != settings.defaultModel ||
+        embeddingModel.trim() != settings.embeddingModel ||
+        apiKeyInput.isNotBlank() ||
+        clearApiKey
+
+    val musicDirty = musicBaseUrl.trim().trimEnd('/') != settings.musicBaseUrl ||
+        musicSource.trim().ifEmpty { "local" } != settings.musicSource ||
+        musicKeyInput.isNotBlank() ||
+        clearMusicKey
 
     val exportBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
@@ -146,27 +186,47 @@ fun SettingsScreen(
         val json = pendingBackupJson
         pendingBackupJson = null
         if (uri == null || json == null) return@rememberLauncherForActivityResult
-        runCatching {
-            context.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { it.write(json) }
-                ?: throw IllegalStateException("无法写入备份文件。")
-        }.onSuccess {
-            viewModel.notify("整库备份已导出（不含 API Key）。")
-        }.onFailure {
-            viewModel.notify(it.message ?: "导出备份失败。")
+        coroutineScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                context.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { it.write(json) }
+                    ?: throw IllegalStateException("无法写入备份文件。")
+            }
+            withContext(Dispatchers.Main) {
+                result.onSuccess {
+                    viewModel.recordLastBackupNow()
+                    viewModel.notify("整库备份已导出（不含 API Key）。")
+                }.onFailure {
+                    viewModel.notify(it.message ?: "导出备份失败。")
+                }
+            }
         }
     }
+
+    var pendingEncryptedImportRaw by remember { mutableStateOf<String?>(null) }
+    var importPassphraseInput by remember { mutableStateOf("") }
+    var showExportPassphraseDialog by remember { mutableStateOf(false) }
+    var exportPassphraseInput by remember { mutableStateOf("") }
 
     val importBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                ?: throw IllegalStateException("无法读取备份文件。")
-        }.onSuccess { raw ->
-            viewModel.importFullBackup(raw)
-        }.onFailure {
-            viewModel.notify(it.message ?: "读取备份文件失败。")
+        coroutineScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                AvatarImageHelper.readBoundedUtf8FromUri(context, uri, maxChars = 20_000_000, fallbackName = "backup.json").second
+            }
+            withContext(Dispatchers.Main) {
+                result.onSuccess { raw ->
+                    if (BackupCodec.isEncryptedBackup(raw)) {
+                        importPassphraseInput = ""
+                        pendingEncryptedImportRaw = raw
+                    } else {
+                        viewModel.importFullBackup(raw)
+                    }
+                }.onFailure {
+                    viewModel.notify(it.message ?: "读取备份文件失败。")
+                }
+            }
         }
     }
 
@@ -174,9 +234,13 @@ fun SettingsScreen(
         contract = ActivityResultContracts.GetContent()
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching { AvatarImageHelper.saveSquareAvatar(context, uri, "user_avatar") }
-            .onSuccess { path -> viewModel.setUserAvatar(path) }
-            .onFailure { viewModel.notify(it.message ?: "上传头像失败。") }
+        coroutineScope.launch(Dispatchers.IO) {
+            val result = runCatching { AvatarImageHelper.saveSquareAvatar(context, uri, "user_avatar") }
+            withContext(Dispatchers.Main) {
+                result.onSuccess { path -> viewModel.setUserAvatar(path) }
+                    .onFailure { viewModel.notify(it.message ?: "上传头像失败。") }
+            }
+        }
     }
 
     Column(
@@ -384,18 +448,121 @@ fun SettingsScreen(
                             }
                         }
                     }
+
+                    Spacer(Modifier.height(12.dp))
+                    HorizontalDivider(color = garden.lineSoft)
+                    Spacer(Modifier.height(10.dp))
+
+                    // Font Size Scale Selector
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "阅读字号",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = garden.ink
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("compact" to "紧凑", "standard" to "标准", "large" to "舒展大字").forEach { (key, label) ->
+                                val active = settings.fontScalePreset == key
+                                Surface(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .clickable { viewModel.setFontScalePreset(key) },
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = if (active) garden.bamboo else garden.paper,
+                                    border = BorderStroke(0.8.dp, if (active) garden.bamboo else garden.lineSoft)
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (active) garden.paperCard else garden.ink,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    // Four-Season Composer Atmosphere Selector
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "对话框四季景致",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = garden.ink
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(
+                                "auto" to "自动随节气",
+                                "spring" to "春 · 落花",
+                                "summer" to "夏 · 细雨",
+                                "autumn" to "秋 · 落叶",
+                                "winter" to "冬 · 飞雪",
+                                "off" to "关闭"
+                            ).forEach { (key, label) ->
+                                val active = settings.composerSeasonMode == key
+                                Surface(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .clickable { viewModel.setComposerSeasonMode(key) },
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = if (active) garden.bamboo else garden.paper,
+                                    border = BorderStroke(0.8.dp, if (active) garden.bamboo else garden.lineSoft)
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (active) garden.paperCard else garden.ink,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    SettingsToggleRow(
+                        title = "轻触觉反馈 (Haptic)",
+                        subtitle = "发送消息、语音启停与任务打钩时给予细腻震动反馈",
+                        checked = settings.hapticFeedbackEnabled,
+                        onCheckedChange = { viewModel.setHapticFeedbackEnabled(it) }
+                    )
                 }
 
                 // Zero-Secret Full Backup & Restore
+                val daysSinceBackup = if (settings.lastBackupAt > 0L) {
+                    ((System.currentTimeMillis() - settings.lastBackupAt) / (24L * 3600L * 1000L)).toInt().coerceAtLeast(0)
+                } else {
+                    -1
+                }
                 SettingsCard(
                     badge = "数据",
                     title = "本地整库备份与恢复",
-                    subtitle = "换机迁移必备 · 严禁包含任何 API Key"
+                    subtitle = "换机迁移必备 · 可选 AES-GCM 口令加密 · 不含任何 API Key",
+                    trailingBadge = when {
+                        daysSinceBackup < 0 -> "尚未备份"
+                        daysSinceBackup >= 14 -> "已 ${daysSinceBackup} 天未备份"
+                        else -> "已备份"
+                    }
                 ) {
                     Text(
-                        text = "导出或恢复本地所有角色、单聊/群聊记录、知识库文档与长期记忆。API Key 仅保留在系统 Keystore 中，绝不写入任何备份文件。",
+                        text = if (daysSinceBackup >= 0) {
+                            "距上次整库备份：$daysSinceBackup 天前。导出或恢复本地所有角色、聊天记录、知识库文档、长期记忆与造物工坊资产。"
+                        } else {
+                            "建议定期导出本地整库备份以防换机丢失。支持可选口令加密（PBKDF2 + AES-GCM），API Key 仅留在系统 Keystore，绝不写入备份文件。"
+                        },
                         style = MaterialTheme.typography.bodySmall,
-                        color = garden.muted
+                        color = if (daysSinceBackup < 0 || daysSinceBackup >= 14) garden.cinnabar else garden.muted
                     )
                     Spacer(Modifier.height(12.dp))
                     Row(
@@ -406,10 +573,8 @@ fun SettingsScreen(
                             text = "导出整库备份",
                             primary = true,
                             onClick = {
-                                viewModel.exportFullBackup { fileName, json ->
-                                    pendingBackupJson = json
-                                    exportBackupLauncher.launch(fileName)
-                                }
+                                exportPassphraseInput = ""
+                                showExportPassphraseDialog = true
                             },
                             modifier = Modifier.weight(1f)
                         )
@@ -420,6 +585,103 @@ fun SettingsScreen(
                         )
                     }
                 }
+
+                if (showExportPassphraseDialog) {
+                    AlertDialog(
+                        onDismissRequest = { showExportPassphraseDialog = false },
+                        containerColor = garden.paperCard,
+                        title = { Text("导出整库备份", style = MaterialTheme.typography.titleSmall, color = garden.ink) },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = "可选设置加密口令（≥4位，使用 AES-256-GCM 认证加密）；留空则导出兼容旧版的明文 JSON。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = garden.muted
+                                )
+                                OutlinedTextField(
+                                    value = exportPassphraseInput,
+                                    onValueChange = { exportPassphraseInput = it },
+                                    label = { Text("加密口令（可选）") },
+                                    singleLine = true,
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    val pass = exportPassphraseInput.trim()
+                                    if (pass.isNotEmpty() && pass.length < 4) {
+                                        viewModel.notify("加密口令至少需要 4 位字符，或留空以明文导出。")
+                                        return@TextButton
+                                    }
+                                    showExportPassphraseDialog = false
+                                    viewModel.exportFullBackup { fileName, plainJson ->
+                                        val finalPayload = if (pass.isNotEmpty()) {
+                                            BackupCodec.encryptBackupJson(plainJson, pass)
+                                        } else {
+                                            plainJson
+                                        }
+                                        val finalName = if (pass.isNotEmpty() && !fileName.contains("encrypted")) {
+                                            fileName.replace(".json", "-encrypted.json")
+                                        } else {
+                                            fileName
+                                        }
+                                        pendingBackupJson = finalPayload
+                                        exportBackupLauncher.launch(finalName)
+                                    }
+                                }
+                            ) { Text("导出", color = garden.bamboo) }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showExportPassphraseDialog = false }) { Text("取消") }
+                        }
+                    )
+                }
+
+                pendingEncryptedImportRaw?.let { encRaw ->
+                    AlertDialog(
+                        onDismissRequest = { pendingEncryptedImportRaw = null },
+                        containerColor = garden.paperCard,
+                        title = { Text("输入备份解密口令", style = MaterialTheme.typography.titleSmall, color = garden.ink) },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = "检测到 AES-GCM 加密备份文件，请输入导出时设置的口令。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = garden.muted
+                                )
+                                OutlinedTextField(
+                                    value = importPassphraseInput,
+                                    onValueChange = { importPassphraseInput = it },
+                                    label = { Text("解密口令") },
+                                    singleLine = true,
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    val decrypted = runCatching {
+                                        BackupCodec.decryptBackupJson(encRaw, importPassphraseInput)
+                                    }
+                                    decrypted.onSuccess { plainJson ->
+                                        pendingEncryptedImportRaw = null
+                                        viewModel.importFullBackup(plainJson)
+                                    }.onFailure { err ->
+                                        viewModel.notify(err.message ?: "解密失败，请核对口令。")
+                                    }
+                                }
+                            ) { Text("解密并恢复", color = garden.bamboo) }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { pendingEncryptedImportRaw = null }) { Text("取消") }
+                        }
+                    )
+                }
             } else {
                 // =========================================================
                 // 「设置」: 模型连接、音乐服务、对话联动与上下文偏好
@@ -427,8 +689,116 @@ fun SettingsScreen(
                 SettingsCard(
                     badge = "01",
                     title = "模型连接与凭据安全",
-                    subtitle = "直连 OpenAI 兼容接口，API Key 仅加密存于 Android Keystore"
+                    subtitle = "直连 OpenAI 兼容接口，API Key 仅加密存于 Android Keystore",
+                    trailingBadge = if (modelDirty) "有未保存修改" else null
                 ) {
+                    var showSaveProfileDialog by remember { mutableStateOf(false) }
+                    var newProfileName by remember { mutableStateOf("") }
+
+                    // Multi-Provider Profiles Quick Bar
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "服务商预设（一键切换）",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = garden.ink
+                            )
+                            TextButton(onClick = {
+                                newProfileName = ""
+                                showSaveProfileDialog = true
+                            }) {
+                                Text("+ 存为新预设", style = MaterialTheme.typography.labelSmall, color = garden.bamboo)
+                            }
+                        }
+                        if (settings.modelProfiles.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                settings.modelProfiles.forEach { profile ->
+                                    val active = profile.id == settings.activeProfileId ||
+                                        (settings.activeProfileId.isBlank() && profile.baseUrl == settings.baseUrl && profile.defaultModel == settings.defaultModel)
+                                    Surface(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .clickable { viewModel.activateModelProfile(profile.id) },
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = if (active) garden.bamboo else garden.paper,
+                                        border = BorderStroke(0.8.dp, if (active) garden.bamboo else garden.lineSoft)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Text(
+                                                text = profile.name,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (active) garden.paperCard else garden.ink,
+                                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
+                                            )
+                                            if (settings.modelProfiles.size > 1) {
+                                                Text(
+                                                    text = "×",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (active) garden.paperCard.copy(alpha = 0.85f) else garden.muted,
+                                                    modifier = Modifier.clickable { viewModel.deleteModelProfile(profile.id) }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (showSaveProfileDialog) {
+                        AlertDialog(
+                            onDismissRequest = { showSaveProfileDialog = false },
+                            containerColor = garden.paperCard,
+                            title = { Text("保存为服务商预设", style = MaterialTheme.typography.titleSmall, color = garden.ink) },
+                            text = {
+                                OutlinedTextField(
+                                    value = newProfileName,
+                                    onValueChange = { newProfileName = it },
+                                    label = { Text("预设名称（如 DeepSeek / 本地 Ollama）") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(
+                                    onClick = {
+                                        viewModel.upsertModelProfile(
+                                            existingId = null,
+                                            name = newProfileName.ifBlank { defaultModel.ifBlank { "自定义预设" } },
+                                            baseUrl = baseUrl,
+                                            defaultModel = defaultModel,
+                                            embeddingModel = embeddingModel,
+                                            newApiKey = apiKeyInput.ifBlank { null },
+                                            clearApiKey = clearApiKey,
+                                            activate = true
+                                        )
+                                        apiKeyInput = ""
+                                        clearApiKey = false
+                                        showSaveProfileDialog = false
+                                    }
+                                ) { Text("保存并启用", color = garden.bamboo) }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { showSaveProfileDialog = false }) { Text("取消") }
+                            }
+                        )
+                    }
+
+                    Spacer(Modifier.height(8.dp))
                     val fieldShape = RoundedCornerShape(14.dp)
                     OutlinedTextField(
                         value = baseUrl,
@@ -561,11 +931,115 @@ fun SettingsScreen(
                     }
                 }
 
+                // Section 01.5: Speech-to-Text (Whisper / SenseVoice) for all Android phones including vivo/Huawei/Xiaomi
+                SettingsCard(
+                    badge = "语音",
+                    title = "语音转文字 (STT / SenseVoice / Whisper)",
+                    subtitle = "vivo / 华为 / 小米等无 Google 语音机型推荐配置 · 本地录音直传接口，不依赖系统语音服务"
+                ) {
+                    var sttBaseUrlInput by remember(settings.sttBaseUrl) { mutableStateOf(settings.sttBaseUrl) }
+                    var sttModelInput by remember(settings.sttModel) { mutableStateOf(settings.sttModel) }
+                    var sttKeyInput by remember { mutableStateOf("") }
+                    var clearSttKey by remember { mutableStateOf(false) }
+                    val sttFieldShape = RoundedCornerShape(14.dp)
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(
+                            Triple("硅基流动 SenseVoice (免费)", "https://api.siliconflow.cn/v1", "FunAudioLLM/SenseVoiceSmall"),
+                            Triple("OpenAI Whisper", "", "whisper-1"),
+                            Triple("Groq Whisper", "https://api.groq.com/openai/v1", "whisper-large-v3-turbo")
+                        ).forEach { (label, presetUrl, presetModel) ->
+                            Surface(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable {
+                                        sttBaseUrlInput = presetUrl
+                                        sttModelInput = presetModel
+                                    },
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (sttModelInput == presetModel) garden.bambooSoft else garden.paper,
+                                border = BorderStroke(0.8.dp, if (sttModelInput == presetModel) garden.bamboo else garden.lineSoft)
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (sttModelInput == presetModel) garden.bamboo else garden.ink,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = sttModelInput,
+                        onValueChange = { sttModelInput = it },
+                        label = { Text("语音转文字模型 ID（填写即启用本地录音转写）") },
+                        placeholder = { Text("例如 FunAudioLLM/SenseVoiceSmall 或 whisper-1") },
+                        singleLine = true,
+                        shape = sttFieldShape,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = sttBaseUrlInput,
+                        onValueChange = { sttBaseUrlInput = it },
+                        label = { Text("STT Base URL（可选，留空自动复用上方主接口）") },
+                        placeholder = { Text("例如 https://api.siliconflow.cn/v1") },
+                        singleLine = true,
+                        shape = sttFieldShape,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = sttKeyInput,
+                        onValueChange = {
+                            sttKeyInput = it
+                            if (it.isNotBlank()) clearSttKey = false
+                        },
+                        label = { Text(if (settings.hasSttApiKey) "更换独立 STT API Key（留空保持不变）" else "独立 STT API Key（可选，留空复用主 Key）") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        shape = sttFieldShape,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (settings.hasSttApiKey) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
+                            Checkbox(checked = clearSttKey, onCheckedChange = {
+                                clearSttKey = it
+                                if (it) sttKeyInput = ""
+                            })
+                            Text("保存时清除独立 STT API Key（改回复用主 Key）", style = MaterialTheme.typography.bodySmall, color = garden.muted)
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    GardenWindowButton(
+                        text = "保存语音转文字设置",
+                        primary = true,
+                        onClick = {
+                            viewModel.saveSttSettings(
+                                baseUrl = sttBaseUrlInput,
+                                model = sttModelInput,
+                                newApiKey = sttKeyInput.ifBlank { null },
+                                clearApiKey = clearSttKey
+                            )
+                            sttKeyInput = ""
+                            clearSttKey = false
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
                 // Section 02: Optional Compatible Music Service
                 SettingsCard(
                     badge = "02",
                     title = "音乐服务配置（可选）",
-                    subtitle = "不填则纯离线播放本地曲库；填写兼容音乐 API 地址可在线搜歌"
+                    subtitle = "不填则纯离线播放本地曲库；填写兼容音乐 API 地址可在线搜歌",
+                    trailingBadge = if (musicDirty) "有未保存修改" else null
                 ) {
                     val fieldShape = RoundedCornerShape(14.dp)
                     OutlinedTextField(
@@ -658,10 +1132,169 @@ fun SettingsScreen(
                     HorizontalDivider(color = garden.lineSoft, modifier = Modifier.padding(vertical = 6.dp))
                     SettingsToggleRow(
                         title = "智能工具调用 (ReAct)",
-                        subtitle = "自动启用计算器、统计、日期与知识深搜",
+                        subtitle = "自动启用联网搜索、计算器、记忆、沙箱、子代理与文档导出",
                         checked = settings.toolsEnabled,
                         onCheckedChange = { viewModel.setLinkageFlags(toolsEnabled = it) }
                     )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "最大推理轮数 (${settings.maxAgentRounds} 轮)",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = garden.ink
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(0 to "0 (直答)", 8 to "8 轮", 15 to "15 轮", 25 to "25 轮", 50 to "50 轮").forEach { (rounds, label) ->
+                            val selected = settings.maxAgentRounds == rounds
+                            Surface(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable { viewModel.setAgentTuningSettings(maxAgentRounds = rounds) },
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (selected) garden.bamboo else garden.paper,
+                                border = BorderStroke(0.8.dp, if (selected) garden.bamboo else garden.lineSoft)
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (selected) garden.paperCard else garden.ink,
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    SettingsToggleRow(
+                        title = "回答质量自检 (Intent Critic)",
+                        subtitle = "多工具或长回复完成后自动核查并纠正偏差",
+                        checked = settings.criticEnabled,
+                        onCheckedChange = { viewModel.setAgentTuningSettings(criticEnabled = it) }
+                    )
+                    HorizontalDivider(color = garden.lineSoft, modifier = Modifier.padding(vertical = 6.dp))
+                    SettingsToggleRow(
+                        title = "后台定时任务调度 (JobScheduler)",
+                        subtitle = "退居后台/重启后仍按周期运行任务并推送简报通知",
+                        checked = settings.backgroundTasksEnabled,
+                        onCheckedChange = { viewModel.setAgentTuningSettings(backgroundTasksEnabled = it) }
+                    )
+                    HorizontalDivider(color = garden.lineSoft, modifier = Modifier.padding(vertical = 6.dp))
+                    SettingsToggleRow(
+                        title = "长对话自动上下文压缩",
+                        subtitle = "上下文占用达 75% 或接近 36 条窗口边界时，自动折叠早期对话为结构化交接摘要（保留近 6 条原文）",
+                        checked = settings.autoCompactContext,
+                        onCheckedChange = { viewModel.setAgentTuningSettings(autoCompactContext = it) }
+                    )
+                    HorizontalDivider(color = garden.lineSoft, modifier = Modifier.padding(vertical = 10.dp))
+                    Text(
+                        text = "联网搜索引擎 (Web Search)",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = garden.ink
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    var searchEndpointInput by remember(settings.webSearchEndpoint) { mutableStateOf(settings.webSearchEndpoint) }
+                    var searchApiKeyInput by remember { mutableStateOf("") }
+                    var testingSearch by remember { mutableStateOf(false) }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(
+                            "auto" to "自动免配",
+                            "tavily" to "Tavily",
+                            "brave" to "Brave",
+                            "bocha" to "博查 Bocha",
+                            "searxng" to "SearXNG",
+                            "disabled" to "关闭"
+                        ).forEach { (key, label) ->
+                            val selected = settings.webSearchProvider == key
+                            Surface(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable {
+                                        viewModel.saveWebSearchSettings(key, searchEndpointInput, null, false)
+                                    },
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (selected) garden.bamboo else garden.paper,
+                                border = BorderStroke(0.8.dp, if (selected) garden.bamboo else garden.lineSoft)
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (selected) garden.paperCard else garden.ink,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                    }
+                    if (settings.webSearchProvider == "searxng") {
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedTextField(
+                            value = searchEndpointInput,
+                            onValueChange = { searchEndpointInput = it },
+                            label = { Text("SearXNG 实例地址（https://...）") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    if (settings.webSearchProvider in setOf("tavily", "brave", "bocha")) {
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedTextField(
+                            value = searchApiKeyInput,
+                            onValueChange = { searchApiKeyInput = it },
+                            label = { Text(if (settings.hasWebSearchApiKey) "Search API Key（已加密，留空保留）" else "Search API Key") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    if (settings.webSearchProvider != "disabled") {
+                        Spacer(Modifier.height(6.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            GardenWindowButton(
+                                text = "保存搜索配置",
+                                primary = true,
+                                onClick = {
+                                    viewModel.saveWebSearchSettings(
+                                        settings.webSearchProvider,
+                                        searchEndpointInput,
+                                        searchApiKeyInput.takeIf { it.isNotBlank() },
+                                        false
+                                    )
+                                    searchApiKeyInput = ""
+                                }
+                            )
+                            GardenWindowButton(
+                                text = if (testingSearch) "测试中…" else "测试搜索",
+                                primary = false,
+                                enabled = !testingSearch,
+                                onClick = {
+                                    testingSearch = true
+                                    coroutineScope.launch {
+                                        val res = viewModel.testWebSearch(
+                                            settings.webSearchProvider,
+                                            searchEndpointInput,
+                                            searchApiKeyInput.takeIf { it.isNotBlank() }
+                                        )
+                                        res.onSuccess { list ->
+                                            viewModel.notify("联网搜索正常，返回 ${list.size} 条结果（首条：${list.firstOrNull()?.title?.take(20).orEmpty()}）")
+                                        }.onFailure { err ->
+                                            viewModel.notify("测试失败：${err.message}")
+                                        }
+                                        testingSearch = false
+                                    }
+                                }
+                            )
+                        }
+                    }
                     HorizontalDivider(color = garden.lineSoft, modifier = Modifier.padding(vertical = 10.dp))
                     Text(
                         text = "默认上下文窗口上限",
@@ -1087,47 +1720,41 @@ fun SettingsScreen(
                         }
                     }
                 }
+
+                // Section 05: Skill Packs & Remote MCP Extensions
+                SettingsCard(
+                    badge = "05",
+                    title = "技能包 (Skill) 与 MCP 扩展",
+                    subtitle = "导入 SKILL.md / .zip 按需加载工作流，并连接远程 Streamable HTTP / SSE MCP 工具服务"
+                ) {
+                    val enabledSkillsCount = agentSkills.count { it.enabled }
+                    val enabledMcpCount = mcpServers.count { it.enabled }
+                    val enabledMcpToolsCount = mcpCachedTools.count { it.enabled }
+                    Text(
+                        text = "当前已启用 $enabledSkillsCount 项技能（/slug 触发）、$enabledMcpCount 台远程 MCP 服务（共 $enabledMcpToolsCount 个可用工具）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = garden.text
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    GardenWindowButton(
+                        text = "打开技能包与 MCP 扩展中心",
+                        primary = true,
+                        onClick = { showExtensionsSheet = true },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
         }
     }
-}
 
-@Composable
-private fun SettingsSegmentPill(
-    label: String,
-    icon: ImageVector,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val garden = LocalGardenColors.current
-    Surface(
-        modifier = modifier
-            .fillMaxHeight()
-            .clip(RoundedCornerShape(999.dp))
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(999.dp),
-        color = if (selected) garden.bamboo else Color.Transparent,
-        shadowElevation = if (selected) 1.5.dp else 0.dp
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center
+    if (showExtensionsSheet) {
+        val extSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showExtensionsSheet = false },
+            sheetState = extSheetState,
+            containerColor = garden.paperCard
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = if (selected) garden.paperCard else garden.muted,
-                modifier = Modifier.size(16.dp)
-            )
-            Spacer(Modifier.width(5.dp))
-            Text(
-                text = label,
-                fontFamily = FontFamily.Serif,
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                fontSize = 14.sp,
-                color = if (selected) garden.paperCard else garden.muted
-            )
+            ExtensionsSheet(viewModel = viewModel)
         }
     }
 }
@@ -1196,6 +1823,7 @@ private fun SettingsCard(
     badge: String,
     title: String,
     subtitle: String,
+    trailingBadge: String? = null,
     content: @Composable () -> Unit
 ) {
     val garden = LocalGardenColors.current
@@ -1207,27 +1835,43 @@ private fun SettingsCard(
         border = BorderStroke(0.7.dp, garden.lineSoft)
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = garden.bambooSoft
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = garden.bambooSoft
+                    ) {
+                        Text(
+                            text = badge,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = garden.bamboo,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.5.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
                     Text(
-                        text = badge,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = garden.bamboo,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.5.dp)
+                        text = title,
+                        fontFamily = FontFamily.Serif,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = garden.ink
                     )
                 }
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = title,
-                    fontFamily = FontFamily.Serif,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = garden.ink
-                )
+                if (trailingBadge != null) {
+                    GardenTagPill(
+                        text = trailingBadge,
+                        accent = garden.cinnabar,
+                        background = garden.cinnabarSoft
+                    )
+                }
             }
             Spacer(Modifier.height(3.dp))
             Text(

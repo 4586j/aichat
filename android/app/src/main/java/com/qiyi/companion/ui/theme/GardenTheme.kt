@@ -14,7 +14,9 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
+import com.qiyi.companion.data.db.CustomThemeEntity
 import com.qiyi.companion.data.prefs.GardenThemeMode
+import com.qiyi.companion.data.workshop.CustomThemeCodec
 
 /**
  * Exact Classical Garden V4 color tokens synced with web `public/garden.css`.
@@ -47,7 +49,12 @@ data class GardenExtraColors(
     val reasoningBg: Color,
     val reasoningBorder: Color,
     val goldAccent: Color,
-    val subtleBorder: Color
+    val subtleBorder: Color,
+    val isDark: Boolean = false,
+    val bubbleCornerDp: Int = 18,
+    val fontStyle: String = "serif",
+    val chatBackgroundPath: String = "",
+    val chatBackgroundAlpha: Float = 0.16f
 )
 
 val LocalGardenColors = staticCompositionLocalOf { SpringExtraColors }
@@ -199,7 +206,8 @@ private val NightExtraColors = GardenExtraColors(
     reasoningBg = Color(0xFF18221F),
     reasoningBorder = Color(0xFF354740),
     goldAccent = Color(0xFFD4AE66),
-    subtleBorder = Color(0xFF354740)
+    subtleBorder = Color(0xFF354740),
+    isDark = true
 )
 
 private val NightColorScheme: ColorScheme = darkColorScheme(
@@ -280,18 +288,29 @@ private val GardenTypography = Typography(
 @Composable
 fun QiYiGardenTheme(
     themeMode: GardenThemeMode,
+    customTheme: CustomThemeEntity? = null,
+    safeMode: Boolean = false,
     content: @Composable () -> Unit
 ) {
-    val (scheme, extras) = when (themeMode) {
-        GardenThemeMode.SPRING -> SpringColorScheme to SpringExtraColors
-        GardenThemeMode.AUTUMN -> AutumnColorScheme to AutumnExtraColors
-        GardenThemeMode.NIGHT -> NightColorScheme to NightExtraColors
+    val activeCustom = if (safeMode) null else customTheme
+    val (scheme, extras, typography) = if (activeCustom != null) {
+        val customExtras = CustomThemeCodec.buildExtraColors(activeCustom)
+        val customScheme = CustomThemeCodec.buildColorScheme(activeCustom.isDark, customExtras)
+        val customTypography = CustomThemeCodec.buildTypography(activeCustom.fontStyle)
+        Triple(customScheme, customExtras, customTypography)
+    } else {
+        val (baseScheme, baseExtras) = when (themeMode) {
+            GardenThemeMode.SPRING -> SpringColorScheme to SpringExtraColors
+            GardenThemeMode.AUTUMN -> AutumnColorScheme to AutumnExtraColors
+            GardenThemeMode.NIGHT -> NightColorScheme to NightExtraColors
+        }
+        Triple(baseScheme, baseExtras, GardenTypography)
     }
 
     CompositionLocalProvider(LocalGardenColors provides extras) {
         MaterialTheme(
             colorScheme = scheme,
-            typography = GardenTypography,
+            typography = typography,
             content = content
         )
     }

@@ -8,7 +8,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -18,10 +19,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -29,9 +30,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
@@ -43,10 +49,24 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
@@ -56,6 +76,8 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.qiyi.companion.data.media.AvatarImageHelper
+import kotlin.math.abs
+import kotlin.math.hypot
 
 /**
  * Authentic iOS-style continuous curvature squircle (G2 smooth corner transitions).
@@ -122,10 +144,9 @@ class BegoniaPlaqueShape(private val notchSize: Dp = 8.dp) : Shape {
 }
 
 /**
- * iOS 26-inspired Liquid Glass container:
- * - Translucent multi-stop glass fill adapted to Spring / Autumn / Night themes
- * - Specular top-edge refraction highlight & subtle bottom caustic rim
- * - Soft ambient glass elevation
+ * iOS 26-inspired Liquid Glass container with droplet press-squash & viscous drag follow:
+ * - Pressing & holding squashes vertically (scaleY ~ 0.80) and widens horizontally (scaleX ~ 1.11)
+ * - Dragging slightly while held produces a subtle viscous liquid follow with elastic spring rebound
  */
 @Composable
 fun LiquidGlassSurface(
@@ -139,6 +160,37 @@ fun LiquidGlassSurface(
 ) {
     val garden = LocalGardenColors.current
     val isDark = garden.paper.luminance() < 0.35f
+    val density = LocalDensity.current
+
+    var isPressed by remember { mutableStateOf(false) }
+    var dragDx by remember { mutableFloatStateOf(0f) }
+    var dragDy by remember { mutableFloatStateOf(0f) }
+
+    val scaleX by animateFloatAsState(
+        targetValue = if (isPressed) 1.11f else 1f,
+        animationSpec = spring(dampingRatio = 0.54f, stiffness = Spring.StiffnessMedium),
+        label = "lg_surface_sx"
+    )
+    val scaleY by animateFloatAsState(
+        targetValue = if (isPressed) 0.80f else 1f,
+        animationSpec = spring(dampingRatio = 0.54f, stiffness = Spring.StiffnessMedium),
+        label = "lg_surface_sy"
+    )
+    val transX by animateFloatAsState(
+        targetValue = if (isPressed) dragDx else 0f,
+        animationSpec = spring(dampingRatio = 0.68f, stiffness = Spring.StiffnessMedium),
+        label = "lg_surface_tx"
+    )
+    val transY by animateFloatAsState(
+        targetValue = if (isPressed) dragDy else 0f,
+        animationSpec = spring(dampingRatio = 0.68f, stiffness = Spring.StiffnessMedium),
+        label = "lg_surface_ty"
+    )
+    val pressGlow by animateFloatAsState(
+        targetValue = if (isPressed) 1f else 0f,
+        animationSpec = spring(stiffness = Spring.StiffnessMedium),
+        label = "lg_surface_glow"
+    )
 
     val topFill = when {
         tinted -> (accentColor ?: garden.bamboo).copy(alpha = if (isDark) 0.88f else 0.90f)
@@ -158,21 +210,82 @@ fun LiquidGlassSurface(
 
     val specularTop = when {
         tinted -> Color.White.copy(alpha = if (isDark) 0.38f else 0.52f)
-        isDark -> Color(0xFFDCEEE8).copy(alpha = 0.30f)
+        isDark -> Color(0xFFDCEEE8).copy(alpha = 0.30f + pressGlow * 0.22f)
         else -> Color.White.copy(alpha = 0.95f)
     }
     val specularBottom = when {
         tinted -> garden.gold.copy(alpha = 0.42f)
-        isDark -> garden.gold.copy(alpha = 0.18f)
+        isDark -> garden.gold.copy(alpha = 0.18f + pressGlow * 0.22f)
         else -> garden.line.copy(alpha = 0.48f)
     }
 
-    val clickableMod = if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier
+    val currentOnClick = rememberUpdatedState(onClick)
+    val interactiveMod = if (onClick != null) {
+        val maxDxPx = with(density) { 7.dp.toPx() }
+        val maxDyPx = with(density) { 4.dp.toPx() }
+        val slopPx = with(density) { 28.dp.toPx() }
+        val hitPadPx = with(density) { 24.dp.toPx() }
+        Modifier
+            .semantics {
+                role = Role.Button
+                this.onClick {
+                    currentOnClick.value?.invoke()
+                    true
+                }
+            }
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    isPressed = true
+                    dragDx = 0f
+                    dragDy = 0f
+                    var releasedInside = true
+                    var maxDist = 0f
+
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
+                        if (change == null) break
+                        if (change.changedToUpIgnoreConsumed()) {
+                            val px = change.position.x
+                            val py = change.position.y
+                            releasedInside = px in -hitPadPx..(size.width + hitPadPx) &&
+                                py in -hitPadPx..(size.height + hitPadPx)
+                            break
+                        }
+                        if (!change.pressed) {
+                            releasedInside = false
+                            break
+                        }
+                        val dx = change.position.x - down.position.x
+                        val dy = change.position.y - down.position.y
+                        maxDist = maxOf(maxDist, hypot(dx, dy))
+                        dragDx = (dx * 0.22f).coerceIn(-maxDxPx, maxDxPx)
+                        dragDy = (dy * 0.16f).coerceIn(-maxDyPx, maxDyPx)
+                    }
+
+                    isPressed = false
+                    dragDx = 0f
+                    dragDy = 0f
+                    if (releasedInside && maxDist <= slopPx) {
+                        currentOnClick.value?.invoke()
+                    }
+                }
+            }
+    } else {
+        Modifier
+    }
 
     Box(
         modifier = modifier
+            .graphicsLayer {
+                this.scaleX = scaleX
+                this.scaleY = scaleY
+                translationX = transX
+                translationY = transY
+            }
             .shadow(
-                elevation = elevation,
+                elevation = elevation + (pressGlow * 2f).dp,
                 shape = shape,
                 ambientColor = if (isDark) Color.Black.copy(alpha = 0.45f) else garden.ink.copy(alpha = 0.14f),
                 spotColor = if (isDark) Color.Black.copy(alpha = 0.55f) else garden.ink.copy(alpha = 0.18f)
@@ -190,14 +303,14 @@ fun LiquidGlassSurface(
                 // Glossy top-half liquid meniscus reflection
                 drawRect(
                     brush = Brush.verticalGradient(
-                        0.0f to Color.White.copy(alpha = if (tinted) 0.22f else if (isDark) 0.08f else 0.34f),
+                        0.0f to Color.White.copy(alpha = (if (tinted) 0.22f else if (isDark) 0.08f else 0.34f) + pressGlow * 0.18f),
                         0.45f to Color.Transparent
                     ),
                     size = Size(size.width, size.height * 0.55f)
                 )
             }
             .border(
-                width = 1.dp,
+                width = (1f + pressGlow * 0.25f).dp,
                 brush = Brush.linearGradient(
                     colors = listOf(specularTop, Color.Transparent, specularBottom),
                     start = Offset(0f, 0f),
@@ -205,7 +318,7 @@ fun LiquidGlassSurface(
                 ),
                 shape = shape
             )
-            .then(clickableMod),
+            .then(interactiveMod),
         contentAlignment = Alignment.Center
     ) {
         content()
@@ -213,7 +326,10 @@ fun LiquidGlassSurface(
 }
 
 /**
- * iOS 26 Liquid Glass Segmented Selector with spring-animated floating glass lens thumb.
+ * Hybrid Scheme A + D Liquid Glass Segmented Selector:
+ * - Scheme A: Volume-conserving dual-spring Head/Tail stretch + vertical press squash.
+ * - Scheme D: Morphs on press/drag into a translucent optical droplet lens floating above the track,
+ *   magnifying the characters beneath (1.20x) with specular rim highlights, then condensing back into jade.
  */
 @Composable
 fun LiquidGlassSegmentedControl(
@@ -228,15 +344,44 @@ fun LiquidGlassSegmentedControl(
     if (labels.isEmpty()) return
     val garden = LocalGardenColors.current
     val isDark = garden.paper.luminance() < 0.35f
+    val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
     val pillShape = RoundedCornerShape(999.dp)
 
-    val animatedIndex by animateFloatAsState(
-        targetValue = selectedIndex.coerceIn(0, labels.lastIndex).toFloat(),
+    var isInteracting by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableStateOf<Float?>(null) }
+
+    val maxIndexFloat = (labels.size - 1).coerceAtLeast(0).toFloat()
+    val targetFraction = (dragFraction ?: selectedIndex.coerceIn(0, labels.lastIndex).toFloat())
+        .coerceIn(0f, maxIndexFloat)
+
+    // Scheme A Dual Springs: fast leading head + viscous lagging tail -> natural liquid stretch!
+    val headFraction by animateFloatAsState(
+        targetValue = targetFraction,
         animationSpec = spring(
-            dampingRatio = 0.74f,
-            stiffness = Spring.StiffnessMediumLow
+            dampingRatio = if (isInteracting) 0.80f else 0.68f,
+            stiffness = if (isInteracting) 760f else 380f
         ),
-        label = "liquid_glass_thumb"
+        label = "lg_head"
+    )
+    val tailFraction by animateFloatAsState(
+        targetValue = targetFraction,
+        animationSpec = spring(
+            dampingRatio = 0.70f,
+            stiffness = 175f
+        ),
+        label = "lg_tail"
+    )
+
+    val pressBulge by animateFloatAsState(
+        targetValue = if (isInteracting) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.54f, stiffness = 420f),
+        label = "lg_bulge"
+    )
+    val glassBlend by animateFloatAsState(
+        targetValue = if (isInteracting) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.76f, stiffness = 360f),
+        label = "lg_glass"
     )
 
     val trackTop = if (isDark) garden.paperCard.copy(alpha = 0.66f) else Color.White.copy(alpha = 0.56f)
@@ -268,25 +413,177 @@ fun LiquidGlassSegmentedControl(
             )
             .padding(3.dp)
     ) {
-        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-            val segmentWidth = maxWidth / labels.size
-            val thumbOffsetX = segmentWidth * animatedIndex
+        val currentOnSelect = rememberUpdatedState(onSelect)
+        val currentHeadFraction = rememberUpdatedState(headFraction)
 
-            val thumbTop = if (isDark) Color(0xFF2E6E58).copy(alpha = 0.88f) else garden.bamboo.copy(alpha = 0.86f)
-            val thumbMid = if (isDark) Color(0xFF245947).copy(alpha = 0.94f) else garden.bamboo.copy(alpha = 0.94f)
-            val thumbBot = if (isDark) Color(0xFF1A4235).copy(alpha = 0.94f) else garden.bambooDark.copy(alpha = 0.92f)
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(labels.size) {
+                    val slopPx = with(density) { 6.dp.toPx() }
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val trackW = size.width.toFloat().coerceAtLeast(1f)
+                        val segW = trackW / labels.size
+                        val curHead = currentHeadFraction.value
+                        val thumbCenterPx = (curHead + 0.5f) * segW
+                        val grabOffsetPx = if (abs(down.position.x - thumbCenterPx) <= segW * 0.65f) {
+                            down.position.x - curHead * segW
+                        } else {
+                            segW * 0.5f
+                        }
 
-            // Sliding Liquid Glass Lens Thumb
+                        isInteracting = true
+                        var currentSlot = (down.position.x / segW).toInt().coerceIn(0, labels.lastIndex)
+                        dragFraction = ((down.position.x - grabOffsetPx) / segW).coerceIn(0f, maxIndexFloat)
+                        var dragged = false
+                        var cancelled = false
+
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Main)
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
+                            if (change == null) break
+                            if (change.changedToUpIgnoreConsumed()) break
+                            if (!change.pressed) {
+                                cancelled = true
+                                break
+                            }
+                            if (abs(change.position.x - down.position.x) > slopPx) {
+                                dragged = true
+                                change.consume()
+                            }
+                            val nextFrac = ((change.position.x - grabOffsetPx) / segW).coerceIn(0f, maxIndexFloat)
+                            dragFraction = nextFrac
+                            val hoverSlot = (nextFrac + 0.5f).toInt().coerceIn(0, labels.lastIndex)
+                            if (hoverSlot != currentSlot) {
+                                currentSlot = hoverSlot
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                        }
+
+                        if (!cancelled) {
+                            val finalIdx = if (dragged) {
+                                ((dragFraction ?: curHead) + 0.5f).toInt().coerceIn(0, labels.lastIndex)
+                            } else {
+                                (down.position.x / segW).toInt().coerceIn(0, labels.lastIndex)
+                            }
+                            currentOnSelect.value(finalIdx)
+                        }
+                        isInteracting = false
+                        dragFraction = null
+                    }
+                }
+        ) {
+            if (maxWidth <= 0.dp) return@BoxWithConstraints
+
+            val trackWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+            val segWidthPx = trackWidthPx / labels.size
+
+            // Scheme A: stretched liquid capsule spanning from tail to head + press bulge
+            val rawLeftPx = minOf(headFraction, tailFraction) * segWidthPx
+            val rawRightPx = (maxOf(headFraction, tailFraction) + 1f) * segWidthPx
+            val baseSpanPx = (rawRightPx - rawLeftPx).coerceAtLeast(segWidthPx)
+            val stretchRatio = ((baseSpanPx - segWidthPx) / segWidthPx.coerceAtLeast(1f)).coerceIn(0f, 1.5f)
+
+            val extraWidthPx = segWidthPx * 0.16f * pressBulge
+            val dropletWidthPx = (baseSpanPx + extraWidthPx).coerceIn(segWidthPx * 0.85f, trackWidthPx)
+            val dropletLeftPx = (rawLeftPx - extraWidthPx * 0.5f)
+                .coerceIn(0f, (trackWidthPx - dropletWidthPx).coerceAtLeast(0f))
+            val dropletWidthDp = with(density) { dropletWidthPx.toDp() }
+
+            val targetScaleY = ((if (isInteracting) 0.80f else 1f) - stretchRatio * 0.13f).coerceIn(0.70f, 1f)
+            val dropletScaleY by animateFloatAsState(
+                targetValue = targetScaleY,
+                animationSpec = spring(dampingRatio = 0.54f, stiffness = 420f),
+                label = "lg_scaleY"
+            )
+
+            // Resting jade colors vs Pressed crystal liquid glass colors (Scheme D)
+            val jadeTop = if (isDark) Color(0xFF2E6E58).copy(alpha = 0.90f) else garden.bamboo.copy(alpha = 0.88f)
+            val jadeMid = if (isDark) Color(0xFF245947).copy(alpha = 0.95f) else garden.bamboo.copy(alpha = 0.95f)
+            val jadeBot = if (isDark) Color(0xFF1A4235).copy(alpha = 0.95f) else garden.bambooDark.copy(alpha = 0.93f)
+
+            val glassTop = if (isDark) Color(0xFFBFECE0).copy(alpha = 0.24f) else Color.White.copy(alpha = 0.44f)
+            val glassMid = if (isDark) Color(0xFF4B8E76).copy(alpha = 0.16f) else garden.bambooSoft.copy(alpha = 0.24f)
+            val glassBot = if (isDark) Color(0xFF1A4235).copy(alpha = 0.26f) else Color.White.copy(alpha = 0.22f)
+
+            val thumbTop = lerp(jadeTop, glassTop, glassBlend)
+            val thumbMid = lerp(jadeMid, glassMid, glassBlend)
+            val thumbBot = lerp(jadeBot, glassBot, glassBlend)
+
+            val activeFg = if (isDark) Color(0xFFF3F8F5) else garden.paperCard
+            val lensInk = if (isDark) Color(0xFFEAFBF4) else garden.bambooDark
+            val insideTextColor = lerp(activeFg, lensInk, glassBlend)
+
+            val dropletCenterIdx = (dropletLeftPx + dropletWidthPx * 0.5f) / segWidthPx - 0.5f
+
+            // Layer 1: Base Track Labels
+            Row(
+                modifier = Modifier.fillMaxSize(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                labels.forEachIndexed { index, label ->
+                    val icon = icons?.getOrNull(index)
+                    val dist = abs(index - dropletCenterIdx)
+                    val coverFactor = (1f - (dist / 0.65f)).coerceIn(0f, 1f)
+                    val baseAlpha = (1f - 0.88f * coverFactor).coerceIn(0.08f, 1f)
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .alpha(baseAlpha)
+                            .semantics {
+                                selected = index == selectedIndex
+                                onClick {
+                                    currentOnSelect.value(index)
+                                    true
+                                }
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        if (icon != null) {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = null,
+                                tint = garden.muted,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                        }
+                        Text(
+                            text = label,
+                            fontFamily = FontFamily.Serif,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = fontSize,
+                            color = garden.muted,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+
+            // Layer 2: Floating Hybrid A+D Liquid Droplet + Clipped Optical Magnified Text Layer
+            val trackMaxWidthDp = this@BoxWithConstraints.maxWidth
+            val dropletCenterInRowPx = dropletLeftPx + dropletWidthPx * 0.5f
+            val mag = 1f + 0.20f * glassBlend
+            val magTranslateX = dropletWidthPx * 0.5f - dropletCenterInRowPx * mag
+            val borderTopAlpha = if (isDark) (0.42f + 0.34f * glassBlend) else (0.62f + 0.35f * glassBlend)
+            val borderBotAlpha = 0.45f + 0.35f * glassBlend
+
             Box(
                 modifier = Modifier
-                    .offset(x = thumbOffsetX)
-                    .width(segmentWidth)
+                    .graphicsLayer {
+                        translationX = dropletLeftPx
+                        this.scaleY = dropletScaleY
+                    }
+                    .width(dropletWidthDp)
                     .fillMaxHeight()
                     .shadow(
-                        elevation = 4.dp,
+                        elevation = (4f + 4f * glassBlend).dp,
                         shape = pillShape,
-                        ambientColor = garden.bambooDark.copy(alpha = 0.25f),
-                        spotColor = garden.bambooDark.copy(alpha = 0.35f)
+                        ambientColor = garden.bambooDark.copy(alpha = 0.28f),
+                        spotColor = garden.bambooDark.copy(alpha = 0.38f)
                     )
                     .clip(pillShape)
                     .background(
@@ -298,11 +595,11 @@ fun LiquidGlassSegmentedControl(
                     )
                     .drawWithContent {
                         drawContent()
-                        // Specular top curved liquid reflection inside the lens
+                        // Specular curved liquid meniscus highlight inside the droplet
                         drawRoundRect(
                             brush = Brush.verticalGradient(
-                                0.0f to Color.White.copy(alpha = if (isDark) 0.26f else 0.36f),
-                                0.6f to Color.Transparent
+                                0.0f to Color.White.copy(alpha = (if (isDark) 0.26f else 0.38f) + 0.26f * glassBlend),
+                                0.62f to Color.Transparent
                             ),
                             topLeft = Offset(2.dp.toPx(), 1.dp.toPx()),
                             size = Size(
@@ -311,75 +608,76 @@ fun LiquidGlassSegmentedControl(
                             ),
                             cornerRadius = CornerRadius(size.height / 2f, size.height / 2f)
                         )
-                        // Subtle bottom luminous refraction line
+                        // Luminous gold bottom caustic refraction rim
                         drawRoundRect(
                             brush = Brush.horizontalGradient(
                                 listOf(
                                     Color.Transparent,
-                                    garden.gold.copy(alpha = 0.42f),
+                                    garden.gold.copy(alpha = 0.42f + 0.38f * glassBlend),
                                     Color.Transparent
                                 )
                             ),
-                            topLeft = Offset(size.width * 0.18f, size.height - 2.dp.toPx()),
-                            size = Size(size.width * 0.64f, 1.2.dp.toPx()),
+                            topLeft = Offset(size.width * 0.14f, size.height - 2.2.dp.toPx()),
+                            size = Size(size.width * 0.72f, 1.3.dp.toPx()),
                             cornerRadius = CornerRadius(2f, 2f)
                         )
                     }
                     .border(
-                        width = 0.9.dp,
+                        width = (0.9f + 0.4f * glassBlend).dp,
                         brush = Brush.linearGradient(
                             colors = listOf(
-                                Color.White.copy(alpha = if (isDark) 0.42f else 0.62f),
-                                Color.White.copy(alpha = 0.10f),
-                                garden.gold.copy(alpha = 0.45f)
+                                Color.White.copy(alpha = borderTopAlpha),
+                                Color.White.copy(alpha = 0.14f + 0.20f * glassBlend),
+                                garden.gold.copy(alpha = borderBotAlpha)
                             ),
                             start = Offset(0f, 0f),
                             end = Offset(Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY)
                         ),
                         shape = pillShape
-                    )
-            )
-
-            // Foreground Labels Row
-            Row(
-                modifier = Modifier.fillMaxSize(),
-                verticalAlignment = Alignment.CenterVertically
+                    ),
+                contentAlignment = Alignment.CenterStart
             ) {
-                labels.forEachIndexed { index, label ->
-                    val selected = index == selectedIndex
-                    val icon = icons?.getOrNull(index)
-                    val interaction = remember { MutableInteractionSource() }
-                    val activeFg = if (isDark) Color(0xFFF3F8F5) else garden.paperCard
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .clip(pillShape)
-                            .clickable(
-                                interactionSource = interaction,
-                                indication = null,
-                                onClick = { onSelect(index) }
-                            ),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center
-                    ) {
-                        if (icon != null) {
-                            Icon(
-                                imageVector = icon,
-                                contentDescription = null,
-                                tint = if (selected) activeFg else garden.muted,
-                                modifier = Modifier.size(15.dp)
+                // Clipped synchronized full-width text row magnified optically under the water droplet
+                Row(
+                    modifier = Modifier
+                        .wrapContentWidth(align = Alignment.Start, unbounded = true)
+                        .width(trackMaxWidthDp)
+                        .fillMaxHeight()
+                        .graphicsLayer {
+                            transformOrigin = TransformOrigin(0f, 0.5f)
+                            translationX = magTranslateX
+                            scaleX = mag
+                            scaleY = mag / dropletScaleY.coerceAtLeast(0.68f)
+                        },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    labels.forEachIndexed { index, label ->
+                        val icon = icons?.getOrNull(index)
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            if (icon != null) {
+                                Icon(
+                                    imageVector = icon,
+                                    contentDescription = null,
+                                    tint = insideTextColor,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                            }
+                            Text(
+                                text = label,
+                                fontFamily = FontFamily.Serif,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = fontSize,
+                                color = insideTextColor,
+                                maxLines = 1
                             )
-                            Spacer(Modifier.width(4.dp))
                         }
-                        Text(
-                            text = label,
-                            fontFamily = FontFamily.Serif,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                            fontSize = fontSize,
-                            color = if (selected) activeFg else garden.muted,
-                            maxLines = 1
-                        )
                     }
                 }
             }

@@ -7,6 +7,7 @@ import android.provider.DocumentsContract
 import com.qiyi.companion.data.db.AuthorizedDirectoryEntity
 import com.qiyi.companion.data.db.FileSnapshotEntity
 import com.qiyi.companion.data.db.QiYiDatabase
+import com.qiyi.companion.data.document.DocumentTextExtractor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -164,12 +165,19 @@ class SafFileWorkspaceEngine(
         val entry = resolveChildDoc(treeUri, rootDocId, cleanPath.split('/'))
             ?: throw IllegalArgumentException("未找到文件：「${dir.alias}/$cleanPath」")
         require(!entry.isDirectory) { "「$cleanPath」是文件夹，请改用 device_list_files。" }
-        require(isLikelyTextFile(entry.name, entry.mimeType)) {
-            "「${entry.name}」似乎不是文本文件（MIME: ${entry.mimeType ?: "unknown"}），出于安全仅支持读取文本/笔记/代码类文件。"
+        val isOfficePdf = DocumentTextExtractor.isOfficeOrPdfFile(entry.name, entry.mimeType)
+        require(isLikelyTextFile(entry.name, entry.mimeType) || isOfficePdf) {
+            "「${entry.name}」似乎不是可解析文档（MIME: ${entry.mimeType ?: "unknown"}），仅支持文本、Markdown、代码与 Word(.docx)/PPT(.pptx)/Excel(.xlsx)/PDF(.pdf)。"
         }
 
         val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, entry.docId)
-        val rawText = readUtf8TextBounded(docUri, MAX_READ_BYTES)
+        val rawText = if (isOfficePdf) {
+            val bytes = DocumentTextExtractor.readBoundedBytes(appContext, docUri, entry.name)
+            DocumentTextExtractor.extractFromBytes(entry.name, entry.mimeType, bytes, maxChars = 60_000)
+                .ifBlank { throw IllegalStateException("未能从「${entry.name}」提取出文本（若是扫描版 PDF，请用聊天「+文件」转图片识别）。") }
+        } else {
+            readUtf8TextBounded(docUri, MAX_READ_BYTES)
+        }
         val allLines = rawText.split("\n")
         val fromIdx = (startLine - 1).coerceIn(0, allLines.size)
         val limit = maxLines.coerceIn(1, 400)
@@ -217,9 +225,17 @@ class SafFileWorkspaceEngine(
                     } else {
                         val nameMatched = child.name.contains(needle, ignoreCase = true)
                         var snippet = ""
-                        if (searchContent && isLikelyTextFile(child.name, child.mimeType) && child.size <= 512 * 1024L) {
+                        val isOfficePdf = DocumentTextExtractor.isOfficeOrPdfFile(child.name, child.mimeType)
+                        if (searchContent && ((isLikelyTextFile(child.name, child.mimeType) && child.size <= 512 * 1024L) || (isOfficePdf && child.size <= 8 * 1024 * 1024L))) {
                             val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, child.docId)
-                            val text = runCatching { readUtf8TextBounded(docUri, 64 * 1024) }.getOrDefault("")
+                            val text = runCatching {
+                                if (isOfficePdf) {
+                                    val bytes = DocumentTextExtractor.readBoundedBytes(appContext, docUri, child.name, 8L * 1024L * 1024L)
+                                    DocumentTextExtractor.extractFromBytes(child.name, child.mimeType, bytes, maxChars = 64 * 1024)
+                                } else {
+                                    readUtf8TextBounded(docUri, 64 * 1024)
+                                }
+                            }.getOrDefault("")
                             val hitIdx = text.indexOf(needle, ignoreCase = true)
                             if (hitIdx >= 0) {
                                 val start = (hitIdx - 32).coerceAtLeast(0)

@@ -1,9 +1,15 @@
 package com.qiyi.companion.data.knowledge
 
+import com.qiyi.companion.data.network.awaitResponse
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.IOException
+import java.io.Reader
 import java.net.URI
 import java.util.concurrent.TimeUnit
 
@@ -39,16 +45,28 @@ class WebClipper(
             .get()
             .build()
 
-        httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IllegalStateException("抓取网页失败（HTTP ${resp.code}）。")
+        val call = httpClient.newCall(req)
+        val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { runCatching { call.cancel() } }
+        try {
+            call.awaitResponse().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException("抓取网页失败（HTTP ${resp.code}）。")
+                }
+                val rawBody = resp.body?.charStream()?.use { reader ->
+                    readBoundedBody(reader, MAX_BODY_CHARS)
+                }.orEmpty()
+                extractReadableContent(cleanUrl, rawBody)
             }
-            val rawBody = resp.body?.string().orEmpty().take(500_000)
-            extractReadableContent(cleanUrl, rawBody)
+        } catch (err: IOException) {
+            if (call.isCanceled()) throw CancellationException("网页剪藏已取消", err)
+            throw err
+        } finally {
+            cancelHandle.dispose()
         }
     }
 
     companion object {
+        const val MAX_BODY_CHARS = 500_000
         private val TITLE_REGEX = Regex("""<title[^>]*>([\s\S]*?)</title>""", RegexOption.IGNORE_CASE)
         private val STRIP_BLOCKS_REGEX = Regex(
             """<(script|style|noscript|svg|nav|footer|header|aside|iframe)[^>]*>[\s\S]*?</\1>""",
@@ -59,6 +77,17 @@ class WebClipper(
             RegexOption.IGNORE_CASE
         )
         private val TAG_REGEX = Regex("""<[^>]+>""")
+
+        fun readBoundedBody(reader: Reader, maxChars: Int = MAX_BODY_CHARS): String {
+            val sb = StringBuilder()
+            val buf = CharArray(8192)
+            while (sb.length < maxChars) {
+                val n = reader.read(buf, 0, minOf(buf.size, maxChars - sb.length))
+                if (n <= 0) break
+                sb.append(buf, 0, n)
+            }
+            return sb.toString()
+        }
 
         fun extractReadableContent(url: String, html: String): ClippedWebPage {
             val rawTitle = TITLE_REGEX.find(html)?.groupValues?.getOrNull(1)?.let { decodeEntities(it).trim() }.orEmpty()
