@@ -7,6 +7,7 @@ import androidx.security.crypto.MasterKey
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
@@ -175,7 +176,7 @@ class SecurePreferences(context: Context) {
     fun setComposerSeasonMode(mode: String) {
         val clean = if (mode in setOf("auto", "spring", "summer", "autumn", "winter", "off")) mode else "auto"
         plainPrefs.edit().putString(KEY_COMPOSER_SEASON_MODE, clean).apply()
-        _settings.value = readSnapshot()
+        _settings.update { it.copy(composerSeasonMode = clean) }
     }
 
     fun getSttApiKey(): String = secretPrefs.getString(KEY_STT_API_KEY, "") ?: ""
@@ -186,16 +187,28 @@ class SecurePreferences(context: Context) {
         newApiKey: String?,
         clearApiKey: Boolean
     ) {
+        val cleanUrl = baseUrl.trim().trimEnd('/')
+        val cleanModel = model.trim()
         plainPrefs.edit()
-            .putString(KEY_STT_BASE_URL, baseUrl.trim().trimEnd('/'))
-            .putString(KEY_STT_MODEL, model.trim())
+            .putString(KEY_STT_BASE_URL, cleanUrl)
+            .putString(KEY_STT_MODEL, cleanModel)
             .apply()
         if (clearApiKey) {
             secretPrefs.edit().remove(KEY_STT_API_KEY).apply()
         } else if (!newApiKey.isNullOrBlank()) {
             secretPrefs.edit().putString(KEY_STT_API_KEY, newApiKey.trim()).apply()
         }
-        _settings.value = readSnapshot()
+        _settings.update {
+            it.copy(
+                sttBaseUrl = cleanUrl,
+                sttModel = cleanModel,
+                hasSttApiKey = when {
+                    clearApiKey -> false
+                    !newApiKey.isNullOrBlank() -> true
+                    else -> it.hasSttApiKey
+                }
+            )
+        }
     }
 
     private fun readPromptSnippetsInternal(): List<PromptSnippet> {
@@ -209,12 +222,12 @@ class SecurePreferences(context: Context) {
     fun setFontScalePreset(preset: String) {
         val clean = if (preset in setOf("compact", "standard", "large")) preset else "standard"
         plainPrefs.edit().putString(KEY_FONT_SCALE_PRESET, clean).apply()
-        _settings.value = readSnapshot()
+        _settings.update { it.copy(fontScalePreset = clean) }
     }
 
     fun setHapticFeedbackEnabled(enabled: Boolean) {
         plainPrefs.edit().putBoolean(KEY_HAPTIC_FEEDBACK_ENABLED, enabled).apply()
-        _settings.value = readSnapshot()
+        _settings.update { it.copy(hapticFeedbackEnabled = enabled) }
     }
 
     fun togglePinConversation(conversationId: String): Boolean {
@@ -228,8 +241,9 @@ class SecurePreferences(context: Context) {
             current.add(clean)
             true
         }
-        plainPrefs.edit().putStringSet(KEY_PINNED_CONVERSATION_IDS, current).apply()
-        _settings.value = readSnapshot()
+        val nextSet = current.toSet()
+        plainPrefs.edit().putStringSet(KEY_PINNED_CONVERSATION_IDS, nextSet).apply()
+        _settings.update { it.copy(pinnedConversationIds = nextSet) }
         return pinned
     }
 
@@ -244,9 +258,10 @@ class SecurePreferences(context: Context) {
             content = cleanContent
         )
         list.add(0, item)
-        val encoded = profileJson.encodeToString(ListSerializer(PromptSnippet.serializer()), list.take(24))
+        val capped = list.take(24)
+        val encoded = profileJson.encodeToString(ListSerializer(PromptSnippet.serializer()), capped)
         plainPrefs.edit().putString(KEY_PROMPT_SNIPPETS_JSON, encoded).apply()
-        _settings.value = readSnapshot()
+        _settings.update { it.copy(promptSnippets = capped) }
         return item
     }
 
@@ -254,7 +269,7 @@ class SecurePreferences(context: Context) {
         val list = readPromptSnippetsInternal().filterNot { it.id == snippetId }
         val encoded = profileJson.encodeToString(ListSerializer(PromptSnippet.serializer()), list)
         plainPrefs.edit().putString(KEY_PROMPT_SNIPPETS_JSON, encoded).apply()
-        _settings.value = readSnapshot()
+        _settings.update { it.copy(promptSnippets = list) }
     }
 
     private fun readModelProfilesInternal(): List<ModelProfile> {
@@ -394,8 +409,9 @@ class SecurePreferences(context: Context) {
     }
 
     fun recordLastBackupNow() {
-        plainPrefs.edit().putLong(KEY_LAST_BACKUP_AT, System.currentTimeMillis()).apply()
-        _settings.value = readSnapshot()
+        val now = System.currentTimeMillis()
+        plainPrefs.edit().putLong(KEY_LAST_BACKUP_AT, now).apply()
+        _settings.update { it.copy(lastBackupAt = now) }
     }
 
     private fun applyProfileToActiveSettings(profile: ModelProfile) {
@@ -448,16 +464,28 @@ class SecurePreferences(context: Context) {
         newApiKey: String?,
         clearApiKey: Boolean
     ) {
+        val cleanUrl = baseUrl.trim().trimEnd('/')
+        val cleanSource = source.trim().ifEmpty { "local" }
         plainPrefs.edit()
-            .putString(KEY_MUSIC_BASE_URL, baseUrl.trim().trimEnd('/'))
-            .putString(KEY_MUSIC_SOURCE, source.trim().ifEmpty { "local" })
+            .putString(KEY_MUSIC_BASE_URL, cleanUrl)
+            .putString(KEY_MUSIC_SOURCE, cleanSource)
             .apply()
         if (clearApiKey) {
             secretPrefs.edit().remove(KEY_MUSIC_API_KEY).apply()
         } else if (!newApiKey.isNullOrBlank()) {
             secretPrefs.edit().putString(KEY_MUSIC_API_KEY, newApiKey.trim()).apply()
         }
-        _settings.value = readSnapshot()
+        _settings.update {
+            it.copy(
+                musicBaseUrl = cleanUrl,
+                musicSource = cleanSource,
+                hasMusicApiKey = when {
+                    clearApiKey -> false
+                    !newApiKey.isNullOrBlank() -> true
+                    else -> it.hasMusicApiKey
+                }
+            )
+        }
     }
 
     fun setLinkageFlags(
@@ -470,32 +498,47 @@ class SecurePreferences(context: Context) {
         if (stickerEnabled != null) editor.putBoolean(KEY_STICKER_ENABLED, stickerEnabled)
         if (toolsEnabled != null) editor.putBoolean(KEY_TOOLS_ENABLED, toolsEnabled)
         editor.apply()
-        _settings.value = readSnapshot()
+        _settings.update {
+            it.copy(
+                musicEnabled = musicEnabled ?: it.musicEnabled,
+                stickerEnabled = stickerEnabled ?: it.stickerEnabled,
+                toolsEnabled = toolsEnabled ?: it.toolsEnabled
+            )
+        }
     }
 
     fun setThemeMode(mode: GardenThemeMode) {
         plainPrefs.edit().putString(KEY_THEME, mode.key).apply()
-        _settings.value = readSnapshot()
+        _settings.update { it.copy(themeMode = mode) }
     }
 
     fun setUserAvatar(avatar: String) {
-        plainPrefs.edit().putString(KEY_USER_AVATAR, avatar.trim().take(512)).apply()
-        _settings.value = readSnapshot()
+        val clean = avatar.trim().take(512)
+        plainPrefs.edit().putString(KEY_USER_AVATAR, clean).apply()
+        _settings.update { it.copy(userAvatar = clean) }
     }
 
     fun setCustomPricing(inputPer1M: Double, outputPer1M: Double) {
+        val inFloat = inputPer1M.coerceAtLeast(0.0).toFloat()
+        val outFloat = outputPer1M.coerceAtLeast(0.0).toFloat()
         plainPrefs.edit()
-            .putFloat(KEY_INPUT_PRICE, inputPer1M.coerceAtLeast(0.0).toFloat())
-            .putFloat(KEY_OUTPUT_PRICE, outputPer1M.coerceAtLeast(0.0).toFloat())
+            .putFloat(KEY_INPUT_PRICE, inFloat)
+            .putFloat(KEY_OUTPUT_PRICE, outFloat)
             .apply()
-        _settings.value = readSnapshot()
+        _settings.update {
+            it.copy(
+                customInputPricePer1M = inFloat.toDouble(),
+                customOutputPricePer1M = outFloat.toDouble()
+            )
+        }
     }
 
     fun setContextWindowOverride(tokens: Int) {
+        val clean = tokens.coerceAtLeast(0)
         plainPrefs.edit()
-            .putInt(KEY_CONTEXT_WINDOW_OVERRIDE, tokens.coerceAtLeast(0))
+            .putInt(KEY_CONTEXT_WINDOW_OVERRIDE, clean)
             .apply()
-        _settings.value = readSnapshot()
+        _settings.update { it.copy(contextWindowOverride = clean) }
     }
 
     fun setDeviceAgentSettings(
@@ -504,16 +547,21 @@ class SecurePreferences(context: Context) {
         allowDirectAppLaunch: Boolean? = null,
         floatingOrbEnabled: Boolean? = null
     ) {
+        val cleanSecurityMode = securityMode?.let { if (it == "strict") "strict" else "standard" }
         val editor = plainPrefs.edit()
         if (enabled != null) editor.putBoolean(KEY_DEVICE_AGENT_ENABLED, enabled)
-        if (securityMode != null) {
-            val clean = if (securityMode == "strict") "strict" else "standard"
-            editor.putString(KEY_DEVICE_SECURITY_MODE, clean)
-        }
+        if (cleanSecurityMode != null) editor.putString(KEY_DEVICE_SECURITY_MODE, cleanSecurityMode)
         if (allowDirectAppLaunch != null) editor.putBoolean(KEY_ALLOW_DIRECT_APP_LAUNCH, allowDirectAppLaunch)
         if (floatingOrbEnabled != null) editor.putBoolean(KEY_FLOATING_ORB_ENABLED, floatingOrbEnabled)
         editor.apply()
-        _settings.value = readSnapshot()
+        _settings.update {
+            it.copy(
+                deviceAgentEnabled = enabled ?: it.deviceAgentEnabled,
+                deviceSecurityMode = cleanSecurityMode ?: it.deviceSecurityMode,
+                allowDirectAppLaunch = allowDirectAppLaunch ?: it.allowDirectAppLaunch,
+                floatingOrbEnabled = floatingOrbEnabled ?: it.floatingOrbEnabled
+            )
+        }
     }
 
     fun getLastActivePersonaId(): String =
@@ -553,8 +601,9 @@ class SecurePreferences(context: Context) {
     }
 
     fun setActiveCustomThemeId(themeId: String) {
-        plainPrefs.edit().putString(KEY_ACTIVE_CUSTOM_THEME_ID, themeId.trim()).apply()
-        _settings.value = readSnapshot()
+        val clean = themeId.trim()
+        plainPrefs.edit().putString(KEY_ACTIVE_CUSTOM_THEME_ID, clean).apply()
+        _settings.update { it.copy(activeCustomThemeId = clean) }
     }
 
     fun hasSeededStarterMiniApps(): Boolean =
@@ -644,12 +693,12 @@ class SecurePreferences(context: Context) {
                 .putBoolean(KEY_SAFE_MODE_ACTIVE, true)
                 .putInt(KEY_PENDING_LAUNCH_CRASHES, 0)
                 .commit()
+            _settings.update { it.copy(safeModeActive = true) }
         } else {
             plainPrefs.edit()
                 .putInt(KEY_PENDING_LAUNCH_CRASHES, pending + 1)
                 .commit()
         }
-        _settings.value = readSnapshot()
     }
 
     fun markAppLaunchHealthy() {
@@ -663,7 +712,7 @@ class SecurePreferences(context: Context) {
             .putBoolean(KEY_SAFE_MODE_ACTIVE, false)
             .putInt(KEY_PENDING_LAUNCH_CRASHES, 0)
             .apply()
-        _settings.value = readSnapshot()
+        _settings.update { it.copy(safeModeActive = false) }
     }
 
     fun saveWebSearchSettings(
@@ -675,16 +724,27 @@ class SecurePreferences(context: Context) {
         val cleanProvider = provider.trim().lowercase().takeIf {
             it in setOf("auto", "tavily", "brave", "bocha", "searxng", "disabled")
         } ?: "auto"
+        val cleanEndpoint = endpoint.trim().trimEnd('/')
         plainPrefs.edit()
             .putString(KEY_WEB_SEARCH_PROVIDER, cleanProvider)
-            .putString(KEY_WEB_SEARCH_ENDPOINT, endpoint.trim().trimEnd('/'))
+            .putString(KEY_WEB_SEARCH_ENDPOINT, cleanEndpoint)
             .apply()
         if (clearApiKey) {
             secretPrefs.edit().remove(KEY_WEB_SEARCH_API_KEY).apply()
         } else if (!newApiKey.isNullOrBlank()) {
             secretPrefs.edit().putString(KEY_WEB_SEARCH_API_KEY, newApiKey.trim()).apply()
         }
-        _settings.value = readSnapshot()
+        _settings.update {
+            it.copy(
+                webSearchProvider = cleanProvider,
+                webSearchEndpoint = cleanEndpoint,
+                hasWebSearchApiKey = when {
+                    clearApiKey -> false
+                    !newApiKey.isNullOrBlank() -> true
+                    else -> it.hasWebSearchApiKey
+                }
+            )
+        }
     }
 
     fun setAgentTuningSettings(
@@ -693,13 +753,21 @@ class SecurePreferences(context: Context) {
         backgroundTasksEnabled: Boolean? = null,
         autoCompactContext: Boolean? = null
     ) {
+        val cleanRounds = maxAgentRounds?.coerceIn(0, 50)
         val editor = plainPrefs.edit()
-        if (maxAgentRounds != null) editor.putInt(KEY_MAX_AGENT_ROUNDS, maxAgentRounds.coerceIn(0, 50))
+        if (cleanRounds != null) editor.putInt(KEY_MAX_AGENT_ROUNDS, cleanRounds)
         if (criticEnabled != null) editor.putBoolean(KEY_CRITIC_ENABLED, criticEnabled)
         if (backgroundTasksEnabled != null) editor.putBoolean(KEY_BACKGROUND_TASKS_ENABLED, backgroundTasksEnabled)
         if (autoCompactContext != null) editor.putBoolean(KEY_AUTO_COMPACT_CONTEXT, autoCompactContext)
         editor.apply()
-        _settings.value = readSnapshot()
+        _settings.update {
+            it.copy(
+                maxAgentRounds = cleanRounds ?: it.maxAgentRounds,
+                criticEnabled = criticEnabled ?: it.criticEnabled,
+                backgroundTasksEnabled = backgroundTasksEnabled ?: it.backgroundTasksEnabled,
+                autoCompactContext = autoCompactContext ?: it.autoCompactContext
+            )
+        }
     }
 
     companion object {

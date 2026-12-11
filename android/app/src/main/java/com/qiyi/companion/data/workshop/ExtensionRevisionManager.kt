@@ -8,7 +8,6 @@ import com.qiyi.companion.data.db.MiniAppEntity
 import com.qiyi.companion.data.db.PersonaEntity
 import com.qiyi.companion.data.db.QiYiDatabase
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -93,9 +92,6 @@ data class PersonaSnapshotPayload(
 class ExtensionRevisionManager(
     private val db: QiYiDatabase
 ) {
-    fun observeRevisions(assetType: String, assetId: String): Flow<List<ExtensionRevisionEntity>> =
-        db.extensionRevisionDao().observeByAssetKey(assetKey(assetType, assetId))
-
     suspend fun listRevisions(assetType: String, assetId: String): List<ExtensionRevisionEntity> =
         withContext(Dispatchers.IO) {
             db.extensionRevisionDao().listByAssetKey(assetKey(assetType, assetId))

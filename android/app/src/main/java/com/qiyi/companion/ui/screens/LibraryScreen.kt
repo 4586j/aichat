@@ -843,14 +843,19 @@ private fun MemoryGraphTabContent(viewModel: QiYiViewModel) {
     var chunkPreviewTitle by remember { mutableStateOf<String?>(null) }
     var chunkPreviewItems by remember { mutableStateOf<List<KnowledgeChunkEntity>>(emptyList()) }
 
-    val graphModel = remember(triples, documents, memories, docTagsMap, selectedFilter) {
-        StarGraphEngine.buildGraph(
-            triples = triples,
-            documents = documents,
-            memories = memories,
-            docTagsMap = docTagsMap,
-            filterKind = selectedFilter
-        )
+    val graphModel by androidx.compose.runtime.produceState(
+        initialValue = com.qiyi.companion.data.knowledge.StarGraphModel(emptyList(), emptyList()),
+        triples, documents, memories, docTagsMap, selectedFilter
+    ) {
+        value = withContext(Dispatchers.Default) {
+            StarGraphEngine.buildGraph(
+                triples = triples,
+                documents = documents,
+                memories = memories,
+                docTagsMap = docTagsMap,
+                filterKind = selectedFilter
+            )
+        }
     }
 
     Column(modifier = Modifier.fillMaxSize()) {

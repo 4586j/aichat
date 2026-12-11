@@ -166,10 +166,19 @@ object AvatarImageHelper {
         return file.absolutePath
     }
 
+    private val avatarCacheLock = Any()
+    private val avatarBitmapCache = object : LinkedHashMap<String, ImageBitmap>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ImageBitmap>?): Boolean = size > 48
+    }
+
     fun decodeAvatarBitmap(avatarValue: String?): ImageBitmap? {
         val v = avatarValue?.trim().orEmpty()
         if (v.isEmpty()) return null
-        return runCatching {
+        val cacheKey = if (v.startsWith("data:image/")) "b64:${v.length}:${v.hashCode()}" else v
+        synchronized(avatarCacheLock) {
+            avatarBitmapCache[cacheKey]?.let { return it }
+        }
+        val decoded = runCatching {
             when {
                 v.startsWith("data:image/") -> {
                     val comma = v.indexOf(',')
@@ -187,5 +196,11 @@ object AvatarImageHelper {
                 else -> null
             }
         }.getOrNull()
+        if (decoded != null) {
+            synchronized(avatarCacheLock) {
+                avatarBitmapCache[cacheKey] = decoded
+            }
+        }
+        return decoded
     }
 }

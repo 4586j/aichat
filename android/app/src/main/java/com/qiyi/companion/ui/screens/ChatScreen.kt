@@ -157,7 +157,6 @@ import com.qiyi.companion.data.usage.UsageAnalytics
 import com.qiyi.companion.ui.QiYiViewModel
 import com.qiyi.companion.ui.QuotaCheckpointState
 import com.qiyi.companion.ui.StreamingState
-import com.qiyi.companion.ui.theme.BegoniaPlaqueShape
 import com.qiyi.companion.ui.theme.CinnabarPillButton
 import com.qiyi.companion.ui.theme.GardenMarkdownText
 import com.qiyi.companion.ui.theme.GardenSealAvatar
@@ -196,7 +195,6 @@ fun ChatScreen(
     val activePersonaId by viewModel.activePersonaId.collectAsStateWithLifecycle()
     val activeConversationId by viewModel.activeConversationId.collectAsStateWithLifecycle()
     val activeConversation by viewModel.activeConversation.collectAsStateWithLifecycle()
-    val allConversations by viewModel.allConversations.collectAsStateWithLifecycle()
     val messages by viewModel.messages.collectAsStateWithLifecycle()
     val streaming by viewModel.streaming.collectAsStateWithLifecycle()
     val quotaCheckpoint by viewModel.quotaCheckpoint.collectAsStateWithLifecycle()
@@ -1031,6 +1029,7 @@ fun ChatScreen(
                     modifier = Modifier.fillMaxSize()
                 )
             }
+            val sharedMiniAppLookup = remember(miniApps) { miniApps.associateBy { it.slug.lowercase() } }
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
@@ -1068,7 +1067,7 @@ fun ChatScreen(
                             onWriteAsMail(title, msg.content)
                         },
                         onPreviewImage = { path -> lightboxImagePath = path },
-                        miniAppLookup = remember(miniApps) { miniApps.associateBy { it.slug.lowercase() } },
+                        miniAppLookup = sharedMiniAppLookup,
                         onOpenMiniApp = onOpenMiniApp,
                         onCopyRichText = { text, notice ->
                             clipboard.setText(AnnotatedString(text))
@@ -3435,14 +3434,6 @@ private fun ImageLightboxDialog(
             }
         }
     }
-}
-
-/**
- * Preserved helper alias used by PersonasScreen.
- */
-@Composable
-fun AvatarBadge(avatar: String, size: Int) {
-    GardenSealAvatar(label = avatar, size = size.dp)
 }
 
 @Composable

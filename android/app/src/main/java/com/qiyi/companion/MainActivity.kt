@@ -296,11 +296,10 @@ private fun QiYiAppRoot(
         viewModel.markAppLaunchHealthy()
     }
 
-    val allMiniApps by viewModel.miniApps.collectAsStateWithLifecycle()
-    LaunchedEffect(launchMiniAppSlug, allMiniApps) {
+    LaunchedEffect(launchMiniAppSlug, miniApps) {
         val targetSlug = launchMiniAppSlug?.trim().orEmpty()
-        if (targetSlug.isNotEmpty() && allMiniApps.isNotEmpty()) {
-            val found = allMiniApps.firstOrNull { it.slug.equals(targetSlug, ignoreCase = true) }
+        if (targetSlug.isNotEmpty() && miniApps.isNotEmpty()) {
+            val found = miniApps.firstOrNull { it.slug.equals(targetSlug, ignoreCase = true) }
             if (found != null) {
                 activeMiniApp = found
             } else {

@@ -5,7 +5,6 @@ import com.qiyi.companion.data.db.MemoryEntity
 import com.qiyi.companion.data.db.MemoryTripleEntity
 import kotlin.math.PI
 import kotlin.math.cos
-import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
@@ -48,6 +47,9 @@ data class StarGraphModel(
  */
 object StarGraphEngine {
 
+    private val WHITESPACE_REGEX = Regex("\\s+")
+    private const val MAX_TRIPLES = 180
+
     private data class MutableNode(
         val id: String,
         val title: String,
@@ -87,7 +89,7 @@ object StarGraphEngine {
         // 1. Relationship Triples -> Golden ENTITY stars
         val includeEntities = filterKind == null || filterKind == StarNodeKind.ENTITY
         if (includeEntities) {
-            for (t in triples) {
+            for (t in triples.take(MAX_TRIPLES)) {
                 val subj = t.subject.trim()
                 val obj = t.objectValue.trim()
                 val pred = t.predicate.trim().ifEmpty { "关联" }
@@ -159,7 +161,7 @@ object StarGraphEngine {
             val catMap = mapOf("fact" to "事实", "preference" to "偏好", "event" to "经历", "relationship" to "关系", "habit" to "习惯", "plan" to "计划")
             for (mem in memories.take(60)) {
                 val memNodeId = "mem:${mem.id}"
-                val clean = mem.content.trim().replace(Regex("\\s+"), " ")
+                val clean = mem.content.trim().replace(WHITESPACE_REGEX, " ")
                 val shortTitle = if (clean.length > 14) clean.take(14) + "…" else clean
                 val catLabel = catMap[mem.category] ?: mem.category
                 val pinMark = if (mem.isPinned) " · 置顶" else ""
@@ -196,16 +198,24 @@ object StarGraphEngine {
         // 4. Cross-domain semantic links (when showing unified constellation)
         if (filterKind == null) {
             val entityNodes = nodeMap.values.filter { it.kind == StarNodeKind.ENTITY && it.title.length >= 2 }
-            for (ent in entityNodes) {
-                val needle = ent.title.lowercase()
-                for ((docNodeId, doc) in docNodes) {
-                    if (doc.title.lowercase().contains(needle) || doc.sourceName.lowercase().contains(needle)) {
-                        addEdge(ent.id, docNodeId, "相关文档")
-                    }
+            if (entityNodes.isNotEmpty()) {
+                val docSearchable = docNodes.map { (id, doc) ->
+                    Triple(id, doc.title.lowercase(), doc.sourceName.lowercase())
                 }
-                for ((memNodeId, mem) in memNodes) {
-                    if (mem.content.lowercase().contains(needle)) {
-                        addEdge(ent.id, memNodeId, "相关记忆")
+                val memSearchable = memNodes.map { (id, mem) ->
+                    id to mem.content.lowercase()
+                }
+                for (ent in entityNodes) {
+                    val needle = ent.title.lowercase()
+                    for ((docNodeId, lowTitle, lowSource) in docSearchable) {
+                        if (lowTitle.contains(needle) || lowSource.contains(needle)) {
+                            addEdge(ent.id, docNodeId, "相关文档")
+                        }
+                    }
+                    for ((memNodeId, lowContent) in memSearchable) {
+                        if (lowContent.contains(needle)) {
+                            addEdge(ent.id, memNodeId, "相关记忆")
+                        }
                     }
                 }
             }
@@ -216,75 +226,101 @@ object StarGraphEngine {
 
         // 5. Deterministic Golden-Angle Spiral initial positions + Fruchterman-Reingold layout
         val goldenAngle = 2.3999632f // ~137.5 deg
-        list.forEachIndexed { idx, node ->
-            val r = if (list.size == 1) 0f else 52f * sqrt((idx + 1).toFloat())
+        val nCount = list.size
+        val xs = FloatArray(nCount)
+        val ys = FloatArray(nCount)
+        val dxs = FloatArray(nCount)
+        val dys = FloatArray(nCount)
+        for (idx in 0 until nCount) {
+            val r = if (nCount == 1) 0f else 52f * sqrt((idx + 1).toFloat())
             val theta = idx * goldenAngle
-            node.x = cos(theta) * r
-            node.y = sin(theta) * r
+            xs[idx] = cos(theta) * r
+            ys[idx] = sin(theta) * r
         }
 
-        if (list.size > 1) {
+        if (nCount > 1) {
             val area = 720f * 720f
-            val k = sqrt(area / list.size.toFloat()).coerceIn(65f, 180f)
+            val k = sqrt(area / nCount.toFloat()).coerceIn(65f, 180f)
+            val kSq = k * k
+            val invAttractDenom = 1f / (k * 1.15f)
             val iterations = 55
-            val indexById = list.mapIndexed { idx, n -> n.id to idx }.toMap()
+            val indexById = HashMap<String, Int>(nCount * 2)
+            for (idx in 0 until nCount) indexById[list[idx].id] = idx
+
+            // Pre-resolve edges to primitive IntArrays once (eliminates 55 * 2E String HashMap lookups)
+            val edgeFrom = IntArray(edges.size)
+            val edgeTo = IntArray(edges.size)
+            var edgeCount = 0
+            for (e in edges) {
+                val ui = indexById[e.fromId] ?: continue
+                val vi = indexById[e.toId] ?: continue
+                edgeFrom[edgeCount] = ui
+                edgeTo[edgeCount] = vi
+                edgeCount++
+            }
 
             for (iter in 0 until iterations) {
                 val temp = 110f * (1f - iter.toFloat() / iterations)
-                for (n in list) {
-                    n.dx = 0f
-                    n.dy = 0f
-                }
+                dxs.fill(0f)
+                dys.fill(0f)
 
-                // Repulsive forces between all pairs
-                for (i in list.indices) {
-                    val u = list[i]
-                    for (j in i + 1 until list.size) {
-                        val v = list[j]
-                        var vx = u.x - v.x
-                        var vy = u.y - v.y
-                        var dist = hypot(vx, vy)
-                        if (dist < 0.1f) {
+                // Repulsive forces between all pairs using fast sqrt instead of JNI StrictMath.hypot
+                for (i in 0 until nCount) {
+                    val uxi = xs[i]
+                    val uyi = ys[i]
+                    var udx = dxs[i]
+                    var udy = dys[i]
+                    for (j in i + 1 until nCount) {
+                        var vx = uxi - xs[j]
+                        var vy = uyi - ys[j]
+                        val distSq = vx * vx + vy * vy
+                        val fx: Float
+                        val fy: Float
+                        if (distSq < 0.01f) {
                             vx = 1f
                             vy = 0.5f
-                            dist = 1.12f
+                            val scaleF = kSq / (1.12f * 1.12f)
+                            fx = vx * scaleF
+                            fy = vy * scaleF
+                        } else {
+                            // (vx / dist) * (k^2 / dist) == vx * k^2 / distSq (saves sqrt completely!)
+                            val scaleF = kSq / distSq
+                            fx = vx * scaleF
+                            fy = vy * scaleF
                         }
-                        val force = (k * k) / dist
-                        val fx = (vx / dist) * force
-                        val fy = (vy / dist) * force
-                        u.dx += fx
-                        u.dy += fy
-                        v.dx -= fx
-                        v.dy -= fy
+                        udx += fx
+                        udy += fy
+                        dxs[j] -= fx
+                        dys[j] -= fy
                     }
+                    dxs[i] = udx
+                    dys[i] = udy
                 }
 
-                // Attractive forces along edges
-                for (e in edges) {
-                    val ui = indexById[e.fromId] ?: continue
-                    val vi = indexById[e.toId] ?: continue
-                    val u = list[ui]
-                    val v = list[vi]
-                    val vx = u.x - v.x
-                    val vy = u.y - v.y
-                    val dist = hypot(vx, vy).coerceAtLeast(1f)
-                    val force = (dist * dist) / (k * 1.15f)
-                    val fx = (vx / dist) * force
-                    val fy = (vy / dist) * force
-                    u.dx -= fx
-                    u.dy -= fy
-                    v.dx += fx
-                    v.dy += fy
+                // Attractive forces along edges: (vx / dist) * (dist^2 / (k*1.15)) == vx * dist / (k*1.15)
+                for (eIdx in 0 until edgeCount) {
+                    val ui = edgeFrom[eIdx]
+                    val vi = edgeTo[eIdx]
+                    val vx = xs[ui] - xs[vi]
+                    val vy = ys[ui] - ys[vi]
+                    val dist = sqrt(vx * vx + vy * vy).coerceAtLeast(1f)
+                    val factor = dist * invAttractDenom
+                    val fx = vx * factor
+                    val fy = vy * factor
+                    dxs[ui] -= fx
+                    dys[ui] -= fy
+                    dxs[vi] += fx
+                    dys[vi] += fy
                 }
 
-                // Gentle gravity toward center so disconnected components stay in a pleasing galaxy
-                for (n in list) {
-                    n.dx -= n.x * 0.06f
-                    n.dy -= n.y * 0.06f
-                    val disp = hypot(n.dx, n.dy).coerceAtLeast(0.001f)
-                    val step = min(disp, temp)
-                    n.x += (n.dx / disp) * step
-                    n.y += (n.dy / disp) * step
+                // Gentle gravity toward center
+                for (i in 0 until nCount) {
+                    val dx = dxs[i] - xs[i] * 0.06f
+                    val dy = dys[i] - ys[i] * 0.06f
+                    val disp = sqrt(dx * dx + dy * dy).coerceAtLeast(0.001f)
+                    val step = min(disp, temp) / disp
+                    xs[i] += dx * step
+                    ys[i] += dy * step
                 }
             }
 
@@ -293,21 +329,26 @@ object StarGraphEngine {
             var maxX = Float.NEGATIVE_INFINITY
             var minY = Float.POSITIVE_INFINITY
             var maxY = Float.NEGATIVE_INFINITY
-            for (n in list) {
-                if (n.x < minX) minX = n.x
-                if (n.x > maxX) maxX = n.x
-                if (n.y < minY) minY = n.y
-                if (n.y > maxY) maxY = n.y
+            for (i in 0 until nCount) {
+                val x = xs[i]
+                val y = ys[i]
+                if (x < minX) minX = x
+                if (x > maxX) maxX = x
+                if (y < minY) minY = y
+                if (y > maxY) maxY = y
             }
             val cx = (minX + maxX) / 2f
             val cy = (minY + maxY) / 2f
             val maxSpan = max(maxX - minX, maxY - minY).coerceAtLeast(1f)
-            val targetSpan = min(780f, max(220f, list.size * 34f))
+            val targetSpan = min(780f, max(220f, nCount * 34f))
             val scale = targetSpan / maxSpan
-            for (n in list) {
-                n.x = (n.x - cx) * scale
-                n.y = (n.y - cy) * scale
+            for (i in 0 until nCount) {
+                list[i].x = (xs[i] - cx) * scale
+                list[i].y = (ys[i] - cy) * scale
             }
+        } else {
+            list[0].x = xs[0]
+            list[0].y = ys[0]
         }
 
         val finalNodes = list.map {
@@ -333,11 +374,13 @@ object StarGraphEngine {
         hitRadiusWorld: Float = 38f
     ): StarNode? {
         var best: StarNode? = null
-        var bestDist = hitRadiusWorld
+        var bestDistSq = hitRadiusWorld * hitRadiusWorld
         for (n in nodes) {
-            val d = hypot(n.x - worldX, n.y - worldY)
-            if (d <= bestDist) {
-                bestDist = d
+            val dx = n.x - worldX
+            val dy = n.y - worldY
+            val dSq = dx * dx + dy * dy
+            if (dSq <= bestDistSq) {
+                bestDistSq = dSq
                 best = n
             }
         }

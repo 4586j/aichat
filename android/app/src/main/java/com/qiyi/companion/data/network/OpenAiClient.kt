@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -45,6 +46,7 @@ import java.io.IOException
 import java.net.URI
 import java.util.TreeMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -716,8 +718,6 @@ class OpenAiClient(
         val toolAccumulators = TreeMap<Int, ToolCallAccumulator>()
         var roundUsage: StreamChunk.Usage? = null
         var finishReason = ""
-        val reasoningDeltas = mutableListOf<String>()
-        val contentDeltas = mutableListOf<String>()
 
         return resp.use { activeResp ->
             if (activeResp.code == 400 || activeResp.code == 422) {
@@ -764,11 +764,13 @@ class OpenAiClient(
                     onContent(content)
                 }
             } else {
-                // Stream SSE chunks on IO while emitting deltas immediately downstream
+                // Stream SSE chunks on IO concurrently while emitting deltas immediately downstream
                 val sseEvents = kotlinx.coroutines.channels.Channel<Pair<Boolean, String>>(
                     capacity = kotlinx.coroutines.channels.Channel.UNLIMITED
                 )
-                withContext(Dispatchers.IO) {
+                val sawToolCalls = AtomicBoolean(false)
+                coroutineScope {
+                    val readerJob = launch(Dispatchers.IO) {
                     val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { runCatching { activeCall.cancel() } }
                     try {
                         body.charStream().buffered().use { reader ->
@@ -792,11 +794,11 @@ class OpenAiClient(
                                 val reasoning = delta["reasoning_content"]?.jsonPrimitive?.contentOrNull
                                     ?: delta["reasoning"]?.jsonPrimitive?.contentOrNull
                                 if (!reasoning.isNullOrEmpty()) {
-                                    reasoningDeltas.add(reasoning)
                                     sseEvents.trySend(true to reasoning)
                                 }
                                 val deltaToolCalls = delta["tool_calls"] as? JsonArray
                                 if (deltaToolCalls != null) {
+                                    if (deltaToolCalls.isNotEmpty()) sawToolCalls.set(true)
                                     for ((pos, callEl) in deltaToolCalls.withIndex()) {
                                         val callObj = callEl as? JsonObject ?: continue
                                         val index = callObj["index"]?.jsonPrimitive?.intOrNull ?: pos
@@ -813,8 +815,9 @@ class OpenAiClient(
                                 val content = delta["content"]?.jsonPrimitive?.contentOrNull
                                 if (!content.isNullOrEmpty()) {
                                     contentBuf.append(content)
-                                    contentDeltas.add(content)
-                                    sseEvents.trySend(false to content)
+                                    if (!sawToolCalls.get()) {
+                                        sseEvents.trySend(false to content)
+                                    }
                                 }
                             }
                         }
@@ -825,13 +828,15 @@ class OpenAiClient(
                         cancelHandle.dispose()
                         sseEvents.close()
                     }
-                }
-                for ((isReasoning, text) in sseEvents) {
-                    if (isReasoning) {
-                        onReasoning(text)
-                    } else if (toolAccumulators.isEmpty()) {
-                        onContent(text)
                     }
+                    for ((isReasoning, text) in sseEvents) {
+                        if (isReasoning) {
+                            onReasoning(text)
+                        } else if (!sawToolCalls.get()) {
+                            onContent(text)
+                        }
+                    }
+                    readerJob.join()
                 }
             }
 
@@ -1035,34 +1040,6 @@ class OpenAiClient(
             isQuotaLimit = code == 429 || code == 402,
             retryAfterSeconds = retrySecs
         )
-    }
-
-    suspend fun fetchAvailableModels(
-        baseUrl: String,
-        apiKey: String
-    ): List<String> = withContext(Dispatchers.IO) {
-        val normalized = normalizeBaseUrl(baseUrl, hasApiKey = apiKey.isNotBlank())
-        val reqBuilder = Request.Builder()
-            .url("$normalized/models")
-            .get()
-            .header("Accept", "application/json")
-        if (apiKey.isNotBlank()) {
-            reqBuilder.header("Authorization", "Bearer ${apiKey.trim()}")
-        }
-        val response = httpClient.newCall(reqBuilder.build()).execute()
-        response.use { resp ->
-            val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                throw ModelServiceException("拉取模型列表失败（HTTP ${resp.code}）：${raw.take(180).ifBlank { "请求失败" }}")
-            }
-            val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
-                ?: throw ModelServiceException("模型列表响应格式无法解析。")
-            val dataArr = obj["data"] as? JsonArray ?: JsonArray(emptyList())
-            dataArr.mapNotNull { item ->
-                runCatching { item.jsonObject["id"]?.jsonPrimitive?.contentOrNull?.trim() }.getOrNull()
-                    ?.takeIf { it.isNotEmpty() }
-            }.distinct().sorted().take(120)
-        }
     }
 
     suspend fun transcribeAudio(

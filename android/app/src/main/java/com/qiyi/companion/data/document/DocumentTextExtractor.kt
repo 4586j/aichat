@@ -249,16 +249,14 @@ object DocumentTextExtractor {
         }.getOrDefault(0)
     }
 
-    private fun renderScannedPdfPages(
+    private inline fun forEachRenderedPdfPage(
         context: Context,
         uri: Uri,
-        displayName: String,
-        maxPages: Int
-    ): Pair<Int, List<Triple<String, String, String>>> {
-        val pages = mutableListOf<Triple<String, String, String>>()
+        maxPages: Int,
+        jpegQuality: Int,
+        onPage: (pageIndex: Int, jpgBytes: ByteArray) -> Unit
+    ): Int {
         var totalPages = 0
-        val imgDir = File(context.filesDir, "chat_images").apply { mkdirs() }
-
         context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
             PdfRenderer(pfd).use { renderer ->
                 totalPages = renderer.pageCount
@@ -274,24 +272,37 @@ object DocumentTextExtractor {
                             Canvas(bmp).drawColor(android.graphics.Color.WHITE)
                             page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                             val jpgOut = ByteArrayOutputStream()
-                            bmp.compress(Bitmap.CompressFormat.JPEG, 84, jpgOut)
-                            val jpgBytes = jpgOut.toByteArray()
-                            val destFile = File(imgDir, "pdf_${UUID.randomUUID()}.jpg")
-                            destFile.writeBytes(jpgBytes)
-                            val b64 = Base64.encodeToString(jpgBytes, Base64.NO_WRAP)
-                            pages.add(
-                                Triple(
-                                    "${displayName}_第${i + 1}页.jpg",
-                                    "data:image/jpeg;base64,$b64",
-                                    destFile.absolutePath
-                                )
-                            )
+                            bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, jpgOut)
+                            onPage(i, jpgOut.toByteArray())
                         } finally {
                             bmp.recycle()
                         }
                     }
                 }
             }
+        }
+        return totalPages
+    }
+
+    private fun renderScannedPdfPages(
+        context: Context,
+        uri: Uri,
+        displayName: String,
+        maxPages: Int
+    ): Pair<Int, List<Triple<String, String, String>>> {
+        val pages = mutableListOf<Triple<String, String, String>>()
+        val imgDir = File(context.filesDir, "chat_images").apply { mkdirs() }
+        val totalPages = forEachRenderedPdfPage(context, uri, maxPages, jpegQuality = 84) { i, jpgBytes ->
+            val destFile = File(imgDir, "pdf_${UUID.randomUUID()}.jpg")
+            destFile.writeBytes(jpgBytes)
+            val b64 = Base64.encodeToString(jpgBytes, Base64.NO_WRAP)
+            pages.add(
+                Triple(
+                    "${displayName}_第${i + 1}页.jpg",
+                    "data:image/jpeg;base64,$b64",
+                    destFile.absolutePath
+                )
+            )
         }
         return totalPages to pages
     }
@@ -306,29 +317,9 @@ object DocumentTextExtractor {
         maxPages: Int = 12
     ): List<Pair<Int, String>> {
         val outPages = mutableListOf<Pair<Int, String>>()
-        context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-            PdfRenderer(pfd).use { renderer ->
-                val limit = minOf(renderer.pageCount, maxPages.coerceIn(1, 20))
-                for (i in 0 until limit) {
-                    renderer.openPage(i).use { page ->
-                        val maxSide = 1280f
-                        val scale = minOf(2f, maxSide / maxOf(page.width, page.height).coerceAtLeast(1))
-                        val w = (page.width * scale).toInt().coerceAtLeast(1)
-                        val h = (page.height * scale).toInt().coerceAtLeast(1)
-                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                        try {
-                            Canvas(bmp).drawColor(android.graphics.Color.WHITE)
-                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                            val jpgOut = ByteArrayOutputStream()
-                            bmp.compress(Bitmap.CompressFormat.JPEG, 82, jpgOut)
-                            val b64 = Base64.encodeToString(jpgOut.toByteArray(), Base64.NO_WRAP)
-                            outPages.add((i + 1) to "data:image/jpeg;base64,$b64")
-                        } finally {
-                            bmp.recycle()
-                        }
-                    }
-                }
-            }
+        forEachRenderedPdfPage(context, uri, maxPages.coerceIn(1, 20), jpegQuality = 82) { i, jpgBytes ->
+            val b64 = Base64.encodeToString(jpgBytes, Base64.NO_WRAP)
+            outPages.add((i + 1) to "data:image/jpeg;base64,$b64")
         }
         return outPages
     }
@@ -850,6 +841,38 @@ object PdfStreamTextExtractor {
         var usesTwoByteCodes: Boolean = false
     }
 
+    private val WINDOWS_1252: Charset = Charset.forName("windows-1252")
+    private val STREAM_END_KEYWORDS = listOf("stream", "endobj")
+    private val OBJ_REGEX = Regex("""(\d+)\s+(\d+)\s+obj\b""")
+    private val DIRECT_LENGTH_REGEX = Regex("""/Length\s+(\d+)(?!\s+\d+\s+R)""")
+    private val TYPE_OBJSTM_REGEX = Regex("""/Type\s*/ObjStm\b""")
+    private val OBJSTM_N_REGEX = Regex("""/N\s+(\d+)""")
+    private val OBJSTM_FIRST_REGEX = Regex("""/First\s+(\d+)""")
+    private val WHITESPACE_SPLIT_REGEX = Regex("""\s+""")
+    private val TYPE_CATALOG_REGEX = Regex("""/Type\s*/Catalog\b""")
+    private val PAGES_REF_REGEX = Regex("""/Pages\s+(\d+)\s+\d+\s+R""")
+    private val RESOURCES_INLINE_OR_REF_REGEX = Regex("""/Resources\s*(<<[\s\S]*?>>|\d+\s+\d+\s+R)""")
+    private val KIDS_ARRAY_REGEX = Regex("""/Kids\s*\[([^\]]*)\]""")
+    private val INDIRECT_REF_REGEX = Regex("""(\d+)\s+\d+\s+R""")
+    private val TYPE_PAGE_REGEX = Regex("""/Type\s*/Page\b""")
+    private val TYPE_PAGE_ONLY_REGEX = Regex("""/Type\s*/Page\b(?!s)""")
+    private val CONTENTS_ARRAY_REGEX = Regex("""/Contents\s*\[([^\]]*)\]""")
+    private val CONTENTS_SINGLE_REGEX = Regex("""/Contents\s+(\d+)\s+\d+\s+R""")
+    private val FONT_REF_ENTRY_REGEX = Regex("""/([A-Za-z0-9_+.-]+)\s+(\d+)\s+\d+\s+R""")
+    private val TO_UNICODE_REF_REGEX = Regex("""/ToUnicode\s+(\d+)\s+\d+\s+R""")
+    private val RESOURCES_REF_REGEX = Regex("""/Resources\s+(\d+)\s+\d+\s+R""")
+    private val FONT_DICT_REF_REGEX = Regex("""/Font\s+(\d+)\s+\d+\s+R""")
+    private val FONT_DICT_INLINE_REGEX = Regex("""/Font\s*<<""")
+    private val PREDICTOR_REGEX = Regex("""/Predictor\s+(\d+)""")
+    private val COLUMNS_REGEX = Regex("""/Columns\s+(\d+)""")
+    private val BF_CHAR_REGEX = Regex("""beginbfchar\s*([\s\S]*?)\s*endbfchar""")
+    private val HEX_PAIR_REGEX = Regex("""<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>""")
+    private val BF_RANGE_REGEX = Regex("""beginbfrange\s*([\s\S]*?)\s*endbfrange""")
+    private val ARR_RANGE_REGEX = Regex("""<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*\[([^\]]*)\]""")
+    private val HEX_TOKEN_REGEX = Regex("""<([0-9A-Fa-f]+)>""")
+    private val SEQ_RANGE_REGEX = Regex("""<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>""")
+    private val MULTI_NEWLINE_REGEX = Regex("""\n{3,}""")
+
     fun extract(bytes: ByteArray, maxChars: Int = 120_000): String {
         val latin = String(bytes, Charsets.ISO_8859_1)
         val pdfIdx = latin.indexOf("%PDF-")
@@ -909,11 +932,10 @@ object PdfStreamTextExtractor {
 
     private fun parseIndirectObjects(bytes: ByteArray, latin: String): MutableMap<Int, PdfObj> {
         val objects = LinkedHashMap<Int, PdfObj>()
-        val objRegex = Regex("""(\d+)\s+(\d+)\s+obj\b""")
         var pos = 0
 
         while (pos < latin.length) {
-            val match = objRegex.find(latin, pos) ?: break
+            val match = OBJ_REGEX.find(latin, pos) ?: break
             val objId = match.groupValues[1].toIntOrNull()
             if (objId == null) {
                 pos = match.range.last + 1
@@ -922,7 +944,7 @@ object PdfStreamTextExtractor {
             var cursor = match.range.last + 1
 
             // Scan header dictionary and check whether a `stream` precedes `endobj`
-            val streamWord = findNextKeywordOutsideLiterals(latin, cursor, listOf("stream", "endobj"))
+            val streamWord = findNextKeywordOutsideLiterals(latin, cursor, STREAM_END_KEYWORDS)
             if (streamWord == null) {
                 pos = cursor
                 continue
@@ -940,7 +962,7 @@ object PdfStreamTextExtractor {
             if (streamStart < latin.length && latin[streamStart] == '\r') streamStart++
             if (streamStart < latin.length && latin[streamStart] == '\n') streamStart++
 
-            val directLen = Regex("""/Length\s+(\d+)(?!\s+\d+\s+R)""").find(header)?.groupValues?.get(1)?.toIntOrNull()
+            val directLen = DIRECT_LENGTH_REGEX.find(header)?.groupValues?.get(1)?.toIntOrNull()
             val endStreamIdx = if (directLen != null && directLen >= 0 && streamStart + directLen <= bytes.size) {
                 val probe = latin.indexOf("endstream", streamStart + directLen)
                 if (probe >= 0 && probe - (streamStart + directLen) <= 16) probe
@@ -1001,15 +1023,15 @@ object PdfStreamTextExtractor {
 
     private fun unpackObjectStreams(objects: MutableMap<Int, PdfObj>) {
         val objStmList = objects.values.filter {
-            it.streamBytes != null && Regex("""/Type\s*/ObjStm\b""").containsMatchIn(it.headerText)
+            it.streamBytes != null && TYPE_OBJSTM_REGEX.containsMatchIn(it.headerText)
         }
         for (stm in objStmList) {
-            val n = Regex("""/N\s+(\d+)""").find(stm.headerText)?.groupValues?.get(1)?.toIntOrNull() ?: continue
-            val first = Regex("""/First\s+(\d+)""").find(stm.headerText)?.groupValues?.get(1)?.toIntOrNull() ?: continue
+            val n = OBJSTM_N_REGEX.find(stm.headerText)?.groupValues?.get(1)?.toIntOrNull() ?: continue
+            val first = OBJSTM_FIRST_REGEX.find(stm.headerText)?.groupValues?.get(1)?.toIntOrNull() ?: continue
             val decoded = runCatching { decodeStream(stm.streamBytes!!, stm.headerText) }.getOrNull() ?: continue
             if (first > decoded.size) continue
 
-            val indexPart = String(decoded, 0, first, Charsets.ISO_8859_1).trim().split(Regex("\\s+"))
+            val indexPart = String(decoded, 0, first, Charsets.ISO_8859_1).trim().split(WHITESPACE_SPLIT_REGEX)
             val bodyStr = String(decoded, first, decoded.size - first, Charsets.ISO_8859_1)
             val entries = mutableListOf<Pair<Int, Int>>()
             var idx = 0
@@ -1030,9 +1052,9 @@ object PdfStreamTextExtractor {
     }
 
     private fun resolvePageOrder(objects: Map<Int, PdfObj>): List<PdfObj> {
-        val catalog = objects.values.firstOrNull { Regex("""/Type\s*/Catalog\b""").containsMatchIn(it.headerText) }
+        val catalog = objects.values.firstOrNull { TYPE_CATALOG_REGEX.containsMatchIn(it.headerText) }
         val rootPagesId = catalog?.let {
-            Regex("""/Pages\s+(\d+)\s+\d+\s+R""").find(it.headerText)?.groupValues?.get(1)?.toIntOrNull()
+            PAGES_REF_REGEX.find(it.headerText)?.groupValues?.get(1)?.toIntOrNull()
         }
         val visited = HashSet<Int>()
         val result = mutableListOf<PdfObj>()
@@ -1040,18 +1062,18 @@ object PdfStreamTextExtractor {
         fun walkPages(nodeId: Int, inheritedResources: String) {
             if (!visited.add(nodeId)) return
             val obj = objects[nodeId] ?: return
-            val resMatch = Regex("""/Resources\s*(<<[\s\S]*?>>|\d+\s+\d+\s+R)""").find(obj.headerText)
+            val resMatch = RESOURCES_INLINE_OR_REF_REGEX.find(obj.headerText)
             val currentRes = resMatch?.groupValues?.get(1) ?: inheritedResources
 
-            val kidsMatch = Regex("""/Kids\s*\[([^\]]*)\]""").find(obj.headerText)
+            val kidsMatch = KIDS_ARRAY_REGEX.find(obj.headerText)
             if (kidsMatch != null) {
-                val kidIds = Regex("""(\d+)\s+\d+\s+R""").findAll(kidsMatch.groupValues[1])
+                val kidIds = INDIRECT_REF_REGEX.findAll(kidsMatch.groupValues[1])
                     .mapNotNull { it.groupValues[1].toIntOrNull() }
                     .toList()
                 for (kid in kidIds) {
                     walkPages(kid, currentRes)
                 }
-            } else if (Regex("""/Type\s*/Page\b""").containsMatchIn(obj.headerText)) {
+            } else if (TYPE_PAGE_REGEX.containsMatchIn(obj.headerText)) {
                 val mergedHeader = if (!obj.headerText.contains("/Resources") && currentRes.isNotEmpty()) {
                     "${obj.headerText} /Resources $currentRes"
                 } else {
@@ -1066,7 +1088,7 @@ object PdfStreamTextExtractor {
         }
         if (result.isEmpty()) {
             objects.values
-                .filter { Regex("""/Type\s*/Page\b(?!s)""").containsMatchIn(it.headerText) }
+                .filter { TYPE_PAGE_ONLY_REGEX.containsMatchIn(it.headerText) }
                 .sortedBy { it.id }
                 .forEach { result.add(it) }
         }
@@ -1074,13 +1096,13 @@ object PdfStreamTextExtractor {
     }
 
     private fun extractContentStreamRefs(pageHeader: String): List<Int> {
-        val arrMatch = Regex("""/Contents\s*\[([^\]]*)\]""").find(pageHeader)
+        val arrMatch = CONTENTS_ARRAY_REGEX.find(pageHeader)
         if (arrMatch != null) {
-            return Regex("""(\d+)\s+\d+\s+R""").findAll(arrMatch.groupValues[1])
+            return INDIRECT_REF_REGEX.findAll(arrMatch.groupValues[1])
                 .mapNotNull { it.groupValues[1].toIntOrNull() }
                 .toList()
         }
-        val singleMatch = Regex("""/Contents\s+(\d+)\s+\d+\s+R""").find(pageHeader) ?: return emptyList()
+        val singleMatch = CONTENTS_SINGLE_REGEX.find(pageHeader) ?: return emptyList()
         return listOfNotNull(singleMatch.groupValues[1].toIntOrNull())
     }
 
@@ -1094,12 +1116,12 @@ object PdfStreamTextExtractor {
         val fontDictText = extractFontDictText(resText, objects)
         if (fontDictText.isEmpty()) return result
 
-        val fontRefs = Regex("""/([A-Za-z0-9_+.-]+)\s+(\d+)\s+\d+\s+R""").findAll(fontDictText)
+        val fontRefs = FONT_REF_ENTRY_REGEX.findAll(fontDictText)
         for (m in fontRefs) {
             val fontAlias = m.groupValues[1]
             val fontObjId = m.groupValues[2].toIntOrNull() ?: continue
             val fontObj = objects[fontObjId] ?: continue
-            val toUniId = Regex("""/ToUnicode\s+(\d+)\s+\d+\s+R""")
+            val toUniId = TO_UNICODE_REF_REGEX
                 .find(fontObj.headerText)?.groupValues?.get(1)?.toIntOrNull()
             if (toUniId != null) {
                 val cmap = cmapCache.getOrPut(toUniId) {
@@ -1114,7 +1136,7 @@ object PdfStreamTextExtractor {
     }
 
     private fun resolveResourceText(pageHeader: String, objects: Map<Int, PdfObj>): String {
-        val resRef = Regex("""/Resources\s+(\d+)\s+\d+\s+R""").find(pageHeader)?.groupValues?.get(1)?.toIntOrNull()
+        val resRef = RESOURCES_REF_REGEX.find(pageHeader)?.groupValues?.get(1)?.toIntOrNull()
         if (resRef != null) {
             return objects[resRef]?.headerText.orEmpty()
         }
@@ -1122,11 +1144,11 @@ object PdfStreamTextExtractor {
     }
 
     private fun extractFontDictText(resText: String, objects: Map<Int, PdfObj>): String {
-        val directRef = Regex("""/Font\s+(\d+)\s+\d+\s+R""").find(resText)?.groupValues?.get(1)?.toIntOrNull()
+        val directRef = FONT_DICT_REF_REGEX.find(resText)?.groupValues?.get(1)?.toIntOrNull()
         if (directRef != null) {
             return objects[directRef]?.headerText.orEmpty()
         }
-        val inlineStart = Regex("""/Font\s*<<""").find(resText)?.range?.last ?: return ""
+        val inlineStart = FONT_DICT_INLINE_REGEX.find(resText)?.range?.last ?: return ""
         var depth = 1
         var i = inlineStart + 1
         while (i < resText.length - 1 && depth > 0) {
@@ -1144,8 +1166,8 @@ object PdfStreamTextExtractor {
     private fun decodeStream(raw: ByteArray, header: String): ByteArray {
         val isFlate = header.contains("/FlateDecode")
         val decoded = if (isFlate) inflateBytes(raw) else raw
-        val predictor = Regex("""/Predictor\s+(\d+)""").find(header)?.groupValues?.get(1)?.toIntOrNull() ?: 1
-        val columns = Regex("""/Columns\s+(\d+)""").find(header)?.groupValues?.get(1)?.toIntOrNull() ?: 1
+        val predictor = PREDICTOR_REGEX.find(header)?.groupValues?.get(1)?.toIntOrNull() ?: 1
+        val columns = COLUMNS_REGEX.find(header)?.groupValues?.get(1)?.toIntOrNull() ?: 1
         return if (predictor >= 10 && columns > 0) applyPngPredictor(decoded, columns) else decoded
     }
 
@@ -1220,9 +1242,8 @@ object PdfStreamTextExtractor {
 
     private fun parseToUnicodeCMap(cmapText: String): CMapTable {
         val table = CMapTable()
-        val bfCharRegex = Regex("""beginbfchar\s*([\s\S]*?)\s*endbfchar""")
-        for (block in bfCharRegex.findAll(cmapText)) {
-            val pairs = Regex("""<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>""").findAll(block.groupValues[1])
+        for (block in BF_CHAR_REGEX.findAll(cmapText)) {
+            val pairs = HEX_PAIR_REGEX.findAll(block.groupValues[1])
             for (p in pairs) {
                 val srcHex = p.groupValues[1]
                 val dstHex = p.groupValues[2]
@@ -1237,16 +1258,14 @@ object PdfStreamTextExtractor {
             }
         }
 
-        val bfRangeRegex = Regex("""beginbfrange\s*([\s\S]*?)\s*endbfrange""")
-        for (block in bfRangeRegex.findAll(cmapText)) {
+        for (block in BF_RANGE_REGEX.findAll(cmapText)) {
             val body = block.groupValues[1]
             // Array form: <start> <end> [<d1> <d2> ...]
-            val arrRangeRegex = Regex("""<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*\[([^\]]*)\]""")
-            for (m in arrRangeRegex.findAll(body)) {
+            for (m in ARR_RANGE_REGEX.findAll(body)) {
                 val sHex = m.groupValues[1]
                 val startCode = sHex.toIntOrNull(16) ?: continue
                 val endCode = m.groupValues[2].toIntOrNull(16) ?: continue
-                val dests = Regex("""<([0-9A-Fa-f]+)>""").findAll(m.groupValues[3]).map { it.groupValues[1] }.toList()
+                val dests = HEX_TOKEN_REGEX.findAll(m.groupValues[3]).map { it.groupValues[1] }.toList()
                 val twoByte = sHex.length > 2
                 if (twoByte) table.usesTwoByteCodes = true
                 for (i in 0..(endCode - startCode).coerceAtMost(dests.lastIndex)) {
@@ -1255,8 +1274,7 @@ object PdfStreamTextExtractor {
                 }
             }
             // Sequential form: <start> <end> <dstStart>
-            val seqRangeRegex = Regex("""<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>""")
-            for (m in seqRangeRegex.findAll(body)) {
+            for (m in SEQ_RANGE_REGEX.findAll(body)) {
                 val sHex = m.groupValues[1]
                 val startCode = sHex.toIntOrNull(16) ?: continue
                 val endCode = m.groupValues[2].toIntOrNull(16) ?: continue
@@ -1285,7 +1303,7 @@ object PdfStreamTextExtractor {
         return if (bytes.size >= 2) {
             String(bytes, Charsets.UTF_16BE)
         } else {
-            String(bytes, Charset.forName("windows-1252"))
+            String(bytes, WINDOWS_1252)
         }
     }
 
@@ -1335,7 +1353,7 @@ object PdfStreamTextExtractor {
 
             when (tok.name) {
                 "Tf" -> {
-                    val nameTok = stack.dropLast(1).lastOrNull() as? PdfToken.Name
+                    val nameTok = (if (stack.size >= 2) stack[stack.size - 2] else null) as? PdfToken.Name
                     if (nameTok != null) currentFont = fonts[nameTok.value]
                 }
                 "BT" -> Unit
@@ -1345,7 +1363,7 @@ object PdfStreamTextExtractor {
                 }
                 "Td", "TD" -> {
                     val ty = (stack.lastOrNull() as? PdfToken.Num)?.value ?: 0.0
-                    val tx = (stack.dropLast(1).lastOrNull() as? PdfToken.Num)?.value ?: 0.0
+                    val tx = ((if (stack.size >= 2) stack[stack.size - 2] else null) as? PdfToken.Num)?.value ?: 0.0
                     if (abs(ty) > 1.5) {
                         if (out.isNotEmpty() && !out.endsWith("\n")) out.append('\n')
                     } else if (abs(tx) > 4.0 && out.isNotEmpty() && !out.last().isWhitespace()) {
@@ -1381,7 +1399,7 @@ object PdfStreamTextExtractor {
             stack.clear()
         }
         return out.toString()
-            .replace(Regex("\n{3,}"), "\n\n")
+            .replace(MULTI_NEWLINE_REGEX, "\n\n")
             .trim()
     }
 
@@ -1535,7 +1553,7 @@ object PdfStreamTextExtractor {
                 return sb.toString()
             }
         }
-        return String(bytes, Charset.forName("windows-1252"))
+        return String(bytes, WINDOWS_1252)
     }
 
     private fun decodeHexString(hex: String, cmap: CMapTable?): String {
@@ -1573,7 +1591,7 @@ object PdfStreamTextExtractor {
                 return sb.toString()
             }
         }
-        return String(bytes, Charset.forName("windows-1252"))
+        return String(bytes, WINDOWS_1252)
             .filter { it.code >= 32 || it == '\n' || it == '\t' }
     }
 }

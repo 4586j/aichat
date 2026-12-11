@@ -8,7 +8,6 @@ import com.qiyi.companion.data.db.AgentSkillEntity
 import com.qiyi.companion.data.db.QiYiDatabase
 import com.qiyi.companion.data.prefs.SecurePreferences
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -26,8 +25,6 @@ class SkillRegistry(
     private val db: QiYiDatabase,
     private val prefs: SecurePreferences
 ) {
-    val allSkills: Flow<List<AgentSkillEntity>> = db.agentSkillDao().observeAll()
-
     suspend fun ensureStarterSkillsSeeded() = withContext(Dispatchers.IO) {
         if (prefs.hasSeededStarterSkills()) return@withContext
         val existing = db.agentSkillDao().listAll()

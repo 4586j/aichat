@@ -16,6 +16,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -68,9 +71,7 @@ data class MusicPlaybackState(
     val durationMs: Long = 0L,
     val playMode: MusicPlayMode = MusicPlayMode.SEQUENCE,
     val error: String? = null
-) {
-    val loopSingle: Boolean get() = playMode == MusicPlayMode.REPEAT_ONE
-}
+)
 
 data class MusicMatchEvaluation(
     val rankedTracks: List<MusicTrackEntity>,
@@ -98,9 +99,11 @@ object MusicIntentDetector {
         RegexOption.IGNORE_CASE
     )
     private val TRAILING_BRACKET_REGEX = Regex("""[\s]*[（(\[【][^）)\]】]{1,24}[）)\]】]\s*$""")
+    private val NON_ALNUM_REGEX = Regex("""[^\p{L}\p{N}]""")
+    private val WHITESPACE_REGEX = Regex("""\s+""")
 
     private fun normalizeKey(raw: String): String =
-        raw.lowercase().replace(Regex("""[^\p{L}\p{N}]"""), "")
+        raw.lowercase().replace(NON_ALNUM_REGEX, "")
 
     private fun stripVersionSuffix(rawTitle: String): String =
         TRAILING_BRACKET_REGEX.replace(rawTitle.trim(), "").trim()
@@ -123,11 +126,11 @@ object MusicIntentDetector {
     }
 
     fun matchLocalTracks(query: String, tracks: List<MusicTrackEntity>): List<MusicTrackEntity> {
-        val norm = query.lowercase().replace(Regex("\\s+"), "")
+        val norm = query.lowercase().replace(WHITESPACE_REGEX, "")
         if (norm.isEmpty()) return tracks
         return tracks.filter { t ->
-            val hay = "${t.title} ${t.artist} ${t.album}".lowercase().replace(Regex("\\s+"), "")
-            val normTitle = t.title.lowercase().replace(Regex("\\s+"), "")
+            val hay = "${t.title} ${t.artist} ${t.album}".lowercase().replace(WHITESPACE_REGEX, "")
+            val normTitle = t.title.lowercase().replace(WHITESPACE_REGEX, "")
             hay.contains(norm) || (normTitle.isNotEmpty() && norm.contains(normTitle))
         }
     }
@@ -395,18 +398,28 @@ class RemoteMusicClient(
 
         when (source) {
             "server" -> searchServerLibrary(cleanBase, apiKey, cleanQuery)
-            "all" -> {
+            "all" -> coroutineScope {
+                val serverDeferred = async {
+                    runCatching { searchServerLibrary(cleanBase, apiKey, cleanQuery) }.getOrDefault(emptyList())
+                }
+                if (cleanQuery.isEmpty()) {
+                    return@coroutineScope serverDeferred.await().take(6).distinctBy { it.id }
+                }
+                val qqDeferred = async {
+                    runCatching { searchSingleOnlineSource(cleanBase, apiKey, cleanQuery, "qq", 6) }.getOrDefault(emptyList())
+                }
+                val neDeferred = async {
+                    runCatching { searchSingleOnlineSource(cleanBase, apiKey, cleanQuery, "netease", 6) }.getOrDefault(emptyList())
+                }
+
                 val results = mutableListOf<MusicTrackEntity>()
-                runCatching { searchServerLibrary(cleanBase, apiKey, cleanQuery) }
-                    .getOrNull()?.let { results.addAll(it.take(6)) }
-                if (cleanQuery.isNotEmpty()) {
-                    val qq = runCatching { searchSingleOnlineSource(cleanBase, apiKey, cleanQuery, "qq", 6) }.getOrDefault(emptyList())
-                    val ne = runCatching { searchSingleOnlineSource(cleanBase, apiKey, cleanQuery, "netease", 6) }.getOrDefault(emptyList())
-                    val maxLen = maxOf(qq.size, ne.size)
-                    for (i in 0 until maxLen) {
-                        if (i < qq.size) results.add(qq[i])
-                        if (i < ne.size) results.add(ne[i])
-                    }
+                results.addAll(serverDeferred.await().take(6))
+                val qq = qqDeferred.await()
+                val ne = neDeferred.await()
+                val maxLen = maxOf(qq.size, ne.size)
+                for (i in 0 until maxLen) {
+                    if (i < qq.size) results.add(qq[i])
+                    if (i < ne.size) results.add(ne[i])
                 }
                 results.distinctBy { it.id }
             }
@@ -587,6 +600,10 @@ class MusicPlayerController(
 
     private val _state = MutableStateFlow(MusicPlaybackState())
     val state: StateFlow<MusicPlaybackState> = _state.asStateFlow()
+
+    // Isolated 2Hz playback position flow so MainActivity/ChatScreen do NOT recompose twice a second while playing.
+    private val _playbackPositionMs = MutableStateFlow(0L)
+    val playbackPositionMs: StateFlow<Long> = _playbackPositionMs.asStateFlow()
 
     var onTrackStarted: ((MusicTrackEntity) -> Unit)? = null
 
@@ -837,7 +854,7 @@ class MusicPlayerController(
         runCatching {
             val clamped = positionMs.coerceIn(0L, _state.value.durationMs.coerceAtLeast(0L))
             mp.seekTo(clamped.toInt())
-            _state.value = _state.value.copy(positionMs = clamped)
+            _playbackPositionMs.value = clamped
             QiYiMusicPlaybackService.startOrUpdate(appContext)
         }
     }
@@ -851,10 +868,6 @@ class MusicPlayerController(
         mediaPlayer?.isLooping = (next == MusicPlayMode.REPEAT_ONE)
         _state.value = _state.value.copy(playMode = next)
         return next
-    }
-
-    fun toggleLoopSingle() {
-        cyclePlayMode()
     }
 
     fun playNext(musicApiKey: String = lastApiKey) {
@@ -894,6 +907,7 @@ class MusicPlayerController(
         releasePlayer()
         abandonAudioFocus()
         unregisterNoisyReceiver()
+        _playbackPositionMs.value = 0L
         _state.value = _state.value.copy(
             isPlaying = false,
             isBuffering = false,
@@ -908,10 +922,12 @@ class MusicPlayerController(
             while (true) {
                 val mp = mediaPlayer ?: break
                 if (mp.isPlaying) {
-                    _state.value = _state.value.copy(
-                        positionMs = mp.currentPosition.toLong().coerceAtLeast(0L),
-                        durationMs = mp.duration.toLong().coerceAtLeast(_state.value.durationMs)
-                    )
+                    val pos = mp.currentPosition.toLong().coerceAtLeast(0L)
+                    _playbackPositionMs.value = pos
+                    val dur = mp.duration.toLong()
+                    if (dur > _state.value.durationMs) {
+                        _state.value = _state.value.copy(durationMs = dur)
+                    }
                 }
                 delay(500L)
             }
@@ -1016,22 +1032,6 @@ class MusicPlayerController(
 
         val cleanTitle = displayName.substringBeforeLast('.').ifBlank { "本地音频" }.take(120)
         MusicTrackEntity(
-            id = id,
-            title = cleanTitle,
-            artist = "本地曲库",
-            source = "local",
-            localPath = dest.absolutePath
-        )
-    }
-
-    fun copyAudioIntoAppStorage(displayName: String, inputBytes: ByteArray): MusicTrackEntity {
-        val musicDir = File(appContext.filesDir, "music_library").apply { mkdirs() }
-        val ext = displayName.substringAfterLast('.', "mp3").lowercase().take(8)
-        val id = UUID.randomUUID().toString()
-        val dest = File(musicDir, "$id.$ext")
-        dest.writeBytes(inputBytes)
-        val cleanTitle = displayName.substringBeforeLast('.').ifBlank { "本地音频" }.take(120)
-        return MusicTrackEntity(
             id = id,
             title = cleanTitle,
             artist = "本地曲库",

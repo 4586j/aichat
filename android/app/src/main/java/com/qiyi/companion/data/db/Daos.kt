@@ -30,9 +30,6 @@ interface PersonaDao {
 
 @Dao
 interface ConversationDao {
-    @Query("SELECT * FROM conversations WHERE personaId = :personaId ORDER BY updatedAt DESC")
-    fun observeByPersona(personaId: String): Flow<List<ConversationEntity>>
-
     @Query("SELECT * FROM conversations ORDER BY updatedAt DESC")
     fun observeAll(): Flow<List<ConversationEntity>>
 
@@ -114,6 +111,9 @@ interface KnowledgeDao {
     @Query("SELECT * FROM knowledge_chunks")
     suspend fun listAllChunks(): List<KnowledgeChunkEntity>
 
+    @Query("SELECT * FROM knowledge_chunks WHERE documentId = :documentId ORDER BY chunkIndex ASC")
+    suspend fun listChunksByDocument(documentId: String): List<KnowledgeChunkEntity>
+
     @Query("DELETE FROM knowledge_chunks WHERE documentId = :documentId")
     suspend fun deleteChunksByDocument(documentId: String)
 
@@ -180,6 +180,9 @@ interface UsageDao {
     @Query("SELECT * FROM usage_records ORDER BY createdAt DESC")
     suspend fun listAll(): List<UsageRecordEntity>
 
+    @Query("SELECT promptTokens FROM usage_records WHERE conversationId = :conversationId AND source = 'provider' ORDER BY createdAt DESC LIMIT 1")
+    suspend fun getLatestProviderPromptTokens(conversationId: String): Int?
+
     @Insert
     suspend fun insert(record: UsageRecordEntity)
 
@@ -209,9 +212,6 @@ interface ScheduledTaskDao {
 
     @Query("SELECT * FROM scheduled_tasks ORDER BY createdAt DESC")
     suspend fun listAll(): List<ScheduledTaskEntity>
-
-    @Query("SELECT * FROM scheduled_tasks WHERE enabled = 1")
-    suspend fun listEnabled(): List<ScheduledTaskEntity>
 
     @Query("DELETE FROM scheduled_tasks WHERE personaId = :personaId")
     suspend fun deleteByPersonaId(personaId: String)
@@ -247,16 +247,10 @@ interface MailDraftDao {
 @Dao
 interface ResumableRunDao {
     @Query("SELECT * FROM resumable_runs ORDER BY resumeAtEpochMs ASC")
-    fun observeAll(): Flow<List<ResumableRunEntity>>
-
-    @Query("SELECT * FROM resumable_runs ORDER BY resumeAtEpochMs ASC")
     suspend fun listAll(): List<ResumableRunEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(run: ResumableRunEntity)
-
-    @Query("DELETE FROM resumable_runs WHERE id = :id")
-    suspend fun deleteById(id: String)
 
     @Query("DELETE FROM resumable_runs WHERE conversationId = :conversationId")
     suspend fun deleteByConversation(conversationId: String)
@@ -272,9 +266,6 @@ interface AuthorizedDirectoryDao {
 
     @Query("SELECT * FROM authorized_directories WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): AuthorizedDirectoryEntity?
-
-    @Query("SELECT * FROM authorized_directories WHERE alias = :alias LIMIT 1")
-    suspend fun getByAlias(alias: String): AuthorizedDirectoryEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(dir: AuthorizedDirectoryEntity)
@@ -308,9 +299,6 @@ interface FileSnapshotDao {
 interface AgentAuditLogDao {
     @Query("SELECT * FROM agent_audit_logs ORDER BY createdAt DESC LIMIT 100")
     fun observeRecent(): Flow<List<AgentAuditLogEntity>>
-
-    @Query("SELECT * FROM agent_audit_logs ORDER BY createdAt DESC LIMIT 100")
-    suspend fun listRecent(): List<AgentAuditLogEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(log: AgentAuditLogEntity)
@@ -456,9 +444,6 @@ interface MiniAppDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(item: MiniAppEntity)
 
-    @Query("UPDATE mini_apps SET enabled = :enabled, updatedAt = :updatedAt WHERE id = :id")
-    suspend fun setEnabled(id: String, enabled: Boolean, updatedAt: Long)
-
     @Query("DELETE FROM mini_apps WHERE id = :id")
     suspend fun deleteById(id: String)
 }
@@ -507,9 +492,6 @@ interface CustomThemeDao {
 
 @Dao
 interface ExtensionRevisionDao {
-    @Query("SELECT * FROM extension_revisions WHERE assetKey = :assetKey ORDER BY createdAt DESC LIMIT 20")
-    fun observeByAssetKey(assetKey: String): Flow<List<ExtensionRevisionEntity>>
-
     @Query("SELECT * FROM extension_revisions WHERE assetKey = :assetKey ORDER BY createdAt DESC")
     suspend fun listByAssetKey(assetKey: String): List<ExtensionRevisionEntity>
 

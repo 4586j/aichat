@@ -119,6 +119,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.io.File
+import java.util.TreeMap
 import java.util.UUID
 
 data class BuiltPromptContext(
@@ -173,7 +174,6 @@ class QiYiRepository(
     val memoryTriples: Flow<List<MemoryTripleEntity>> = db.memoryTripleDao().observeAll()
     val scheduledTasks: Flow<List<ScheduledTaskEntity>> = db.scheduledTaskDao().observeAll()
     val mailDrafts: Flow<List<MailDraftEntity>> = db.mailDraftDao().observeAll()
-    val resumableRuns: Flow<List<ResumableRunEntity>> = db.resumableRunDao().observeAll()
     val authorizedDirectories: Flow<List<AuthorizedDirectoryEntity>> = db.authorizedDirectoryDao().observeAll()
     val fileSnapshots: Flow<List<FileSnapshotEntity>> = db.fileSnapshotDao().observeRecent()
     val agentAuditLogs: Flow<List<AgentAuditLogEntity>> = db.agentAuditLogDao().observeRecent()
@@ -207,9 +207,6 @@ class QiYiRepository(
         return musicCandidateStore.saveBatch(query, shown)
     }
 
-    fun findCachedMusicTrack(trackId: String): MusicTrackEntity? =
-        musicCandidateStore.findTrackById(trackId)
-
     suspend fun ensureDefaultPersona(): PersonaEntity {
         val existing = db.personaDao().listAll()
         if (existing.isNotEmpty()) return existing.first()
@@ -225,9 +222,6 @@ class QiYiRepository(
         db.personaDao().upsert(defaultRole)
         return defaultRole
     }
-
-    fun observeConversations(personaId: String): Flow<List<ConversationEntity>> =
-        db.conversationDao().observeByPersona(personaId)
 
     fun observeMessages(conversationId: String): Flow<List<MessageEntity>> =
         db.messageDao().observeByConversation(conversationId)
@@ -455,9 +449,7 @@ class QiYiRepository(
     }
 
     suspend fun listChunksForDocument(documentId: String): List<KnowledgeChunkEntity> = withContext(Dispatchers.IO) {
-        db.knowledgeDao().listAllChunks()
-            .filter { it.documentId == documentId }
-            .sortedBy { it.chunkIndex }
+        db.knowledgeDao().listChunksByDocument(documentId)
     }
 
     suspend fun rechunkKnowledgeDocument(documentId: String): Int = withContext(Dispatchers.IO) {
@@ -738,6 +730,7 @@ class QiYiRepository(
 
     suspend fun deleteKnowledgeDocument(documentId: String) {
         db.knowledgeDao().deleteDocument(documentId)
+        knowledgeTagStore.removeDocument(documentId)
     }
 
     suspend fun searchKnowledge(
@@ -1916,10 +1909,6 @@ class QiYiRepository(
         return mgr.saveMiniApp(existingId, slug, name, description, icon, htmlContent, permissions)
     }
 
-    suspend fun setMiniAppEnabled(id: String, enabled: Boolean) {
-        miniAppManager?.setEnabled(id, enabled)
-    }
-
     suspend fun deleteMiniApp(id: String) {
         miniAppManager?.deleteMiniApp(id)
     }
@@ -2052,9 +2041,7 @@ class QiYiRepository(
         val store = flashcardStore ?: throw IllegalStateException("闪卡存储尚未初始化。")
         val doc = db.knowledgeDao().listDocuments().firstOrNull { it.id == docId }
             ?: throw IllegalArgumentException("未找到该书阁文档。")
-        val chunks = db.knowledgeDao().listAllChunks()
-            .filter { it.documentId == docId }
-            .sortedBy { it.chunkIndex }
+        val chunks = db.knowledgeDao().listChunksByDocument(docId)
             .map { it.content }
         if (chunks.isEmpty()) throw IllegalStateException("该文档暂无可出题的内容切片。")
 
@@ -2280,7 +2267,7 @@ class QiYiRepository(
                 when {
                     lower.contains("/tools/") || lower.startsWith("tools/") -> if (lower.endsWith(".json")) {
                         val raw = readText(uri) ?: continue
-                        val packed = runCatching { Json { ignoreUnknownKeys = true }.decodeFromString(PackedHttpTool.serializer(), raw) }.getOrNull() ?: continue
+                        val packed = runCatching { looseJson.decodeFromString(PackedHttpTool.serializer(), raw) }.getOrNull() ?: continue
                         customHttpToolEngine?.saveTool(
                             null, packed.name, packed.slug, packed.description, packed.method,
                             packed.urlTemplate, packed.headersJson, packed.bodyTemplate,
@@ -2291,7 +2278,7 @@ class QiYiRepository(
                     }
                     lower.contains("/themes/") || lower.startsWith("themes/") -> if (lower.endsWith(".json")) {
                         val raw = readText(uri) ?: continue
-                        val t = runCatching { Json { ignoreUnknownKeys = true }.decodeFromString(com.qiyi.companion.data.workshop.PackedTheme.serializer(), raw) }.getOrNull() ?: continue
+                        val t = runCatching { looseJson.decodeFromString(com.qiyi.companion.data.workshop.PackedTheme.serializer(), raw) }.getOrNull() ?: continue
                         saveCustomTheme(null, t.slug, t.name, t.isDark, t.tokens, t.bubbleCornerDp, t.fontStyle, "", t.chatBackgroundAlpha, false)
                         themesImported++
                     }
@@ -2462,9 +2449,7 @@ class QiYiRepository(
             allMessages.size
         }
         val lastProviderPromptTokens = runCatching {
-            db.usageDao().listAll()
-                .firstOrNull { it.conversationId == conversationId && it.source == "provider" }
-                ?.promptTokens ?: 0
+            db.usageDao().getLatestProviderPromptTokens(conversationId) ?: 0
         }.getOrDefault(0)
 
         val snapshot = ContextCompactionEngine.calculateSnapshot(
@@ -2798,8 +2783,6 @@ class QiYiRepository(
 
     suspend fun listResumableRuns(): List<ResumableRunEntity> = db.resumableRunDao().listAll()
 
-    suspend fun deleteResumableRun(id: String) = db.resumableRunDao().deleteById(id)
-
     suspend fun deleteResumableRunsForConversation(conversationId: String) =
         db.resumableRunDao().deleteByConversation(conversationId)
 
@@ -2982,10 +2965,10 @@ class QiYiRepository(
             payload.personas.forEach { db.personaDao().upsert(it) }
             payload.conversations.forEach { db.conversationDao().upsert(it) }
 
-            val oldToNewByConv = HashMap<String, MutableMap<Long, Long>>()
+            val oldToNewByConv = HashMap<String, TreeMap<Long, Long>>()
             val groupedMessages = payload.messages.groupBy { it.conversationId }
             groupedMessages.forEach { (convId, msgs) ->
-                val convMap = oldToNewByConv.getOrPut(convId) { HashMap() }
+                val convMap = oldToNewByConv.getOrPut(convId) { TreeMap() }
                 db.messageDao().deleteByConversation(convId)
                 for (msg in msgs.sortedBy { it.id }) {
                     val newId = db.messageDao().insert(msg.copy(id = 0L))
@@ -3128,6 +3111,8 @@ class QiYiRepository(
             "ssh_read_file"
         )
 
+        private val looseJson = Json { ignoreUnknownKeys = true }
+
         private val ATTACHMENT_BLOCK_REGEX = Regex(
             """<user_attachment\b[^>]*>[\s\S]*?</user_attachment>""",
             setOf(RegexOption.IGNORE_CASE)
@@ -3151,8 +3136,7 @@ class QiYiRepository(
             if (start < 0 || end <= start) return emptyList()
             val jsonSlice = trimmed.substring(start, end + 1)
             val arr = runCatching {
-                kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
-                    .parseToJsonElement(jsonSlice) as? JsonArray
+                looseJson.parseToJsonElement(jsonSlice) as? JsonArray
             }.getOrNull() ?: return emptyList()
 
             val seen = existingLowerContents.toMutableSet()

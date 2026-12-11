@@ -45,9 +45,6 @@ class FlashcardStore(context: Context) {
 
     fun listAll(): List<FlashcardItem> = _cards.value
 
-    fun listDue(nowMs: Long = System.currentTimeMillis()): List<FlashcardItem> =
-        _cards.value.filter { it.nextReviewAt <= nowMs }.sortedBy { it.nextReviewAt }
-
     fun addCards(newCards: List<FlashcardItem>): Int {
         if (newCards.isEmpty()) return 0
         val existingFronts = _cards.value.map { it.front.trim().lowercase() }.toMutableSet()

@@ -72,6 +72,7 @@ import com.qiyi.companion.data.media.MusicPlayMode
 import com.qiyi.companion.data.media.MusicSearchSource
 import com.qiyi.companion.data.media.StickerCard
 import com.qiyi.companion.data.media.StickerCatalog
+import com.qiyi.companion.data.media.musicSourceLabel
 import com.qiyi.companion.ui.QiYiViewModel
 import com.qiyi.companion.ui.theme.GardenTagPill
 import com.qiyi.companion.ui.theme.GardenWindowButton
@@ -88,6 +89,7 @@ fun MusicAndStickerSheet(
     val context = LocalContext.current
     val garden = LocalGardenColors.current
     val playback by viewModel.musicState.collectAsStateWithLifecycle()
+    val playbackPositionMs by viewModel.musicPositionMs.collectAsStateWithLifecycle()
     val libraryTracks by viewModel.musicTracks.collectAsStateWithLifecycle()
     val onlineResults by viewModel.onlineMusicResults.collectAsStateWithLifecycle()
     val searchSource by viewModel.musicSearchSource.collectAsStateWithLifecycle()
@@ -198,7 +200,7 @@ fun MusicAndStickerSheet(
                             )
                             if (currentTrack != null) {
                                 GardenTagPill(
-                                    text = sourceDisplayLabel(currentTrack.source),
+                                    text = musicSourceLabel(currentTrack.source),
                                     accent = garden.bamboo,
                                     background = garden.bambooSoft
                                 )
@@ -235,7 +237,7 @@ fun MusicAndStickerSheet(
                 if (playback.durationMs > 0L) {
                     Spacer(Modifier.height(4.dp))
                     Slider(
-                        value = playback.positionMs.toFloat().coerceIn(0f, playback.durationMs.toFloat()),
+                        value = playbackPositionMs.toFloat().coerceIn(0f, playback.durationMs.toFloat()),
                         onValueChange = { viewModel.seekMusic(it.toLong()) },
                         valueRange = 0f..playback.durationMs.toFloat(),
                         modifier = Modifier.height(26.dp)
@@ -245,7 +247,7 @@ fun MusicAndStickerSheet(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = formatMusicTime(playback.positionMs),
+                            text = formatMusicTime(playbackPositionMs),
                             fontSize = 10.5.sp,
                             color = garden.muted
                         )
@@ -660,7 +662,7 @@ private fun TrackRow(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "${track.artist.ifBlank { "未知歌手" }} · ${sourceDisplayLabel(track.source)}",
+                    text = "${track.artist.ifBlank { "未知歌手" }} · ${musicSourceLabel(track.source)}",
                     fontSize = 10.5.sp,
                     color = garden.muted,
                     maxLines = 1,
@@ -707,13 +709,6 @@ private fun TrackRow(
             }
         }
     }
-}
-
-private fun sourceDisplayLabel(source: String): String = when (source.lowercase(Locale.US)) {
-    "qq" -> "QQ音乐"
-    "netease" -> "网易云"
-    "server" -> "服务器"
-    else -> "本地"
 }
 
 private fun formatMusicTime(ms: Long): String {

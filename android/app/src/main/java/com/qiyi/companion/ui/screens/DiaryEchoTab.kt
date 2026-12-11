@@ -70,7 +70,6 @@ import kotlinx.coroutines.withContext
 fun DiaryEchoTabContent(viewModel: QiYiViewModel) {
     val entries by viewModel.diaryEntries.collectAsStateWithLifecycle()
     val isGenerating by viewModel.isGeneratingDiary.collectAsStateWithLifecycle()
-    val settings by viewModel.settings.collectAsStateWithLifecycle()
     val garden = LocalGardenColors.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()

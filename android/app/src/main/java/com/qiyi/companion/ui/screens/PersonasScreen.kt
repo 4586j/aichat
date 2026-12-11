@@ -188,7 +188,7 @@ fun PersonasScreen(
                 ) {
                     Column(modifier = Modifier.padding(14.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            AvatarBadge(avatar = role.avatar.ifBlank { "🌿" }, size = 44)
+                            GardenSealAvatar(label = role.avatar.ifBlank { "🌿" }, size = 44.dp)
                             Spacer(Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {

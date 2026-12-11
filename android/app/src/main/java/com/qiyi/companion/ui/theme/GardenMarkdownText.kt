@@ -154,18 +154,27 @@ object GardenMarkdownParser {
             }
 
             // 3. GFM Table (header row + separator row + 0..N data rows)
-            if (i + 1 < lines.size && isTableRow(trimmed) && isTableSeparatorRow(lines[i + 1].trim())) {
-                flushParagraph()
-                val headers = splitTableRow(trimmed)
-                val alignments = parseTableAlignments(lines[i + 1].trim(), headers.size)
-                i += 2
-                val rows = mutableListOf<List<String>>()
-                while (i < lines.size && isTableRow(lines[i].trim())) {
-                    rows.add(splitTableRow(lines[i].trim()))
-                    i++
+            if (i + 1 < lines.size && trimmed.contains('|')) {
+                val nextTrimmed = lines[i + 1].trim()
+                if (isTableSeparatorRow(nextTrimmed)) {
+                    val headers = splitTableRow(trimmed)
+                    if (headers.size >= 2) {
+                        flushParagraph()
+                        val alignments = parseTableAlignments(nextTrimmed, headers.size)
+                        i += 2
+                        val rows = mutableListOf<List<String>>()
+                        while (i < lines.size) {
+                            val rowTrim = lines[i].trim()
+                            if (!rowTrim.contains('|')) break
+                            val cells = splitTableRow(rowTrim)
+                            if (cells.size < 2) break
+                            rows.add(cells)
+                            i++
+                        }
+                        blocks.add(MarkdownBlock.Table(headers, alignments, rows))
+                        continue
+                    }
                 }
-                blocks.add(MarkdownBlock.Table(headers, alignments, rows))
-                continue
             }
 
             // 4. Headings (#..####)
@@ -421,8 +430,11 @@ fun GardenMarkdownText(
         blocks.forEach { block ->
             when (block) {
                 is MarkdownBlock.Heading -> {
+                    val annotated = remember(block.text, inlineCodeBg, inlineCodeFg, linkColor) {
+                        GardenMarkdownParser.parseInline(block.text, inlineCodeBg, inlineCodeFg, linkColor)
+                    }
                     Text(
-                        text = GardenMarkdownParser.parseInline(block.text, inlineCodeBg, inlineCodeFg, linkColor),
+                        text = annotated,
                         fontFamily = FontFamily.Serif,
                         fontWeight = FontWeight.Bold,
                         fontSize = when (block.level) {
@@ -442,8 +454,11 @@ fun GardenMarkdownText(
                 }
 
                 is MarkdownBlock.Paragraph -> {
+                    val annotated = remember(block.text, inlineCodeBg, inlineCodeFg, linkColor) {
+                        GardenMarkdownParser.parseInline(block.text, inlineCodeBg, inlineCodeFg, linkColor)
+                    }
                     Text(
-                        text = GardenMarkdownParser.parseInline(block.text, inlineCodeBg, inlineCodeFg, linkColor),
+                        text = annotated,
                         style = MaterialTheme.typography.bodyMedium.copy(
                             fontSize = 15.sp,
                             lineHeight = 24.sp
@@ -490,8 +505,11 @@ fun GardenMarkdownText(
                                 )
                             }
                             if (block.body.isNotBlank()) {
+                                val annotatedBody = remember(block.body, inlineCodeBg, inlineCodeFg, linkColor) {
+                                    GardenMarkdownParser.parseInline(block.body, inlineCodeBg, inlineCodeFg, linkColor)
+                                }
                                 Text(
-                                    text = GardenMarkdownParser.parseInline(block.body, inlineCodeBg, inlineCodeFg, linkColor),
+                                    text = annotatedBody,
                                     style = MaterialTheme.typography.bodySmall.copy(fontSize = 14.sp, lineHeight = 21.sp),
                                     color = garden.ink
                                 )
@@ -517,8 +535,11 @@ fun GardenMarkdownText(
                                 )
                         )
                         Spacer(Modifier.width(10.dp))
+                        val annotatedQuote = remember(block.text, inlineCodeBg, inlineCodeFg, linkColor) {
+                            GardenMarkdownParser.parseInline(block.text, inlineCodeBg, inlineCodeFg, linkColor)
+                        }
                         Text(
-                            text = GardenMarkdownParser.parseInline(block.text, inlineCodeBg, inlineCodeFg, linkColor),
+                            text = annotatedQuote,
                             style = MaterialTheme.typography.bodyMedium.copy(
                                 fontSize = 14.sp,
                                 lineHeight = 22.sp
@@ -542,8 +563,11 @@ fun GardenMarkdownText(
                             modifier = Modifier.padding(top = 3.dp).size(16.dp),
                             tint = if (block.checked) garden.bamboo else garden.muted
                         )
+                        val annotatedTask = remember(block.text, inlineCodeBg, inlineCodeFg, linkColor) {
+                            GardenMarkdownParser.parseInline(block.text, inlineCodeBg, inlineCodeFg, linkColor)
+                        }
                         Text(
-                            text = GardenMarkdownParser.parseInline(block.text, inlineCodeBg, inlineCodeFg, linkColor),
+                            text = annotatedTask,
                             style = MaterialTheme.typography.bodyMedium.copy(
                                 fontSize = 15.sp,
                                 lineHeight = 24.sp,
@@ -571,8 +595,11 @@ fun GardenMarkdownText(
                             color = if (isOnDarkBubble) garden.gold else garden.bamboo
                         )
                         Spacer(Modifier.width(8.dp))
+                        val annotatedBullet = remember(block.text, inlineCodeBg, inlineCodeFg, linkColor) {
+                            GardenMarkdownParser.parseInline(block.text, inlineCodeBg, inlineCodeFg, linkColor)
+                        }
                         Text(
-                            text = GardenMarkdownParser.parseInline(block.text, inlineCodeBg, inlineCodeFg, linkColor),
+                            text = annotatedBullet,
                             style = MaterialTheme.typography.bodyMedium.copy(
                                 fontSize = 15.sp,
                                 lineHeight = 24.sp
@@ -818,8 +845,12 @@ private fun GardenMarkdownTableBlock(
                                 TableAlign.RIGHT -> TextAlign.End
                                 TableAlign.LEFT -> TextAlign.Start
                             }
+                            val headerText = table.headers.getOrElse(c) { "" }
+                            val annotatedHeader = remember(headerText, inlineCodeBg, inlineCodeFg, linkColor) {
+                                GardenMarkdownParser.parseInline(headerText, inlineCodeBg, inlineCodeFg, linkColor)
+                            }
                             Text(
-                                text = GardenMarkdownParser.parseInline(table.headers.getOrElse(c) { "" }, inlineCodeBg, inlineCodeFg, linkColor),
+                                text = annotatedHeader,
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Bold,
                                 textAlign = align,
@@ -847,8 +878,12 @@ private fun GardenMarkdownTableBlock(
                                 TableAlign.RIGHT -> TextAlign.End
                                 TableAlign.LEFT -> TextAlign.Start
                             }
+                            val cellText = row.getOrElse(c) { "" }
+                            val annotatedCell = remember(cellText, inlineCodeBg, inlineCodeFg, linkColor) {
+                                GardenMarkdownParser.parseInline(cellText, inlineCodeBg, inlineCodeFg, linkColor)
+                            }
                             Text(
-                                text = GardenMarkdownParser.parseInline(row.getOrElse(c) { "" }, inlineCodeBg, inlineCodeFg, linkColor),
+                                text = annotatedCell,
                                 style = MaterialTheme.typography.bodySmall.copy(lineHeight = 19.sp),
                                 fontWeight = if (c == 0) FontWeight.SemiBold else FontWeight.Normal,
                                 textAlign = align,

@@ -53,6 +53,7 @@ import com.qiyi.companion.data.prefs.AppSettings
 import com.qiyi.companion.data.prefs.GardenThemeMode
 import com.qiyi.companion.data.usage.UsageAnalytics
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -63,6 +64,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -106,6 +108,7 @@ class QiYiViewModel(
 
     val settings: StateFlow<AppSettings> = repository.settings
     val musicState: StateFlow<MusicPlaybackState> = musicPlayer.state
+    val musicPositionMs: StateFlow<Long> = musicPlayer.playbackPositionMs
 
     val musicTracks: StateFlow<List<MusicTrackEntity>> = repository.musicTracks.stateIn(
         scope = viewModelScope,
@@ -265,12 +268,6 @@ class QiYiViewModel(
             if (id.isNullOrBlank()) null else list.firstOrNull { it.id == id }
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
-    val conversations: StateFlow<List<ConversationEntity>> = _activePersonaId
-        .flatMapLatest { pid ->
-            if (pid.isNullOrBlank()) flowOf(emptyList()) else repository.observeConversations(pid)
-        }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
     val messages: StateFlow<List<MessageEntity>> = _activeConversationId
         .flatMapLatest { cid ->
             if (cid.isNullOrBlank()) flowOf(emptyList()) else repository.observeMessages(cid)
@@ -307,7 +304,7 @@ class QiYiViewModel(
             windowOverride = windowOverride,
             lastProviderPromptTokens = lastProviderPrompt
         )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ContextUsageSnapshot())
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ContextUsageSnapshot())
 
     val streamingByConversation: StateFlow<Map<String, StreamingState>> = generationManager.streamingByConversation
 
@@ -1060,8 +1057,6 @@ class QiYiViewModel(
 
     fun docTagsMap(): Map<String, List<String>> = repository.knowledgeTagStore.allDocTagsMap()
 
-    fun tagsForDocument(docId: String): List<String> = repository.knowledgeTagStore.tagsForDocument(docId)
-
     fun addTagToDocument(docId: String, tag: String) {
         repository.knowledgeTagStore.addTagToDocument(docId, tag)
         _knowledgeTagsVersion.value += 1
@@ -1341,20 +1336,6 @@ class QiYiViewModel(
         }
     }
 
-    fun importLocalAudio(displayName: String, bytes: ByteArray) {
-        viewModelScope.launch {
-            runCatching {
-                val track = musicPlayer.copyAudioIntoAppStorage(displayName, bytes)
-                repository.saveMusicTrack(track)
-                track
-            }.onSuccess { track ->
-                notify("已导入歌曲《${track.title}》")
-            }.onFailure {
-                notify(it.message ?: "导入音频失败。")
-            }
-        }
-    }
-
     fun selectMusicSearchSource(source: MusicSearchSource, currentQuery: String = "") {
         _musicSearchSource.value = source
         if (currentQuery.isNotBlank() || source == MusicSearchSource.SERVER) {
@@ -1449,7 +1430,6 @@ class QiYiViewModel(
         val next = musicPlayer.cyclePlayMode()
         notify("播放模式：${next.label}")
     }
-    fun toggleLoopSingle() = cyclePlayMode()
 
     fun deleteTrack(track: MusicTrackEntity) {
         viewModelScope.launch {
@@ -1855,13 +1835,6 @@ class QiYiViewModel(
                 repository.saveMiniApp(existingId, slug, name, description, icon, htmlContent, permissions)
             }.onSuccess { app -> notify("已保存小应用「${app.icon} ${app.name}」") }
                 .onFailure { notify(it.message ?: "保存小应用失败。") }
-        }
-    }
-
-    fun setMiniAppEnabled(id: String, enabled: Boolean) {
-        viewModelScope.launch {
-            runCatching { repository.setMiniAppEnabled(id, enabled) }
-                .onFailure { notify(it.message ?: "更新小应用开关失败。") }
         }
     }
 

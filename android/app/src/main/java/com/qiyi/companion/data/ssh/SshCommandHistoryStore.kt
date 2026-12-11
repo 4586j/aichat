@@ -48,9 +48,6 @@ class SshCommandHistoryStore(context: Context) {
     fun listForHost(hostId: String): List<SshCommandRecord> =
         _records.value.filter { it.hostId == hostId }
 
-    fun pinnedCommandsForHost(hostId: String): List<SshCommandRecord> =
-        _records.value.filter { it.hostId == hostId && it.pinned }.distinctBy { it.command }
-
     fun record(
         hostId: String,
         hostAlias: String,

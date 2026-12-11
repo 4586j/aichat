@@ -96,10 +96,6 @@ class MiniAppManager(
         entity
     }
 
-    suspend fun setEnabled(id: String, enabled: Boolean) {
-        db.miniAppDao().setEnabled(id, enabled, System.currentTimeMillis())
-    }
-
     suspend fun deleteMiniApp(id: String) = withContext(Dispatchers.IO) {
         val existing = db.miniAppDao().getById(id)
         if (existing != null) {

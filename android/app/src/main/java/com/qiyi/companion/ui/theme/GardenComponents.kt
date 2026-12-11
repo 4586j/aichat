@@ -29,6 +29,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -83,9 +84,10 @@ import kotlin.math.hypot
  * Authentic iOS-style continuous curvature squircle (G2 smooth corner transitions).
  * Eliminates the abrupt line-to-arc kink of standard RoundedCornerShape.
  */
-class IosSquircleShape(
-    private val cornerRadius: Dp = 22.dp,
-    private val smoothing: Float = 0.6f
+@Immutable
+data class IosSquircleShape(
+    val cornerRadius: Dp = 22.dp,
+    val smoothing: Float = 0.6f
 ) : Shape {
     override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
         val w = size.width
@@ -113,30 +115,6 @@ class IosSquircleShape(
             // Left edge -> Top-left continuous corner
             lineTo(0f, ext)
             cubicTo(0f, c1, c2, 0f, ext, 0f)
-            close()
-        }
-        return Outline.Generic(path)
-    }
-}
-
-/**
- * Classical inverted-corner plaque shape preserved for optional compatibility.
- */
-class BegoniaPlaqueShape(private val notchSize: Dp = 8.dp) : Shape {
-    override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
-        val n = with(density) { notchSize.toPx() }.coerceAtMost(minOf(size.width, size.height) / 3f)
-        val w = size.width
-        val h = size.height
-        val path = Path().apply {
-            moveTo(n, 0f)
-            lineTo(w - n, 0f)
-            quadraticTo(w - n, n, w, n)
-            lineTo(w, h - n)
-            quadraticTo(w - n, h - n, w - n, h)
-            lineTo(n, h)
-            quadraticTo(n, h - n, 0f, h - n)
-            lineTo(0f, n)
-            quadraticTo(n, n, n, 0f)
             close()
         }
         return Outline.Generic(path)

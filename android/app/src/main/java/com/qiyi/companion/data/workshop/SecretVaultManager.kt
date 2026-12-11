@@ -5,7 +5,6 @@ import com.qiyi.companion.data.db.SecretMetadataEntity
 import com.qiyi.companion.data.extensions.SkillMarkdownCodec
 import com.qiyi.companion.data.prefs.SecurePreferences
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import java.net.URI
 import java.util.Locale
@@ -19,8 +18,6 @@ class SecretVaultManager(
     private val db: QiYiDatabase,
     private val prefs: SecurePreferences
 ) {
-    val metadata: Flow<List<SecretMetadataEntity>> = db.secretMetadataDao().observeAll()
-
     suspend fun saveSecret(
         rawName: String,
         description: String,

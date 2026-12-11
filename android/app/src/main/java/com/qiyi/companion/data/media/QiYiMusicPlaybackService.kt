@@ -130,7 +130,7 @@ class QiYiMusicPlaybackService : Service() {
         session.setPlaybackState(
             PlaybackState.Builder()
                 .setActions(actions)
-                .setState(pbStateCode, st.positionMs.coerceAtLeast(0L), speed)
+                .setState(pbStateCode, player.playbackPositionMs.value.coerceAtLeast(0L), speed)
                 .build()
         )
 

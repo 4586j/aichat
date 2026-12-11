@@ -149,16 +149,18 @@ class ChatGenerationManager(
                     syncForegroundNotification(persona.name)
 
                     if (index == 0) {
-                        val autoCompacted = repository.autoCompactIfNeeded(
-                            conversationId = convId,
-                            persona = persona,
-                            onCompactingStart = {
-                                updateStreamContent(
-                                    convId,
-                                    toolTrace = "自动整理早期上下文中…"
-                                )
-                            }
-                        )
+                        val autoCompacted = withContext(Dispatchers.Default) {
+                            repository.autoCompactIfNeeded(
+                                conversationId = convId,
+                                persona = persona,
+                                onCompactingStart = {
+                                    updateStreamContent(
+                                        convId,
+                                        toolTrace = "自动整理早期上下文中…"
+                                    )
+                                }
+                            )
+                        }
                         if (autoCompacted != null) {
                             val modeLabel = if (autoCompacted.usedAi) "AI 交接摘要" else "本地快速摘要"
                             val stepLine = "自动压缩上下文（$modeLabel）：已折叠较早 ${autoCompacted.foldedCount} 条对话，保留近 ${autoCompacted.keptCount} 条原文（约省 ${autoCompacted.savedTokensEstimate} tokens）"
@@ -167,19 +169,39 @@ class ChatGenerationManager(
                         }
                     }
 
-                    val promptContext = repository.buildPromptContext(
-                        persona = persona,
-                        conversationId = convId,
-                        latestQuery = latestQuery,
-                        isGroupChat = isGroupChat,
-                        latestImageDataUris = latestImageDataUris,
-                        turnMusicNote = turnMusicNote
-                    )
+                    val promptContext = withContext(Dispatchers.IO) {
+                        repository.buildPromptContext(
+                            persona = persona,
+                            conversationId = convId,
+                            latestQuery = latestQuery,
+                            isGroupChat = isGroupChat,
+                            latestImageDataUris = latestImageDataUris,
+                            turnMusicNote = turnMusicNote
+                        )
+                    }
                     val promptMessages = promptContext.messages
 
                     try {
                         val settingsNow = repository.settings.value
                         val useTools = settingsNow.toolsEnabled
+                        var lastUiFlushAt = 0L
+                        var pendingUiContent = false
+                        var pendingUiReasoning = false
+
+                        fun flushStreamUi(force: Boolean) {
+                            if (!pendingUiContent && !pendingUiReasoning) return
+                            val nowMs = System.currentTimeMillis()
+                            if (!force && lastUiFlushAt != 0L && nowMs - lastUiFlushAt < STREAM_UI_THROTTLE_MS) {
+                                return
+                            }
+                            lastUiFlushAt = nowMs
+                            val nextContent = if (pendingUiContent) contentBuilder.toString() else null
+                            val nextReasoning = if (pendingUiReasoning) reasoningBuilder.toString() else null
+                            pendingUiContent = false
+                            pendingUiReasoning = false
+                            updateStreamContent(convId, content = nextContent, reasoning = nextReasoning)
+                        }
+
                         repository.streamReply(
                             persona = persona,
                             promptMessages = promptMessages,
@@ -187,6 +209,7 @@ class ChatGenerationManager(
                             conversationId = convId,
                             approvalBroker = approvalBroker,
                             onWaitingApproval = { ticket ->
+                                flushStreamUi(force = true)
                                 if (ticket != null) {
                                     syncForegroundNotification("等待确认：${ticket.title}")
                                 } else {
@@ -195,6 +218,7 @@ class ChatGenerationManager(
                             },
                             userQuestionBroker = questionBroker,
                             onWaitingQuestion = { q ->
+                                flushStreamUi(force = true)
                                 if (q != null) {
                                     syncForegroundNotification("等待选择：${q.question}")
                                 } else {
@@ -209,19 +233,28 @@ class ChatGenerationManager(
                             when (chunk) {
                                 is StreamChunk.ContentDelta -> {
                                     contentBuilder.append(chunk.text)
-                                    updateStreamContent(convId, content = contentBuilder.toString())
+                                    pendingUiContent = true
+                                    flushStreamUi(force = false)
                                 }
                                 is StreamChunk.ReasoningDelta -> {
                                     reasoningBuilder.append(chunk.text)
-                                    updateStreamContent(convId, reasoning = reasoningBuilder.toString())
+                                    pendingUiReasoning = true
+                                    flushStreamUi(force = false)
                                 }
                                 is StreamChunk.ToolStep -> {
                                     toolSteps.add(chunk.summary)
                                     if (reasoningBuilder.isNotEmpty() && !reasoningBuilder.endsWith("\n")) {
                                         reasoningBuilder.append("\n\n")
                                     }
+                                    pendingUiReasoning = false
+                                    val nextContent = if (pendingUiContent) {
+                                        pendingUiContent = false
+                                        contentBuilder.toString()
+                                    } else null
+                                    lastUiFlushAt = System.currentTimeMillis()
                                     updateStreamContent(
                                         convId,
+                                        content = nextContent,
                                         reasoning = reasoningBuilder.toString(),
                                         toolTrace = toolSteps.joinToString("\n")
                                     )
@@ -238,9 +271,10 @@ class ChatGenerationManager(
                                     reasoningTok += chunk.reasoningTokens
                                     totalTok += chunk.totalTokens
                                 }
-                                StreamChunk.Done -> Unit
+                                StreamChunk.Done -> flushStreamUi(force = true)
                             }
                         }
+                        flushStreamUi(force = true)
 
                         var finalContent = contentBuilder.toString().trim()
                         if (settingsNow.criticEnabled && !isGroupChat && finalContent.isNotBlank() && (toolSteps.isNotEmpty() || finalContent.length > 260)) {
@@ -436,5 +470,9 @@ class ChatGenerationManager(
         val count = activeMap.size
         val speaker = latestSpeaker.ifBlank { activeMap.values.firstOrNull()?.speakerName.orEmpty() }
         ChatGenerationService.update(appContext, speaker, count)
+    }
+
+    companion object {
+        private const val STREAM_UI_THROTTLE_MS = 48L
     }
 }

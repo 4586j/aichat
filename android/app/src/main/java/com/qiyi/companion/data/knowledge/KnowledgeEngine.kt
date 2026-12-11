@@ -32,12 +32,279 @@ data class CitationItem(
  */
 object KnowledgeEngine {
 
-    private val CJK_REGEX = Regex("[\\p{IsHan}\\p{IsHiragana}\\p{IsKatakana}]")
-    private val WORD_REGEX = Regex("[a-z0-9_+#.-]{2,}")
     private val HEADING_REGEX = Regex("^ {0,3}(#{1,6})\\s+(.+?)\\s*#*$")
     private val FENCE_OPEN_REGEX = Regex("^ {0,3}(`{3,}|~{3,})(.*)$")
     private val TABLE_SEP_REGEX = Regex("^\\s*\\|?\\s*:?-{3,}:?\\s*(\\|\\s*:?-{3,}:?\\s*)*\\|?\\s*$")
     private val json = Json { ignoreUnknownKeys = true }
+
+    private class ChunkSearchIndex(
+        val fingerprint: Long,
+        val size: Int,
+        val contentLower: Array<String>,
+        val titleLower: Array<String>,
+        val postingChunks: HashMap<String, IntArray>,
+        val postingWeights: HashMap<String, FloatArray>
+    ) {
+        @Volatile
+        var vectorsLoaded: Boolean = false
+        var vectorChunkIndices: IntArray = IntArray(0)
+        var embeddings: Array<FloatArray> = emptyArray()
+        var invNorms: FloatArray = FloatArray(0)
+
+        fun ensureVectorsLoaded(chunks: List<KnowledgeChunkEntity>) {
+            if (vectorsLoaded) return
+            synchronized(this) {
+                if (vectorsLoaded) return
+                val n = chunks.size
+                val vecIndicesList = IntArray(n)
+                val vecArraysList = arrayOfNulls<FloatArray>(n)
+                val invNormsList = FloatArray(n)
+                var vecCount = 0
+                for (idx in 0 until n) {
+                    val raw = chunks[idx].embeddingJson
+                    if (raw.isNotEmpty()) {
+                        val vec = decodeEmbeddingFloatArray(raw)
+                        if (vec != null && vec.isNotEmpty()) {
+                            var sumSq = 0.0
+                            for (v in vec) sumSq += v.toDouble() * v.toDouble()
+                            if (sumSq > 1e-24) {
+                                vecIndicesList[vecCount] = idx
+                                vecArraysList[vecCount] = vec
+                                invNormsList[vecCount] = (1.0 / sqrt(sumSq)).toFloat()
+                                vecCount++
+                            }
+                        }
+                    }
+                }
+                vectorChunkIndices = vecIndicesList.copyOf(vecCount)
+                embeddings = Array(vecCount) { vecArraysList[it]!! }
+                invNorms = invNormsList.copyOf(vecCount)
+                vectorsLoaded = true
+            }
+        }
+    }
+
+    private val indexLock = Any()
+    private val indexCache = object : LinkedHashMap<Long, ChunkSearchIndex>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ChunkSearchIndex>?): Boolean = size > 4
+    }
+
+    private fun isCjkChar(ch: Char): Boolean {
+        val code = ch.code
+        return (code in 0x4E00..0x9FFF) ||
+            (code in 0x3400..0x4DBF) ||
+            (code in 0x3040..0x309F) ||
+            (code in 0x30A0..0x30FF) ||
+            (code in 0xF900..0xFAFF) ||
+            (code in 0xFF66..0xFF9F)
+    }
+
+    private fun isWordTokenChar(ch: Char): Boolean =
+        (ch in 'a'..'z') || (ch in '0'..'9') || ch == '_' || ch == '+' || ch == '#' || ch == '.' || ch == '-'
+
+    private fun decodeEmbeddingFloatArray(raw: String): FloatArray? {
+        val len = raw.length
+        if (len == 0) return null
+        // Count commas to allocate exact FloatArray once (zero List<String> / boxed Double allocation)
+        var commas = 0
+        for (i in 0 until len) {
+            if (raw[i] == ',') commas++
+        }
+        val out = FloatArray(commas + 1)
+        var outIdx = 0
+        var start = 0
+        while (start <= len) {
+            var end = raw.indexOf(',', start)
+            if (end < 0) end = len
+            var s = start
+            var e = end
+            while (s < e && raw[s] <= ' ') s++
+            while (e > s && raw[e - 1] <= ' ') e--
+            if (s < e) {
+                val parsed = parseFastFloat(raw, s, e)
+                if (parsed != null) {
+                    out[outIdx++] = parsed
+                }
+            }
+            if (end == len) break
+            start = end + 1
+        }
+        if (outIdx == 0) return null
+        return if (outIdx == out.size) out else out.copyOf(outIdx)
+    }
+
+    private fun parseFastFloat(s: String, start: Int, end: Int): Float? {
+        var i = start
+        var neg = false
+        val c0 = s[i]
+        if (c0 == '-') {
+            neg = true
+            i++
+        } else if (c0 == '+') {
+            i++
+        }
+        if (i >= end) return null
+        var intPart = 0L
+        var fracPart = 0L
+        var fracScale = 1.0
+        var digits = 0
+        var seenDot = false
+        while (i < end) {
+            val ch = s[i]
+            if (ch in '0'..'9') {
+                val d = ch - '0'
+                if (!seenDot) {
+                    if (intPart < 1_000_000_000_000L) intPart = intPart * 10L + d
+                    else return s.substring(start, end).toFloatOrNull()
+                } else {
+                    if (fracPart < 1_000_000_000_000L) {
+                        fracPart = fracPart * 10L + d
+                        fracScale *= 10.0
+                    }
+                }
+                digits++
+            } else if (ch == '.' && !seenDot) {
+                seenDot = true
+            } else {
+                // Scientific notation or unusual syntax: fall back to standard parser
+                return s.substring(start, end).toFloatOrNull()
+            }
+            i++
+        }
+        if (digits == 0) return null
+        val value = intPart.toDouble() + (fracPart.toDouble() / fracScale)
+        return (if (neg) -value else value).toFloat()
+    }
+
+    private fun computeChunksFingerprint(chunks: List<KnowledgeChunkEntity>): Long {
+        var h = 1125899906842597L xor chunks.size.toLong()
+        for (i in chunks.indices) {
+            val c = chunks[i]
+            h = h * 31L + c.id
+            h = h * 31L + c.documentId.hashCode().toLong()
+            h = h * 31L + c.documentTitle.hashCode().toLong()
+            h = h * 31L + c.content.length.toLong()
+            h = h * 31L + c.content.hashCode().toLong()
+            h = h * 31L + c.embeddingJson.length.toLong()
+            h = h * 31L + c.embeddingJson.hashCode().toLong()
+        }
+        return h
+    }
+
+    private fun getOrBuildIndex(chunks: List<KnowledgeChunkEntity>): ChunkSearchIndex {
+        val fp = computeChunksFingerprint(chunks)
+        synchronized(indexLock) {
+            val cached = indexCache[fp]
+            if (cached != null && cached.size == chunks.size) return cached
+        }
+
+        val n = chunks.size
+        val tempPostings = HashMap<String, MutableList<Int>>(n * 8)
+        val localTf = HashMap<String, Int>(64)
+        val contentLower = Array(n) { "" }
+        val titleLower = Array(n) { "" }
+
+        for (idx in 0 until n) {
+            val chunk = chunks[idx]
+            contentLower[idx] = chunk.content.lowercase()
+            titleLower[idx] = chunk.documentTitle.lowercase()
+            localTf.clear()
+            tokenizeIntoCounts(chunk.documentTitle, localTf)
+            tokenizeIntoCounts(chunk.content, localTf)
+            for ((tok, tf) in localTf) {
+                val list = tempPostings.getOrPut(tok) { ArrayList(4) }
+                list.add(idx)
+                list.add(tf)
+            }
+        }
+
+        val totalDocs = n.toDouble()
+        val postingChunks = HashMap<String, IntArray>(tempPostings.size * 2)
+        val postingWeights = HashMap<String, FloatArray>(tempPostings.size * 2)
+        for ((tok, list) in tempPostings) {
+            val df = list.size / 2
+            val idf = ln((totalDocs + 1.0) / (df + 0.5)) + 1.0
+            val cArr = IntArray(df)
+            val wArr = FloatArray(df)
+            var p = 0
+            for (k in 0 until df) {
+                cArr[k] = list[p]
+                wArr[k] = ((1.0 + ln(list[p + 1].toDouble())) * idf).toFloat()
+                p += 2
+            }
+            postingChunks[tok] = cArr
+            postingWeights[tok] = wArr
+        }
+
+        val built = ChunkSearchIndex(
+            fingerprint = fp,
+            size = n,
+            contentLower = contentLower,
+            titleLower = titleLower,
+            postingChunks = postingChunks,
+            postingWeights = postingWeights
+        )
+        synchronized(indexLock) {
+            indexCache[fp] = built
+        }
+        return built
+    }
+
+    private fun tokenizeIntoCounts(text: String, counts: HashMap<String, Int>) {
+        val len = text.length
+        var wordStart = -1
+        val wordBuf = StringBuilder(32)
+        var prevCjk = '\u0000'
+        var cjkRunLen = 0
+        val bigramBuf = CharArray(2)
+
+        fun flushWord() {
+            if (wordStart >= 0) {
+                if (wordBuf.length >= 2) {
+                    val tok = wordBuf.toString()
+                    counts[tok] = (counts[tok] ?: 0) + 1
+                }
+                wordBuf.setLength(0)
+                wordStart = -1
+            }
+        }
+
+        fun flushCjk() {
+            if (cjkRunLen == 1) {
+                val tok = prevCjk.toString()
+                counts[tok] = (counts[tok] ?: 0) + 1
+            }
+            cjkRunLen = 0
+        }
+
+        for (i in 0 until len) {
+            val rawCh = text[i]
+            val low = if (rawCh in 'A'..'Z') (rawCh.code + 32).toChar() else rawCh
+            if (isWordTokenChar(low)) {
+                if (cjkRunLen > 0) flushCjk()
+                if (wordStart < 0) wordStart = i
+                wordBuf.append(low)
+            } else if (isCjkChar(rawCh)) {
+                flushWord()
+                if (cjkRunLen == 0) {
+                    prevCjk = rawCh
+                    cjkRunLen = 1
+                } else {
+                    bigramBuf[0] = prevCjk
+                    bigramBuf[1] = rawCh
+                    val tok = String(bigramBuf)
+                    counts[tok] = (counts[tok] ?: 0) + 1
+                    prevCjk = rawCh
+                    cjkRunLen++
+                }
+            } else {
+                flushWord()
+                if (cjkRunLen > 0) flushCjk()
+            }
+        }
+        flushWord()
+        if (cjkRunLen > 0) flushCjk()
+    }
 
     private sealed interface DocBlock {
         val headingPath: String
@@ -243,32 +510,37 @@ object KnowledgeEngine {
                         continue
                     }
 
-                    // Split oversized code block on line boundaries while keeping valid fences
+                    // Split oversized code block on line boundaries while keeping valid fences (O(K))
                     val contPrefix = sectionPrefix(block.headingPath)
                     var curPrefix = firstPrefix
                     val curLines = mutableListOf<String>()
+                    var curLinesChars = 0
                     val overheadBase = openLine.length + 1 + 1 + closeLine.length
 
                     fun flushCodeChunk() {
                         if (curLines.isEmpty()) return
-                        val body = buildString {
+                        val body = buildString(curPrefix.length + overheadBase + curLinesChars) {
                             append(curPrefix)
                             append(openLine).append('\n')
-                            append(curLines.joinToString("\n")).append('\n')
-                            append(closeLine)
+                            for (idx in curLines.indices) {
+                                if (idx > 0) append('\n')
+                                append(curLines[idx])
+                            }
+                            append('\n').append(closeLine)
                         }.trim()
                         chunks.add(body)
                         curLines.clear()
+                        curLinesChars = 0
                         curPrefix = contPrefix
                     }
 
                     for (line in block.codeLines) {
-                        val currentLen = curPrefix.length + overheadBase +
-                            curLines.sumOf { it.length + 1 } + line.length
+                        val currentLen = curPrefix.length + overheadBase + curLinesChars + line.length
                         if (curLines.isNotEmpty() && currentLen > safeMax) {
                             flushCodeChunk()
                         }
                         curLines.add(line)
+                        curLinesChars += line.length + 1
                     }
                     flushCodeChunk()
                 }
@@ -382,8 +654,11 @@ object KnowledgeEngine {
                 continue
             }
 
+            // Fast first non-space char check (max 3 leading spaces) to bypass regex engine on 90%+ prose lines
+            val firstNonSpace = firstMarkerCharWithinIndent3(line)
+
             // 2. Fenced code block (``` or ~~~)
-            val fenceMatch = FENCE_OPEN_REGEX.matchEntire(line)
+            val fenceMatch = if (firstNonSpace == '`' || firstNonSpace == '~') FENCE_OPEN_REGEX.matchEntire(line) else null
             if (fenceMatch != null) {
                 flushProse()
                 val fence = fenceMatch.groupValues[1]
@@ -414,7 +689,7 @@ object KnowledgeEngine {
             }
 
             // 3. Markdown ATX heading (# .. ######)
-            val headingMatch = HEADING_REGEX.matchEntire(line)
+            val headingMatch = if (firstNonSpace == '#') HEADING_REGEX.matchEntire(line) else null
             if (headingMatch != null) {
                 flushProse()
                 val level = headingMatch.groupValues[1].length.coerceIn(1, 6)
@@ -434,7 +709,7 @@ object KnowledgeEngine {
             }
 
             // 4. Markdown GFM Table (header row with '|' followed by separator row)
-            if (line.contains('|') && i + 1 < lines.size && isTableSeparatorLine(lines[i + 1])) {
+            if (line.indexOf('|') >= 0 && i + 1 < lines.size && isTableSeparatorLine(lines[i + 1])) {
                 flushProse()
                 val headerLine = line.trim()
                 val sepLine = lines[i + 1].trim()
@@ -442,8 +717,11 @@ object KnowledgeEngine {
                 i += 2
                 while (i < lines.size) {
                     val rowLine = lines[i]
-                    if (rowLine.isBlank() || !rowLine.contains('|')) break
-                    if (HEADING_REGEX.matches(rowLine) || FENCE_OPEN_REGEX.matches(rowLine)) break
+                    if (rowLine.isBlank() || rowLine.indexOf('|') < 0) break
+                    val rowMarker = firstMarkerCharWithinIndent3(rowLine)
+                    if ((rowMarker == '#' && HEADING_REGEX.matches(rowLine)) ||
+                        ((rowMarker == '`' || rowMarker == '~') && FENCE_OPEN_REGEX.matches(rowLine))
+                    ) break
                     dataRows.add(rowLine.trim())
                     i++
                 }
@@ -464,6 +742,14 @@ object KnowledgeEngine {
         }
         flushProse()
         return blocks
+    }
+
+    private fun firstMarkerCharWithinIndent3(line: String): Char {
+        val len = line.length
+        var p = 0
+        val limit = minOf(3, len)
+        while (p < limit && line[p] == ' ') p++
+        return if (p < len) line[p] else '\u0000'
     }
 
     private fun isTableSeparatorLine(line: String): Boolean {
@@ -583,35 +869,55 @@ object KnowledgeEngine {
 
     /**
      * Tokenizes mixed Chinese/English text into lowercase Latin words + CJK bigrams & unigrams.
+     * Single-pass zero-regex implementation (eliminates per-char String/Matcher allocation).
      */
     fun tokenize(text: String): List<String> {
-        val lower = text.lowercase()
-        val tokens = mutableListOf<String>()
+        val len = text.length
+        if (len == 0) return emptyList()
+        val words = ArrayList<String>(16)
+        val cjk = ArrayList<String>(16)
+        val wordBuf = StringBuilder(24)
+        var prevCjk = '\u0000'
+        var cjkRunLen = 0
+        val bigramBuf = CharArray(2)
 
-        WORD_REGEX.findAll(lower).forEach { tokens.add(it.value) }
+        fun flushWord() {
+            if (wordBuf.length >= 2) words.add(wordBuf.toString())
+            wordBuf.setLength(0)
+        }
 
-        val cjkRun = StringBuilder()
-        fun flushCjkRun() {
-            val run = cjkRun.toString()
-            if (run.length == 1) {
-                tokens.add(run)
-            } else if (run.length >= 2) {
-                for (i in 0 until run.length - 1) {
-                    tokens.add(run.substring(i, i + 2))
+        fun flushCjk() {
+            if (cjkRunLen == 1) cjk.add(prevCjk.toString())
+            cjkRunLen = 0
+        }
+
+        for (i in 0 until len) {
+            val rawCh = text[i]
+            val low = if (rawCh in 'A'..'Z') (rawCh.code + 32).toChar() else rawCh
+            if (isWordTokenChar(low)) {
+                if (cjkRunLen > 0) flushCjk()
+                wordBuf.append(low)
+            } else if (isCjkChar(rawCh)) {
+                if (wordBuf.isNotEmpty()) flushWord()
+                if (cjkRunLen == 0) {
+                    prevCjk = rawCh
+                    cjkRunLen = 1
+                } else {
+                    bigramBuf[0] = prevCjk
+                    bigramBuf[1] = rawCh
+                    cjk.add(String(bigramBuf))
+                    prevCjk = rawCh
+                    cjkRunLen++
                 }
-            }
-            cjkRun.clear()
-        }
-
-        for (ch in lower) {
-            if (CJK_REGEX.matches(ch.toString())) {
-                cjkRun.append(ch)
-            } else if (cjkRun.isNotEmpty()) {
-                flushCjkRun()
+            } else {
+                if (wordBuf.isNotEmpty()) flushWord()
+                if (cjkRunLen > 0) flushCjk()
             }
         }
-        if (cjkRun.isNotEmpty()) flushCjkRun()
-        return tokens
+        if (wordBuf.isNotEmpty()) flushWord()
+        if (cjkRunLen > 0) flushCjk()
+        words.addAll(cjk)
+        return words
     }
 
     /**
@@ -623,8 +929,97 @@ object KnowledgeEngine {
         topK: Int = 4
     ): List<KnowledgeHit> = hybridSearchChunks(query, null, chunks, topK)
 
+    private fun selectTopKFromScores(
+        touched: IntArray,
+        touchedCount: Int,
+        scores: DoubleArray,
+        chunks: List<KnowledgeChunkEntity>,
+        topK: Int
+    ): List<KnowledgeHit> {
+        if (touchedCount == 0) return emptyList()
+        val k = minOf(topK, touchedCount)
+        val topIdx = IntArray(k)
+        val topScore = DoubleArray(k)
+        var size = 0
+        for (t in 0 until touchedCount) {
+            val cIdx = touched[t]
+            val s = scores[cIdx]
+            if (s <= 0.0) continue
+            if (size < k) {
+                var pos = size
+                while (pos > 0 && s > topScore[pos - 1]) {
+                    topScore[pos] = topScore[pos - 1]
+                    topIdx[pos] = topIdx[pos - 1]
+                    pos--
+                }
+                topScore[pos] = s
+                topIdx[pos] = cIdx
+                size++
+            } else if (s > topScore[k - 1]) {
+                var pos = k - 1
+                while (pos > 0 && s > topScore[pos - 1]) {
+                    topScore[pos] = topScore[pos - 1]
+                    topIdx[pos] = topIdx[pos - 1]
+                    pos--
+                }
+                topScore[pos] = s
+                topIdx[pos] = cIdx
+            }
+        }
+        val out = ArrayList<KnowledgeHit>(size)
+        for (i in 0 until size) {
+            out.add(KnowledgeHit(chunks[topIdx[i]], topScore[i]))
+        }
+        return out
+    }
+
+    private fun sortIndicesByScoreDesc(indices: IntArray, count: Int, scores: DoubleArray) {
+        // Primitive quicksort / insertion sort by descending scores[idx] (zero boxing)
+        if (count <= 1) return
+        fun quickSort(lo: Int, hi: Int) {
+            var left = lo
+            var right = hi
+            while (right - left > 16) {
+                val mid = (left + right) ushr 1
+                val pivot = scores[indices[mid]]
+                var i = left
+                var j = right
+                while (i <= j) {
+                    while (scores[indices[i]] > pivot) i++
+                    while (scores[indices[j]] < pivot) j--
+                    if (i <= j) {
+                        val tmp = indices[i]
+                        indices[i] = indices[j]
+                        indices[j] = tmp
+                        i++
+                        j--
+                    }
+                }
+                if (j - left < right - i) {
+                    if (left < j) quickSort(left, j)
+                    left = i
+                } else {
+                    if (i < right) quickSort(i, right)
+                    right = j
+                }
+            }
+            for (i in left + 1..right) {
+                val keyIdx = indices[i]
+                val keyScore = scores[keyIdx]
+                var j = i - 1
+                while (j >= left && scores[indices[j]] < keyScore) {
+                    indices[j + 1] = indices[j]
+                    j--
+                }
+                indices[j + 1] = keyIdx
+            }
+        }
+        quickSort(0, count - 1)
+    }
+
     /**
-     * Reciprocal Rank Fusion (RRF, k=60) combining lexical TF-IDF rank + optional dense vector cosine similarity.
+     * Reciprocal Rank Fusion (RRF, k=60) combining cached inverted-index TF-IDF +
+     * lazily pre-decoded FloatArray dense vector cosine similarity.
      */
     fun hybridSearchChunks(
         query: String,
@@ -633,71 +1028,120 @@ object KnowledgeEngine {
         topK: Int = 4
     ): List<KnowledgeHit> {
         val cleanQuery = query.trim()
-        if (cleanQuery.isEmpty() || chunks.isEmpty()) return emptyList()
+        if (cleanQuery.isEmpty() || chunks.isEmpty() || topK <= 0) return emptyList()
+        val cleanQueryLower = cleanQuery.lowercase()
         val queryTokens = tokenize(cleanQuery).distinct()
+        val index = getOrBuildIndex(chunks)
+        val n = chunks.size
 
-        val lexicalRanked: List<Pair<Int, KnowledgeHit>> = if (queryTokens.isEmpty()) {
-            emptyList()
-        } else {
-            val docFreq = HashMap<String, Int>()
-            val chunkTokenSets = chunks.map { chunk ->
-                val combined = "${chunk.documentTitle}\n${chunk.content}"
-                val freq = HashMap<String, Int>()
-                for (tok in tokenize(combined)) {
-                    freq[tok] = (freq[tok] ?: 0) + 1
+        val lexScores = DoubleArray(n)
+        val lexTouched = IntArray(n)
+        var lexCount = 0
+
+        if (queryTokens.isNotEmpty()) {
+            val postingChunks = index.postingChunks
+            val postingWeights = index.postingWeights
+            for (qTok in queryTokens) {
+                val cArr = postingChunks[qTok] ?: continue
+                val wArr = postingWeights[qTok] ?: continue
+                for (p in cArr.indices) {
+                    val cIdx = cArr[p]
+                    if (lexScores[cIdx] == 0.0) {
+                        lexTouched[lexCount++] = cIdx
+                    }
+                    lexScores[cIdx] += wArr[p].toDouble()
                 }
-                for (tok in freq.keys) {
-                    docFreq[tok] = (docFreq[tok] ?: 0) + 1
-                }
-                freq
             }
-            val totalDocs = chunks.size.toDouble()
-            val lowerQuery = cleanQuery.lowercase()
-            chunks.mapIndexedNotNull { idx, chunk ->
-                val tfMap = chunkTokenSets[idx]
-                var score = 0.0
-                for (qTok in queryTokens) {
-                    val tf = tfMap[qTok] ?: continue
-                    val df = docFreq[qTok] ?: 1
-                    val idf = ln((totalDocs + 1.0) / (df + 0.5)) + 1.0
-                    score += (1.0 + ln(tf.toDouble())) * idf
+
+            // Apply exact phrase bonus via JVM-intrinsic case-sensitive indexOf on pre-lowercased text
+            val contentLower = index.contentLower
+            val titleLower = index.titleLower
+            if (lexCount > 0) {
+                for (t in 0 until lexCount) {
+                    val cIdx = lexTouched[t]
+                    if (contentLower[cIdx].indexOf(cleanQueryLower) >= 0 ||
+                        titleLower[cIdx].indexOf(cleanQueryLower) >= 0
+                    ) {
+                        lexScores[cIdx] += 4.0
+                    }
                 }
-                if (chunk.content.contains(lowerQuery, ignoreCase = true) || chunk.documentTitle.contains(lowerQuery, ignoreCase = true)) {
-                    score += 4.0
+            } else {
+                for (cIdx in 0 until n) {
+                    if (contentLower[cIdx].indexOf(cleanQueryLower) >= 0 ||
+                        titleLower[cIdx].indexOf(cleanQueryLower) >= 0
+                    ) {
+                        lexScores[cIdx] = 4.0
+                        lexTouched[lexCount++] = cIdx
+                    }
                 }
-                if (score > 0.0) idx to KnowledgeHit(chunk, score) else null
-            }.sortedByDescending { it.second.score }
+            }
         }
 
         if (queryEmbedding.isNullOrEmpty()) {
-            return lexicalRanked.take(topK).map { it.second }
+            return selectTopKFromScores(lexTouched, lexCount, lexScores, chunks, topK)
         }
 
-        val vectorRanked = chunks.mapIndexedNotNull { idx, chunk ->
-            val vec = decodeEmbedding(chunk.embeddingJson) ?: return@mapIndexedNotNull null
-            val sim = cosineSimilarity(queryEmbedding, vec)
-            if (sim > 0.25) idx to KnowledgeHit(chunk, sim) else null
-        }.sortedByDescending { it.second.score }
+        index.ensureVectorsLoaded(chunks)
+        val vecIndices = index.vectorChunkIndices
+        if (vecIndices.isEmpty()) {
+            return selectTopKFromScores(lexTouched, lexCount, lexScores, chunks, topK)
+        }
 
-        if (vectorRanked.isEmpty()) return lexicalRanked.take(topK).map { it.second }
+        val qDim = queryEmbedding.size
+        val qArr = FloatArray(qDim)
+        var qNormSq = 0.0
+        for (d in 0 until qDim) {
+            val v = queryEmbedding[d]
+            qArr[d] = v.toFloat()
+            qNormSq += v * v
+        }
+        if (!qNormSq.isFinite() || qNormSq <= 1e-24) {
+            return selectTopKFromScores(lexTouched, lexCount, lexScores, chunks, topK)
+        }
+        val invQNorm = (1.0 / sqrt(qNormSq)).toFloat()
+
+        val vecArrays = index.embeddings
+        val invNorms = index.invNorms
+        val vecScores = DoubleArray(n)
+        val vecTouched = IntArray(vecIndices.size)
+        var vecHitCount = 0
+        for (vPos in vecIndices.indices) {
+            val cArr = vecArrays[vPos]
+            if (cArr.size != qDim) continue
+            var dot = 0f
+            for (d in 0 until qDim) {
+                dot += qArr[d] * cArr[d]
+            }
+            val sim = (dot * invQNorm * invNorms[vPos]).toDouble()
+            if (sim > 0.25) {
+                val chunkIdx = vecIndices[vPos]
+                vecScores[chunkIdx] = sim
+                vecTouched[vecHitCount++] = chunkIdx
+            }
+        }
+        if (vecHitCount == 0) {
+            return selectTopKFromScores(lexTouched, lexCount, lexScores, chunks, topK)
+        }
+
+        sortIndicesByScoreDesc(lexTouched, lexCount, lexScores)
+        sortIndicesByScoreDesc(vecTouched, vecHitCount, vecScores)
 
         val rrfK = 60.0
-        // Key by chunk list index rather than chunk.id so unsaved chunks (id == 0L) never collide.
-        val fused = HashMap<Int, Pair<KnowledgeChunkEntity, Double>>()
-        lexicalRanked.forEachIndexed { rank, (chunkIdx, hit) ->
-            val add = 1.0 / (rrfK + rank + 1)
-            val prev = fused[chunkIdx]?.second ?: 0.0
-            fused[chunkIdx] = hit.chunk to (prev + add)
+        val rrfScores = DoubleArray(n)
+        val rrfTouched = IntArray(minOf(n, lexCount + vecHitCount))
+        var rrfCount = 0
+
+        for (rank in 0 until lexCount) {
+            val cIdx = lexTouched[rank]
+            if (rrfScores[cIdx] == 0.0) rrfTouched[rrfCount++] = cIdx
+            rrfScores[cIdx] += 1.0 / (rrfK + rank + 1)
         }
-        vectorRanked.forEachIndexed { rank, (chunkIdx, hit) ->
-            val add = 1.0 / (rrfK + rank + 1)
-            val prev = fused[chunkIdx]?.second ?: 0.0
-            fused[chunkIdx] = hit.chunk to (prev + add)
+        for (rank in 0 until vecHitCount) {
+            val cIdx = vecTouched[rank]
+            if (rrfScores[cIdx] == 0.0) rrfTouched[rrfCount++] = cIdx
+            rrfScores[cIdx] += 1.0 / (rrfK + rank + 1)
         }
-        return fused.values
-            .map { (chunk, score) -> KnowledgeHit(chunk, score) }
-            .sortedByDescending { it.score }
-            .take(topK)
+        return selectTopKFromScores(rrfTouched, rrfCount, rrfScores, chunks, topK)
     }
 
     /**

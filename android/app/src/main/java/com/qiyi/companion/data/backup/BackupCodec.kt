@@ -29,6 +29,7 @@ import java.text.SimpleDateFormat
 import java.util.Base64
 import java.util.Date
 import java.util.Locale
+import java.util.NavigableMap
 import java.util.TimeZone
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
@@ -340,7 +341,7 @@ object BackupCodec {
     const val FORMAT_VERSION = 2
 
     private val json = Json {
-        prettyPrint = true
+        prettyPrint = false
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
@@ -661,6 +662,24 @@ object BackupCodec {
         )
     }
 
+    private fun findNearestFloorValue(map: Map<Long, Long>, boundary: Long): Long? {
+        if (map.isEmpty()) return null
+        if (map is NavigableMap<Long, Long>) {
+            return map.floorEntry(boundary)?.value
+        }
+        var found = false
+        var bestKey = Long.MIN_VALUE
+        var bestVal = 0L
+        for ((k, v) in map) {
+            if (k <= boundary && (!found || k > bestKey)) {
+                found = true
+                bestKey = k
+                bestVal = v
+            }
+        }
+        return if (found) bestVal else null
+    }
+
     /**
      * Remaps [ConversationEntity.compactedUpToMessageId] and [ConversationEntity.branchedFromMessageId]
      * from old exported message IDs to newly auto-generated SQLite IDs after backup import.
@@ -672,10 +691,7 @@ object BackupCodec {
     ): ConversationEntity {
         val remappedCompactedId = if (conversation.compactedUpToMessageId > 0L) {
             oldToNewMessageIds[conversation.compactedUpToMessageId]
-                ?: oldToNewMessageIds.entries
-                    .filter { it.key <= conversation.compactedUpToMessageId }
-                    .maxByOrNull { it.key }
-                    ?.value
+                ?: findNearestFloorValue(oldToNewMessageIds, conversation.compactedUpToMessageId)
                 ?: 0L
         } else {
             0L
@@ -686,10 +702,7 @@ object BackupCodec {
         val oldBranchId = conversation.branchedFromMessageId
         val remappedBranchId = if (oldBranchId != null && oldBranchId > 0L) {
             parentOldToNewMessageIds[oldBranchId]
-                ?: parentOldToNewMessageIds.entries
-                    .filter { it.key <= oldBranchId }
-                    .maxByOrNull { it.key }
-                    ?.value
+                ?: findNearestFloorValue(parentOldToNewMessageIds, oldBranchId)
         } else {
             oldBranchId
         }
