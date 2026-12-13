@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.qiyi.companion.data.QiYiRepository
 import com.qiyi.companion.data.backup.ArchiveWriteStats
+import com.qiyi.companion.data.search.HistorySearchFilter
 import com.qiyi.companion.data.tasks.TaskRunOutcome
 import java.io.File
 import java.io.OutputStream
@@ -269,15 +270,65 @@ class QiYiViewModel(
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     private val expandedHistory = MutableStateFlow<MessageWindow?>(null)
+    private val _highlightedMessageId = MutableStateFlow<Long?>(null)
+    val highlightedMessageId: StateFlow<Long?> = _highlightedMessageId.asStateFlow()
+    private val pendingJumpTarget = MutableStateFlow<Pair<String, Long>?>(null)
     private var loadingHistory: Job? = null
     val messageWindow = _activeConversationId.flatMapLatest { id ->
         loadingHistory?.cancel()
-        expandedHistory.value = null
+        val jump = pendingJumpTarget.value?.takeIf { it.first == id }
+        if (jump != null) {
+            pendingJumpTarget.value = null
+            loadingHistory = viewModelScope.launch {
+                runCatching { repository.loadWindowAround(jump.first, jump.second) }
+                    .onSuccess { win ->
+                        if (_activeConversationId.value == jump.first) {
+                            expandedHistory.value = win
+                        }
+                    }
+            }
+        } else {
+            expandedHistory.value = null
+        }
         if (id == null) flowOf(MessageWindow())
         else combine(repository.observeWindow(id), expandedHistory) { tail, expanded ->
             expanded?.withTail(tail) ?: tail
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MessageWindow())
+
+    fun clearHighlightedMessage() {
+        _highlightedMessageId.value = null
+    }
+
+    fun jumpToLatest() {
+        pendingJumpTarget.value = null
+        _highlightedMessageId.value = null
+        expandedHistory.value = null
+    }
+
+    fun jumpToMessage(conversationId: String, messageId: Long) {
+        val target = allConversations.value.firstOrNull { it.id == conversationId }
+        if (target != null) {
+            _activePersonaId.value = target.personaId
+            repository.setLastActivePersonaId(target.personaId)
+        }
+        _highlightedMessageId.value = messageId
+        if (_activeConversationId.value == conversationId) {
+            loadingHistory?.cancel()
+            loadingHistory = viewModelScope.launch {
+                runCatching { repository.loadWindowAround(conversationId, messageId) }
+                    .onSuccess { win ->
+                        if (_activeConversationId.value == conversationId) {
+                            expandedHistory.value = win
+                        }
+                    }
+                    .onFailure { notify("定位历史消息失败。") }
+            }
+        } else {
+            pendingJumpTarget.value = conversationId to messageId
+            _activeConversationId.value = conversationId
+        }
+    }
 
     fun loadEarlier(id: String) {
         val current = messageWindow.value
@@ -287,8 +338,17 @@ class QiYiViewModel(
         loadingHistory = viewModelScope.launch {
             try {
                 val older = repository.earlierMessages(id, first.id)
-                if (activeConversationId.value == id && older.isNotEmpty()) {
-                    expandedHistory.value = current.copy(messages = older + current.messages)
+                if (activeConversationId.value == id) {
+                    if (older.isNotEmpty()) {
+                        val nextHasEarlier = if (current.anchoredToLatest) null
+                        else (older.size >= MessageWindow.PAGE_SIZE)
+                        expandedHistory.value = current.copy(
+                            messages = older + current.messages,
+                            hasEarlierOverride = nextHasEarlier
+                        )
+                    } else if (!current.anchoredToLatest) {
+                        expandedHistory.value = current.copy(hasEarlierOverride = false)
+                    }
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -670,8 +730,11 @@ class QiYiViewModel(
         }
     }
 
-    suspend fun searchHistory(query: String): List<QiYiRepository.HistorySearchHit> =
-        runCatching { repository.searchHistory(query) }.getOrDefault(emptyList())
+    suspend fun searchHistory(
+        query: String,
+        filter: HistorySearchFilter = HistorySearchFilter()
+    ): List<QiYiRepository.HistorySearchHit> =
+        runCatching { repository.searchHistory(query, filter) }.getOrDefault(emptyList())
 
     suspend fun listChunksForDocument(documentId: String) =
         runCatching { repository.listChunksForDocument(documentId) }.getOrDefault(emptyList())

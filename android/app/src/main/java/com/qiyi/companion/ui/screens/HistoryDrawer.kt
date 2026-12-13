@@ -4,6 +4,8 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,6 +41,9 @@ import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.UnfoldLess
 import androidx.compose.material.icons.filled.UnfoldMore
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -59,14 +64,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.qiyi.companion.data.db.ConversationEntity
 import com.qiyi.companion.data.db.PersonaEntity
+import com.qiyi.companion.data.search.HistoryRoleFilter
+import com.qiyi.companion.data.search.HistorySearchFilter
+import com.qiyi.companion.data.search.HistoryTimeRange
 import com.qiyi.companion.ui.QiYiViewModel
 import com.qiyi.companion.ui.theme.GardenSealAvatar
 import com.qiyi.companion.ui.theme.IosSquircleShape
@@ -104,15 +116,26 @@ fun HistoryDrawerContent(
     val expandedFolders = remember { mutableStateMapOf<String, Boolean>() }
     val formatter = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
     var searchQuery by remember { mutableStateOf("") }
+    var searchRoleFilter by remember { mutableStateOf(HistoryRoleFilter.ALL) }
+    var searchTimeRange by remember { mutableStateOf(HistoryTimeRange.ALL) }
+    var searchPersonaId by remember { mutableStateOf<String?>(null) }
+    var showPersonaFilterMenu by remember { mutableStateOf(false) }
     var searchHits by remember { mutableStateOf<List<QiYiRepository.HistorySearchHit>>(emptyList()) }
 
-    LaunchedEffect(searchQuery) {
+    LaunchedEffect(searchQuery, searchRoleFilter, searchTimeRange, searchPersonaId) {
         val q = searchQuery.trim()
         if (q.isEmpty()) {
             searchHits = emptyList()
         } else {
             kotlinx.coroutines.delay(180L)
-            searchHits = viewModel.searchHistory(q)
+            searchHits = viewModel.searchHistory(
+                query = q,
+                filter = HistorySearchFilter(
+                    personaId = searchPersonaId,
+                    roleFilter = searchRoleFilter,
+                    timeRange = searchTimeRange
+                )
+            )
         }
     }
 
@@ -216,6 +239,66 @@ fun HistoryDrawerContent(
         )
 
         if (searchQuery.isNotBlank()) {
+            val selectedRoleName = searchPersonaId?.let { pid -> personas.firstOrNull { it.id == pid }?.name } ?: "全部角色"
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 10.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilterChip(
+                    selected = searchRoleFilter != HistoryRoleFilter.ALL,
+                    onClick = {
+                        searchRoleFilter = when (searchRoleFilter) {
+                            HistoryRoleFilter.ALL -> HistoryRoleFilter.USER
+                            HistoryRoleFilter.USER -> HistoryRoleFilter.ASSISTANT
+                            HistoryRoleFilter.ASSISTANT -> HistoryRoleFilter.ALL
+                        }
+                    },
+                    label = { Text(searchRoleFilter.label, style = MaterialTheme.typography.labelSmall) }
+                )
+                FilterChip(
+                    selected = searchTimeRange != HistoryTimeRange.ALL,
+                    onClick = {
+                        searchTimeRange = when (searchTimeRange) {
+                            HistoryTimeRange.ALL -> HistoryTimeRange.LAST_7_DAYS
+                            HistoryTimeRange.LAST_7_DAYS -> HistoryTimeRange.LAST_30_DAYS
+                            HistoryTimeRange.LAST_30_DAYS -> HistoryTimeRange.ALL
+                        }
+                    },
+                    label = { Text(searchTimeRange.label, style = MaterialTheme.typography.labelSmall) }
+                )
+                Box {
+                    FilterChip(
+                        selected = searchPersonaId != null,
+                        onClick = { showPersonaFilterMenu = true },
+                        label = { Text(selectedRoleName, style = MaterialTheme.typography.labelSmall) }
+                    )
+                    DropdownMenu(
+                        expanded = showPersonaFilterMenu,
+                        onDismissRequest = { showPersonaFilterMenu = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("全部角色") },
+                            onClick = {
+                                searchPersonaId = null
+                                showPersonaFilterMenu = false
+                            }
+                        )
+                        personas.forEach { role ->
+                            DropdownMenuItem(
+                                text = { Text(role.name) },
+                                onClick = {
+                                    searchPersonaId = role.id
+                                    showPersonaFilterMenu = false
+                                }
+                            )
+                        }
+                    }
+                }
+            }
             LazyColumn(
                 modifier = Modifier
                     .weight(1f)
@@ -226,21 +309,29 @@ fun HistoryDrawerContent(
                 if (searchHits.isEmpty()) {
                     item {
                         Text(
-                            text = "未找到与「${searchQuery.trim()}」匹配的历史对话。",
+                            text = "未找到与「${searchQuery.trim()}」匹配的历史消息。",
                             style = MaterialTheme.typography.bodySmall,
                             color = garden.muted,
                             modifier = Modifier.padding(12.dp)
                         )
                     }
                 } else {
-                    items(searchHits, key = { "hit_${it.conversationId}" }) { hit ->
+                    items(searchHits, key = { "hit_${it.conversationId}_${it.messageId ?: "title"}" }) { hit ->
                         val isSelected = hit.conversationId == activeConversationId
+                        val titleDisplay = if (hit.isGroup) "[群聊] ${hit.conversationTitle}" else hit.conversationTitle
+                        val highlightBg = garden.bambooSoft
+                        val highlightFg = garden.bambooDark
                         Surface(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
                                 .clickable {
-                                    viewModel.selectConversation(hit.conversationId)
+                                    val msgId = hit.messageId
+                                    if (msgId != null) {
+                                        viewModel.jumpToMessage(hit.conversationId, msgId)
+                                    } else {
+                                        viewModel.selectConversation(hit.conversationId)
+                                    }
                                     searchQuery = ""
                                     onSelectConversationDone()
                                 },
@@ -258,7 +349,7 @@ fun HistoryDrawerContent(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = if (hit.isGroup) "[群聊] ${hit.conversationTitle}" else hit.conversationTitle,
+                                        text = buildHighlightedSearchText(titleDisplay, hit.matchTerms, highlightBg, highlightFg),
                                         style = MaterialTheme.typography.bodySmall,
                                         fontWeight = FontWeight.SemiBold,
                                         color = if (isSelected) garden.bamboo else garden.ink,
@@ -266,6 +357,14 @@ fun HistoryDrawerContent(
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f)
                                     )
+                                    if (hit.role == "user" || hit.role == "assistant") {
+                                        Text(
+                                            text = if (hit.role == "user") "我" else "AI",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = garden.bamboo,
+                                            modifier = Modifier.padding(horizontal = 5.dp)
+                                        )
+                                    }
                                     Text(
                                         text = formatter.format(Date(hit.matchedAt)),
                                         style = MaterialTheme.typography.labelSmall,
@@ -273,7 +372,7 @@ fun HistoryDrawerContent(
                                     )
                                 }
                                 Text(
-                                    text = hit.snippet,
+                                    text = buildHighlightedSearchText(hit.snippet, hit.matchTerms, highlightBg, highlightFg),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = garden.muted,
                                     maxLines = 2,
@@ -759,6 +858,50 @@ private fun ConversationTreeRow(
                     tint = garden.cinnabar.copy(alpha = 0.85f),
                     modifier = Modifier.size(14.dp)
                 )
+            }
+        }
+    }
+}
+
+private fun buildHighlightedSearchText(
+    text: String,
+    terms: List<String>,
+    highlightBg: Color,
+    highlightFg: Color
+): AnnotatedString {
+    val cleanTerms = terms.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    if (text.isEmpty() || cleanTerms.isEmpty()) return AnnotatedString(text)
+    val lower = text.lowercase(Locale.US)
+    val lowerTerms = cleanTerms.map { it.lowercase(Locale.US) }
+    val flags = BooleanArray(text.length)
+    for (term in lowerTerms) {
+        var pos = 0
+        while (pos < lower.length) {
+            val found = lower.indexOf(term, pos)
+            if (found < 0) break
+            val end = (found + term.length).coerceAtMost(text.length)
+            for (k in found until end) flags[k] = true
+            pos = found + term.length
+        }
+    }
+    return buildAnnotatedString {
+        var i = 0
+        while (i < text.length) {
+            val marked = flags[i]
+            val start = i
+            while (i < text.length && flags[i] == marked) i++
+            if (marked) {
+                withStyle(
+                    SpanStyle(
+                        background = highlightBg,
+                        color = highlightFg,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                ) {
+                    append(text.substring(start, i))
+                }
+            } else {
+                append(text.substring(start, i))
             }
         }
     }

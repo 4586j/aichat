@@ -44,4 +44,27 @@ class LongConversationTest {
             assertEquals(n - dropped, ContextCompactionEngine.historyWindowSize(n))
         }
     }
+
+    @Test fun jumpedHistoricalWindowStaysAnchoredWhenNewTailMessagesArrive() {
+        val rows = (1L..500L).map { MessageEntity(id = it, conversationId = "c", role = "user", content = "m$it") }
+        val jumped = MessageWindow(
+            conversationId = "c",
+            messages = rows.subList(99, 150),
+            counts = MessageCounts(500, 0),
+            anchoredToLatest = false,
+            hasEarlierOverride = true
+        )
+        assertTrue(jumped.hasEarlier)
+        assertTrue(jumped.hasNewer)
+
+        val liveTail = MessageWindow(
+            conversationId = "c",
+            messages = rows.takeLast(50),
+            counts = MessageCounts(501, 0)
+        )
+        val merged = jumped.withTail(liveTail)
+        assertEquals(jumped.messages, merged.messages)
+        assertEquals(501, merged.counts.total)
+        assertTrue(merged.hasNewer)
+    }
 }

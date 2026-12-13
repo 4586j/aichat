@@ -406,6 +406,100 @@ object GardenMarkdownParser {
     }
 }
 
+/**
+ * Incremental streaming Markdown parser that freezes already-closed prefix blocks
+ * (outside code fences, at blank-line or fence-close boundaries) so long streamed replies
+ * only re-parse the active trailing block instead of O(N^2) full-document reparsing.
+ */
+internal class IncrementalMarkdownParser {
+    private var lastRaw: String? = null
+    private var lastWasStreaming: Boolean = false
+    private var normalizedSource: String = ""
+    private var frozenPrefixLen: Int = 0
+    private var frozenBlocks: List<MarkdownBlock> = emptyList()
+    private var lastBlocks: List<MarkdownBlock> = emptyList()
+
+    /** Diagnostic counter for tests verifying sub-quadratic incremental work. */
+    var totalCharsParsed: Long = 0L
+        private set
+
+    fun update(markdown: String, isStreaming: Boolean): List<MarkdownBlock> {
+        if (markdown == lastRaw && isStreaming == lastWasStreaming) {
+            return lastBlocks
+        }
+        val normalized = if (markdown.indexOf('\r') >= 0) markdown.replace("\r\n", "\n") else markdown
+
+        // Finalize pass, attachment tags, or non-append edits always fall back to exact full parse
+        if (!isStreaming ||
+            normalized.contains("<user_attachment") ||
+            frozenPrefixLen > normalized.length ||
+            !normalized.regionMatches(0, normalizedSource, 0, frozenPrefixLen)
+        ) {
+            val full = GardenMarkdownParser.parse(markdown)
+            totalCharsParsed += normalized.length
+            lastRaw = markdown
+            lastWasStreaming = isStreaming
+            normalizedSource = normalized
+            frozenPrefixLen = 0
+            frozenBlocks = emptyList()
+            lastBlocks = full
+            return full
+        }
+
+        val tail = normalized.substring(frozenPrefixLen)
+        val stableCut = findLastStableBoundary(tail)
+        if (stableCut > 0) {
+            val newlyFrozenText = tail.substring(0, stableCut)
+            val newlyFrozenBlocks = GardenMarkdownParser.parse(newlyFrozenText)
+            totalCharsParsed += newlyFrozenText.length
+            frozenBlocks = if (newlyFrozenBlocks.isEmpty()) frozenBlocks else (frozenBlocks + newlyFrozenBlocks)
+            frozenPrefixLen += stableCut
+        }
+
+        val activeTail = normalized.substring(frozenPrefixLen)
+        val activeBlocks = if (activeTail.isBlank()) {
+            emptyList()
+        } else {
+            totalCharsParsed += activeTail.length
+            GardenMarkdownParser.parse(activeTail)
+        }
+
+        val combined = if (activeBlocks.isEmpty()) frozenBlocks else (frozenBlocks + activeBlocks)
+        lastRaw = markdown
+        lastWasStreaming = true
+        normalizedSource = normalized
+        lastBlocks = combined
+        return combined
+    }
+
+    private fun findLastStableBoundary(tail: String): Int {
+        var idx = 0
+        val len = tail.length
+        var inFence = false
+        var lastStable = 0
+        while (idx < len) {
+            val nl = tail.indexOf('\n', idx)
+            val lineEnd = if (nl >= 0) nl else len
+            val nextStart = if (nl >= 0) nl + 1 else len
+            val trimmed = tail.substring(idx, lineEnd).trim()
+            if (trimmed.startsWith("```")) {
+                if (inFence) {
+                    inFence = false
+                    if (nl >= 0) {
+                        lastStable = nextStart
+                    }
+                } else {
+                    inFence = true
+                }
+            } else if (!inFence && trimmed.isEmpty() && nl >= 0) {
+                lastStable = nextStart
+            }
+            idx = nextStart
+        }
+        return lastStable
+    }
+}
+
 @Composable
 fun GardenMarkdownText(
     markdown: String,
@@ -418,7 +512,14 @@ fun GardenMarkdownText(
     modifier: Modifier = Modifier
 ) {
     val garden = LocalGardenColors.current
-    val blocks = remember(markdown) { GardenMarkdownParser.parse(markdown) }
+    val incrementalParser = remember { IncrementalMarkdownParser() }
+    val blocks = remember(markdown, isStreaming) {
+        if (isStreaming) {
+            incrementalParser.update(markdown, isStreaming = true)
+        } else {
+            incrementalParser.update(markdown, isStreaming = false)
+        }
+    }
     val inlineCodeBg = if (isOnDarkBubble) garden.bamboo else garden.paperDeep
     val inlineCodeFg = if (isOnDarkBubble) garden.paperCard else garden.bambooDark
     val linkColor = if (isOnDarkBubble) garden.gold else garden.bamboo

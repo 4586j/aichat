@@ -84,6 +84,9 @@ interface ChatDraftDao {
 
 @Dao
 interface MessageDao {
+    @Query("SELECT * FROM messages WHERE conversationId = :id AND id > :afterId ORDER BY id ASC LIMIT :limit")
+    suspend fun newer(id: String, afterId: Long, limit: Int): List<MessageEntity>
+
     @Query("SELECT * FROM messages WHERE conversationId = :id AND id < :beforeId ORDER BY id DESC LIMIT :limit")
     suspend fun earlier(id: String, beforeId: Long, limit: Int): List<MessageEntity>
 
@@ -138,6 +141,53 @@ interface MessageDao {
 }
 
 data class MessageCounts(val total: Int, val compacted: Int)
+
+@Dao
+interface MessageFtsDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entry: MessageFtsEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(entries: List<MessageFtsEntity>)
+
+    @Query("DELETE FROM messages_fts WHERE rowid = :messageId")
+    suspend fun deleteByMessageId(messageId: Long)
+
+    @Query("DELETE FROM messages_fts WHERE rowid IN (SELECT id FROM messages WHERE conversationId = :conversationId)")
+    suspend fun deleteByConversation(conversationId: String)
+
+    @Query("DELETE FROM messages_fts WHERE rowid NOT IN (SELECT id FROM messages)")
+    suspend fun pruneOrphans()
+
+    @Query("DELETE FROM messages_fts")
+    suspend fun clearAll()
+
+    @Query("""
+        SELECT m.* FROM messages m
+        WHERE NOT EXISTS (SELECT 1 FROM messages_fts f WHERE f.rowid = m.id)
+        ORDER BY m.id ASC
+        LIMIT :limit
+    """)
+    suspend fun listUnindexedMessages(limit: Int): List<MessageEntity>
+
+    @Query("""
+        SELECT m.* FROM messages m
+        INNER JOIN conversations c ON c.id = m.conversationId
+        WHERE m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH :ftsQuery)
+          AND (:personaId IS NULL OR c.personaId = :personaId)
+          AND (:roleFilter IS NULL OR m.role = :roleFilter)
+          AND (:sinceEpochMs <= 0 OR m.createdAt >= :sinceEpochMs)
+        ORDER BY m.createdAt DESC, m.id DESC
+        LIMIT :limit
+    """)
+    suspend fun searchMessages(
+        ftsQuery: String,
+        personaId: String?,
+        roleFilter: String?,
+        sinceEpochMs: Long,
+        limit: Int
+    ): List<MessageEntity>
+}
 
 @Dao
 interface KnowledgeDao {

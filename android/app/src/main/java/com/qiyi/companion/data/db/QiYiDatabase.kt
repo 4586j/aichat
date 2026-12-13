@@ -12,6 +12,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         PersonaEntity::class,
         ConversationEntity::class,
         MessageEntity::class,
+        MessageFtsEntity::class,
         ChatDraftEntity::class,
         KnowledgeDocumentEntity::class,
         KnowledgeChunkEntity::class,
@@ -35,13 +36,14 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CustomThemeEntity::class,
         ExtensionRevisionEntity::class
     ],
-    version = 13,
+    version = 14,
     exportSchema = true
 )
 abstract class QiYiDatabase : RoomDatabase() {
     abstract fun personaDao(): PersonaDao
     abstract fun conversationDao(): ConversationDao
     abstract fun messageDao(): MessageDao
+    abstract fun messageFtsDao(): MessageFtsDao
     abstract fun chatDraftDao(): ChatDraftDao
     abstract fun knowledgeDao(): KnowledgeDao
     abstract fun memoryDao(): MemoryDao
@@ -492,6 +494,12 @@ abstract class QiYiDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_13_14 = object : Migration(13, 14) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS `messages_fts` USING FTS4(`tokens` TEXT NOT NULL)")
+            }
+        }
+
         fun getInstance(context: Context): QiYiDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -511,7 +519,8 @@ abstract class QiYiDatabase : RoomDatabase() {
                         MIGRATION_9_10,
                         MIGRATION_10_11,
                         MIGRATION_11_12,
-                        MIGRATION_12_13
+                        MIGRATION_12_13,
+                        MIGRATION_13_14
                     )
                     .build()
                     .also { instance = it }

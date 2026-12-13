@@ -33,6 +33,7 @@ import com.qiyi.companion.data.workshop.ExtensionRevisionManager
 import com.qiyi.companion.data.workshop.MiniAppManager
 import com.qiyi.companion.data.workshop.SecretVaultManager
 import com.qiyi.companion.data.workshop.SelfExtensionMetaTools
+import com.qiyi.companion.ui.chat.ChatBitmapCache
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -151,6 +152,16 @@ class QiYiApplication : Application() {
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
             override fun onActivityDestroyed(activity: Activity) = Unit
         })
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        ChatBitmapCache.trim(level)
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        ChatBitmapCache.clearAll()
     }
 
     companion object {

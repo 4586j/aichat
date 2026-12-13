@@ -1,7 +1,9 @@
 package com.qiyi.companion.data.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
+import androidx.room.Fts4
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
@@ -79,6 +81,13 @@ data class MessageEntity(
 data class ChatDraftEntity(
     @PrimaryKey val scope: String,
     val body: String
+)
+
+@Fts4
+@Entity(tableName = "messages_fts")
+data class MessageFtsEntity(
+    @PrimaryKey @ColumnInfo(name = "rowid") val messageId: Long,
+    val tokens: String
 )
 
 @Entity(tableName = "knowledge_documents")

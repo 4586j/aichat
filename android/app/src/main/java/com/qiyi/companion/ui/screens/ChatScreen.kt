@@ -11,7 +11,7 @@ import com.qiyi.companion.data.QiYiRepository
 import com.qiyi.companion.data.media.GardenCardImageExporter
 import com.qiyi.companion.data.media.VoiceAssistantEngine
 import com.qiyi.companion.data.chat.ChatDraft
-import android.graphics.BitmapFactory
+import com.qiyi.companion.ui.chat.rememberAsyncBitmap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -202,6 +202,8 @@ fun ChatScreen(
     val windowReady = activeConversationId == window.conversationId
     val messages = if (windowReady) window.messages else emptyList()
     val hasEarlier = windowReady && window.hasEarlier
+    val hasNewer = windowReady && window.hasNewer
+    val highlightedMessageId by viewModel.highlightedMessageId.collectAsStateWithLifecycle()
     val currentStream by viewModel.streaming.collectAsStateWithLifecycle()
     val streaming = if (currentStream.conversationId == activeConversationId) currentStream else StreamingState()
     val quotaCheckpoint by viewModel.quotaCheckpoint.collectAsStateWithLifecycle()
@@ -517,11 +519,26 @@ fun ChatScreen(
     val listState = androidx.compose.runtime.key(draftKey) { rememberLazyListState() }
     var followLatest by remember(draftKey) { mutableStateOf(true) }
     val dragging by listState.interactionSource.collectIsDraggedAsState()
-    val showScrollToBottom = !followLatest && listState.canScrollForward
-    LaunchedEffect(listState, dragging) {
+    val showScrollToBottom = (!followLatest && listState.canScrollForward) || hasNewer
+    LaunchedEffect(listState, dragging, hasNewer, highlightedMessageId) {
         if (dragging) followLatest = false
         else snapshotFlow { listState.canScrollForward }.collect { more ->
-            if (!more) followLatest = true
+            if (!more && !hasNewer && highlightedMessageId == null) followLatest = true
+        }
+    }
+    // Jump directly to a searched historical message when loaded in the active window
+    LaunchedEffect(highlightedMessageId, windowReady, messages) {
+        val targetId = highlightedMessageId ?: return@LaunchedEffect
+        if (!windowReady) return@LaunchedEffect
+        val idx = messages.indexOfFirst { it.id == targetId }
+        if (idx >= 0) {
+            followLatest = false
+            val headerOffset = if (hasEarlier) 1 else 0
+            listState.scrollToItem(idx + headerOffset)
+            kotlinx.coroutines.delay(2_600L)
+            if (viewModel.highlightedMessageId.value == targetId) {
+                viewModel.clearHighlightedMessage()
+            }
         }
     }
     // Listen to actual layout changes, including replies taller than one viewport.
@@ -1042,10 +1059,10 @@ fun ChatScreen(
                 .weight(1f)
                 .fillMaxWidth()
         ) {
-            val chatBgBitmap = remember(garden.chatBackgroundPath, settings.safeModeActive) {
-                if (settings.safeModeActive || garden.chatBackgroundPath.isBlank()) null
-                else runCatching { BitmapFactory.decodeFile(garden.chatBackgroundPath)?.asImageBitmap() }.getOrNull()
-            }
+            val chatBgBitmap = rememberAsyncBitmap(
+                path = if (settings.safeModeActive) null else garden.chatBackgroundPath,
+                maxDimPx = 1080
+            )
             if (chatBgBitmap != null) {
                 Image(
                     bitmap = chatBgBitmap,
@@ -1086,6 +1103,23 @@ fun ChatScreen(
 
                 items(messages, key = { it.id }) { msg ->
                     val senderRole = msg.senderPersonaId?.let { personaMap[it] } ?: activePersona
+                    val isHighlighted = highlightedMessageId == msg.id
+                    val highlightBg by animateColorAsState(
+                        targetValue = if (isHighlighted) garden.bambooSoft.copy(alpha = 0.55f) else Color.Transparent,
+                        label = "searchJumpHighlightBg"
+                    )
+                    val highlightBorder by animateColorAsState(
+                        targetValue = if (isHighlighted) garden.bamboo.copy(alpha = 0.7f) else Color.Transparent,
+                        label = "searchJumpHighlightBorder"
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(highlightBg)
+                            .border(if (isHighlighted) 1.dp else 0.dp, highlightBorder, RoundedCornerShape(16.dp))
+                            .padding(if (isHighlighted) 6.dp else 0.dp)
+                    ) {
                     MessageBubble(
                         message = msg,
                         speakerName = msg.senderName?.ifBlank { null } ?: senderRole?.name ?: "望舒",
@@ -1181,6 +1215,7 @@ fun ChatScreen(
                             }
                         }
                     )
+                    }
                     if (contextUsage.hasCompaction && activeConversation?.compactedUpToMessageId == msg.id) {
                         Spacer(Modifier.height(10.dp))
                         Row(
@@ -1268,6 +1303,9 @@ fun ChatScreen(
                     modifier = Modifier
                         .clip(RoundedCornerShape(999.dp))
                         .clickable {
+                            if (hasNewer) {
+                                viewModel.jumpToLatest()
+                            }
                             followLatest = true
                         },
                     shape = RoundedCornerShape(999.dp),
@@ -1449,9 +1487,7 @@ fun ChatScreen(
                             ) {
                                 draftAttachments.forEachIndexed { idx, att ->
                                     if (att.isImage && att.localPath.isNotBlank()) {
-                                        val thumbBitmap = remember(att.localPath) {
-                                            runCatching { BitmapFactory.decodeFile(att.localPath)?.asImageBitmap() }.getOrNull()
-                                        }
+                                        val thumbBitmap = rememberAsyncBitmap(path = att.localPath, maxDimPx = 256)
                                         Box(
                                             modifier = Modifier
                                                 .size(64.dp)
@@ -2829,21 +2865,36 @@ private fun MessageBubble(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     attachedImagePaths.forEach { imgPath ->
-                        val bmp = remember(imgPath) {
-                            runCatching { BitmapFactory.decodeFile(imgPath)?.asImageBitmap() }.getOrNull()
-                        }
+                        val bmp = rememberAsyncBitmap(path = imgPath, maxDimPx = 560)
+                        val imgShape = remember { IosSquircleShape(16.dp) }
+                        val thumbSize = if (attachedImagePaths.size == 1) 176.dp else 108.dp
                         if (bmp != null) {
-                            val imgShape = remember { IosSquircleShape(16.dp) }
                             Image(
                                 bitmap = bmp,
                                 contentDescription = "已发送图片预览",
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
-                                    .size(if (attachedImagePaths.size == 1) 176.dp else 108.dp)
+                                    .size(thumbSize)
                                     .clip(imgShape)
                                     .border(0.7.dp, garden.lineSoft, imgShape)
                                     .clickable { onPreviewImage(imgPath) }
                             )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .size(thumbSize)
+                                    .clip(imgShape)
+                                    .background(garden.paperDeep)
+                                    .border(0.7.dp, garden.lineSoft, imgShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Image,
+                                    contentDescription = null,
+                                    tint = garden.muted,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -3622,9 +3673,7 @@ private fun ImageLightboxDialog(
     imagePath: String,
     onDismiss: () -> Unit
 ) {
-    val fullBitmap = remember(imagePath) {
-        runCatching { BitmapFactory.decodeFile(imagePath)?.asImageBitmap() }.getOrNull()
-    }
+    val fullBitmap = rememberAsyncBitmap(path = imagePath, maxDimPx = 2048)
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)

@@ -48,6 +48,7 @@ import com.qiyi.companion.data.db.McpServerEntity
 import com.qiyi.companion.data.db.MemoryEntity
 import com.qiyi.companion.data.db.MemoryTripleEntity
 import com.qiyi.companion.data.db.MessageEntity
+import com.qiyi.companion.data.db.MessageFtsEntity
 import com.qiyi.companion.data.db.MiniAppEntity
 import com.qiyi.companion.data.db.MusicTrackEntity
 import com.qiyi.companion.data.db.PersonaEntity
@@ -85,7 +86,13 @@ import com.qiyi.companion.data.ssh.SshClientEngine
 import com.qiyi.companion.data.ssh.SshCommandHistoryStore
 import com.qiyi.companion.data.ssh.SshHostProfile
 import com.qiyi.companion.data.ssh.SshHostStore
+import com.qiyi.companion.data.search.HistorySearchFilter
+import com.qiyi.companion.data.search.HistorySearchIndexer
+import com.qiyi.companion.data.search.HistoryRoleFilter
+import com.qiyi.companion.data.search.HistoryTimeRange
 import com.qiyi.companion.data.sync.LanSyncEngine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import com.qiyi.companion.data.tasks.DueSweepSummary
 import com.qiyi.companion.data.tasks.ScheduledTaskCoordinator
 import com.qiyi.companion.data.tasks.TaskRunOutcome
@@ -135,14 +142,21 @@ import java.util.UUID
 data class MessageWindow(
     val conversationId: String? = null,
     val messages: List<MessageEntity> = emptyList(),
-    val counts: MessageCounts = MessageCounts(0, 0)
+    val counts: MessageCounts = MessageCounts(0, 0),
+    val anchoredToLatest: Boolean = true,
+    val hasEarlierOverride: Boolean? = null
 ) {
-    val hasEarlier get() = counts.total > messages.size
+    val hasEarlier get() = hasEarlierOverride ?: (counts.total > messages.size)
+    val hasNewer get() = !anchoredToLatest
 
-    // Keep older pages only while they still overlap the live tail. An edit or a
-    // restore can invalidate that boundary, in which case reload from the tail.
+    // Keep older pages only while they still overlap the live tail. When anchored to an older
+    // search target, preserve the centered window until the user explicitly returns to latest.
     fun withTail(tail: MessageWindow): MessageWindow {
-        if (conversationId != tail.conversationId || tail.messages.isEmpty()) return tail
+        if (conversationId != tail.conversationId) return tail
+        if (!anchoredToLatest) {
+            return copy(counts = tail.counts)
+        }
+        if (tail.messages.isEmpty()) return tail
         val boundary = messages.binarySearchBy(tail.messages.first().id) { it.id }
         if (boundary <= 0 || counts.total - messages.size + boundary + tail.messages.size != tail.counts.total) {
             return tail
@@ -220,6 +234,7 @@ class QiYiRepository(
     private val musicCandidateStore = MusicCandidateStore(appFilesDir)
     val knowledgeTagStore = KnowledgeTagStore(appFilesDir?.let { File(it, "knowledge_tags_v1.json") })
     private val agentPlanStore = AgentPlanStore(appFilesDir)
+    private val searchIndexMutex = Mutex()
     val taskCoordinator: ScheduledTaskCoordinator = ScheduledTaskCoordinator(
         listTasks = { db.scheduledTaskDao().listAll() },
         getTaskById = { db.scheduledTaskDao().getById(it) },
@@ -268,6 +283,49 @@ class QiYiRepository(
 
     suspend fun earlierMessages(id: String, beforeId: Long) =
         db.messageDao().earlier(id, beforeId, MessageWindow.PAGE_SIZE).asReversed()
+
+    suspend fun loadWindowAround(conversationId: String, targetMessageId: Long): MessageWindow = withContext(Dispatchers.IO) {
+        val target = db.messageDao().getById(targetMessageId)
+            ?.takeIf { it.conversationId == conversationId }
+            ?: run {
+                val newest = db.messageDao().latestAfter(conversationId, 0L, MessageWindow.PAGE_SIZE).asReversed()
+                val total = db.messageDao().countAfter(conversationId, 0L)
+                return@withContext MessageWindow(conversationId, newest, MessageCounts(total, 0), anchoredToLatest = true)
+            }
+        val conv = db.conversationDao().getById(conversationId)
+        val total = db.messageDao().countAfter(conversationId, 0L)
+        val compacted = if (conv != null && conv.contextSummary.isNotBlank() && conv.compactedUpToMessageId > 0L) {
+            total - db.messageDao().countAfter(conversationId, conv.compactedUpToMessageId)
+        } else {
+            0
+        }
+        val counts = MessageCounts(total = total, compacted = compacted.coerceAtLeast(0))
+        val before = db.messageDao().earlier(conversationId, target.id, 25).asReversed()
+        val newerCount = db.messageDao().countAfter(conversationId, target.id)
+        if (newerCount <= 60) {
+            val afterAll = db.messageDao().listAfter(conversationId, target.id)
+            val combined = before + target + afterAll
+            MessageWindow(
+                conversationId = conversationId,
+                messages = combined,
+                counts = counts,
+                anchoredToLatest = true,
+                hasEarlierOverride = null
+            )
+        } else {
+            val after = db.messageDao().newer(conversationId, target.id, 25)
+            val combined = before + target + after
+            val oldestId = combined.firstOrNull()?.id ?: target.id
+            val hasMoreEarlier = before.size == 25 && db.messageDao().earlier(conversationId, oldestId, 1).isNotEmpty()
+            MessageWindow(
+                conversationId = conversationId,
+                messages = combined,
+                counts = counts,
+                anchoredToLatest = false,
+                hasEarlierOverride = hasMoreEarlier
+            )
+        }
+    }
 
     fun observeMessages(conversationId: String): Flow<List<MessageEntity>> =
         db.messageDao().observeByConversation(conversationId)
@@ -359,6 +417,7 @@ class QiYiRepository(
         convs.filter { it.personaId == id }.forEach {
             db.chatDraftDao().delete(it.id)
             db.resumableRunDao().deleteByConversation(it.id)
+            db.messageFtsDao().deleteByConversation(it.id)
         }
         db.personaDao().deleteById(id)
         cleanupOrphanChatImageFiles(affectedPaths)
@@ -386,6 +445,7 @@ class QiYiRepository(
         db.withTransaction {
             db.chatDraftDao().delete(id)
             db.resumableRunDao().deleteByConversation(id)
+            db.messageFtsDao().deleteByConversation(id)
             db.conversationDao().deleteById(id)
         }
         cleanupOrphanChatImageFiles(candidateImages)
@@ -394,7 +454,10 @@ class QiYiRepository(
     suspend fun deleteMessage(id: Long) {
         val existing = db.messageDao().getById(id)
         val candidateImages = existing?.let { decodeImagePaths(it.imagePathsJson) }.orEmpty()
-        db.messageDao().deleteById(id)
+        db.withTransaction {
+            db.messageFtsDao().deleteByMessageId(id)
+            db.messageDao().deleteById(id)
+        }
         cleanupOrphanChatImageFiles(candidateImages)
     }
 
@@ -404,66 +467,126 @@ class QiYiRepository(
         val personaId: String,
         val isGroup: Boolean,
         val snippet: String,
-        val matchedAt: Long
+        val matchedAt: Long,
+        val messageId: Long? = null,
+        val role: String = "",
+        val matchTerms: List<String> = emptyList()
     )
 
-    suspend fun searchHistory(query: String, limit: Int = 20): List<HistorySearchHit> = withContext(Dispatchers.IO) {
-        val q = query.trim().lowercase(Locale.US)
-        if (q.isEmpty()) return@withContext emptyList()
-        val terms = q.split(Regex("""[\s,，。；;]+""")).filter { it.length >= 2 }.ifEmpty { listOf(q) }
+    private suspend fun indexMessageForSearch(messageId: Long, content: String) {
+        val clean = stripAttachmentBlocks(content)
+        val tokens = HistorySearchIndexer.buildIndexTokens(clean)
+        db.messageFtsDao().upsert(MessageFtsEntity(messageId = messageId, tokens = tokens))
+    }
+
+    private suspend fun ensureSearchIndexSynced() {
+        searchIndexMutex.withLock {
+            while (true) {
+                val batch = db.messageFtsDao().listUnindexedMessages(500)
+                if (batch.isEmpty()) break
+                val entries = batch.map { msg ->
+                    val clean = stripAttachmentBlocks(msg.content)
+                    MessageFtsEntity(
+                        messageId = msg.id,
+                        tokens = HistorySearchIndexer.buildIndexTokens(clean)
+                    )
+                }
+                db.messageFtsDao().upsertAll(entries)
+            }
+        }
+    }
+
+    suspend fun searchHistory(
+        query: String,
+        filter: HistorySearchFilter = HistorySearchFilter(),
+        limit: Int = 30
+    ): List<HistorySearchHit> = withContext(Dispatchers.IO) {
+        val raw = query.trim()
+        if (raw.isEmpty()) return@withContext emptyList()
+        val qLower = raw.lowercase(Locale.US)
+        val matchTerms = HistorySearchIndexer.extractHighlightTerms(raw)
+        val lowerTerms = matchTerms.map { it.lowercase(Locale.US) }
+        val sinceMs = if (filter.timeRange.durationMs > 0L) {
+            (System.currentTimeMillis() - filter.timeRange.durationMs).coerceAtLeast(1L)
+        } else {
+            0L
+        }
+
+        ensureSearchIndexSynced()
+
         val convs = db.conversationDao().listAll()
         val convMap = convs.associateBy { it.id }
-        val bestByConv = LinkedHashMap<String, Pair<Int, HistorySearchHit>>()
+        val scoredHits = ArrayList<Pair<Int, HistorySearchHit>>()
 
-        for (c in convs) {
-            val titleLower = c.title.lowercase(Locale.US)
-            var score = 0
-            if (titleLower.contains(q)) score += 10
-            for (t in terms) if (titleLower.contains(t)) score += 3
-            if (score > 0) {
-                bestByConv[c.id] = score to HistorySearchHit(
-                    conversationId = c.id,
-                    conversationTitle = c.title.ifBlank { "未命名对话" },
-                    personaId = c.personaId,
-                    isGroup = c.isGroup,
-                    snippet = "标题匹配：${c.title}",
-                    matchedAt = c.updatedAt
+        // 1. Conversation title matches (only when role filter is ALL)
+        if (filter.roleFilter == HistoryRoleFilter.ALL) {
+            for (c in convs) {
+                if (filter.personaId != null && c.personaId != filter.personaId) continue
+                if (sinceMs > 0L && c.updatedAt < sinceMs) continue
+                val titleLower = c.title.lowercase(Locale.US)
+                var score = 0
+                if (titleLower.contains(qLower)) score += 12
+                for (t in lowerTerms) if (titleLower.contains(t)) score += 3
+                if (score > 0) {
+                    scoredHits.add(
+                        score to HistorySearchHit(
+                            conversationId = c.id,
+                            conversationTitle = c.title.ifBlank { "未命名对话" },
+                            personaId = c.personaId,
+                            isGroup = c.isGroup,
+                            snippet = "标题匹配：${c.title}",
+                            matchedAt = c.updatedAt,
+                            messageId = null,
+                            role = "",
+                            matchTerms = matchTerms
+                        )
+                    )
+                }
+            }
+        }
+
+        // 2. Indexed FTS4 message search (SQLite-level filtering, zero full-table scan in memory)
+        val ftsQuery = HistorySearchIndexer.buildFtsMatchQuery(raw)
+        if (ftsQuery != null) {
+            val candidates = runCatching {
+                db.messageFtsDao().searchMessages(
+                    ftsQuery = ftsQuery,
+                    personaId = filter.personaId,
+                    roleFilter = filter.roleFilter.dbRole,
+                    sinceEpochMs = sinceMs,
+                    limit = (limit * 3).coerceAtLeast(40)
+                )
+            }.getOrDefault(emptyList())
+
+            for (msg in candidates) {
+                val conv = convMap[msg.conversationId] ?: continue
+                val clean = stripAttachmentBlocks(msg.content)
+                if (clean.isBlank()) continue
+                val lower = clean.lowercase(Locale.US)
+                var score = 2
+                if (lower.contains(qLower)) score += 10
+                for (t in lowerTerms) if (lower.contains(t)) score += 3
+                scoredHits.add(
+                    score to HistorySearchHit(
+                        conversationId = conv.id,
+                        conversationTitle = conv.title.ifBlank { "未命名对话" },
+                        personaId = conv.personaId,
+                        isGroup = conv.isGroup,
+                        snippet = HistorySearchIndexer.buildSnippet(clean, raw),
+                        matchedAt = msg.createdAt,
+                        messageId = msg.id,
+                        role = msg.role,
+                        matchTerms = matchTerms
+                    )
                 )
             }
         }
 
-        val allMsgs = db.messageDao().listAll().asReversed()
-        for (msg in allMsgs) {
-            if (msg.content.isBlank()) continue
-            val conv = convMap[msg.conversationId] ?: continue
-            val clean = stripAttachmentBlocks(msg.content)
-            val lower = clean.lowercase(Locale.US)
-            var score = 0
-            if (lower.contains(q)) score += 8
-            for (t in terms) if (lower.contains(t)) score += 2
-            if (score <= 0) continue
-
-            val existing = bestByConv[conv.id]
-            if (existing == null || score > existing.first) {
-                val idx = lower.indexOf(terms.firstOrNull { lower.contains(it) } ?: q).coerceAtLeast(0)
-                val start = (idx - 24).coerceAtLeast(0)
-                val end = (idx + 76).coerceAtMost(clean.length)
-                val snippet = (if (start > 0) "…" else "") +
-                    clean.substring(start, end).replace(Regex("""\s+"""), " ") +
-                    (if (end < clean.length) "…" else "")
-                bestByConv[conv.id] = score to HistorySearchHit(
-                    conversationId = conv.id,
-                    conversationTitle = conv.title.ifBlank { "未命名对话" },
-                    personaId = conv.personaId,
-                    isGroup = conv.isGroup,
-                    snippet = snippet,
-                    matchedAt = msg.createdAt
-                )
-            }
-        }
-
-        bestByConv.values
-            .sortedWith(compareByDescending<Pair<Int, HistorySearchHit>> { it.first }.thenByDescending { it.second.matchedAt })
+        scoredHits
+            .sortedWith(
+                compareByDescending<Pair<Int, HistorySearchHit>> { it.first }
+                    .thenByDescending { it.second.matchedAt }
+            )
             .take(limit)
             .map { it.second }
     }
@@ -481,7 +604,10 @@ class QiYiRepository(
         val now = System.currentTimeMillis()
         var insertedId = 0L
         db.withTransaction {
-            toDelete.forEach { db.messageDao().deleteById(it.id) }
+            toDelete.forEach {
+                db.messageFtsDao().deleteByMessageId(it.id)
+                db.messageDao().deleteById(it.id)
+            }
             if (conv != null && conv.compactedUpToMessageId >= originalMessage.id) {
                 db.conversationDao().updateCompaction(
                     id = conversationId,
@@ -498,6 +624,7 @@ class QiYiRepository(
                     createdAt = now
                 )
             )
+            indexMessageForSearch(insertedId, clean)
             db.conversationDao().touch(conversationId, now)
         }
         return insertedId
@@ -656,6 +783,7 @@ class QiYiRepository(
                 createdAt = now
             )
         )
+        indexMessageForSearch(id, content)
         val conv = db.conversationDao().getById(conversationId)
         if (conv != null && conv.title == "新的对话") {
             db.conversationDao().updateTitleAndTime(conversationId, deriveConversationTitle(content), now)
@@ -690,6 +818,7 @@ class QiYiRepository(
                 createdAt = now
             )
         )
+        indexMessageForSearch(id, content)
         db.conversationDao().touch(conversationId, now)
         return id
     }
@@ -3110,6 +3239,7 @@ class QiYiRepository(
             val groupedMessages = payload.messages.groupBy { it.conversationId }
             groupedMessages.forEach { (convId, msgs) ->
                 val convMap = oldToNewByConv.getOrPut(convId) { TreeMap() }
+                db.messageFtsDao().deleteByConversation(convId)
                 db.messageDao().deleteByConversation(convId)
                 for (msg in msgs.sortedBy { it.id }) {
                     val safeImagePaths = if (msg.imagePathsJson.isBlank()) {
