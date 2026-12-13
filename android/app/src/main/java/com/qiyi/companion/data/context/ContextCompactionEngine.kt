@@ -217,17 +217,19 @@ object ContextCompactionEngine {
         uncompacted: List<MessageEntity>,
         maxWindow: Int = MAX_ACTIVE_HISTORY_MESSAGES,
         stepDrop: Int = CACHE_STEP_DROP_MESSAGES
-    ): List<MessageEntity> {
+    ): List<MessageEntity> = uncompacted.takeLast(historyWindowSize(uncompacted.size, maxWindow, stepDrop))
+
+    fun historyWindowSize(
+        count: Int,
+        maxWindow: Int = MAX_ACTIVE_HISTORY_MESSAGES,
+        stepDrop: Int = CACHE_STEP_DROP_MESSAGES
+    ): Int {
         val safeMax = maxWindow.coerceAtLeast(1)
-        if (uncompacted.size <= safeMax) return uncompacted
+        if (count <= safeMax) return count.coerceAtLeast(0)
         val safeStep = stepDrop.coerceAtLeast(2)
-        val overflow = uncompacted.size - safeMax
-        val batchesToDrop = ((overflow - 1) / safeStep) + 1
-        val minKeep = minOf(4, safeMax)
-        val dropCount = (batchesToDrop * safeStep)
-            .coerceAtLeast(overflow)
-            .coerceAtMost((uncompacted.size - minKeep).coerceAtLeast(0))
-        return uncompacted.drop(dropCount)
+        val overflow = count - safeMax
+        val unused = (safeStep - overflow % safeStep) % safeStep
+        return (safeMax - unused).coerceAtLeast(minOf(4, safeMax))
     }
 
     fun inferContextWindowTokens(model: String, overrideLimit: Int = 0): Int {
@@ -253,7 +255,9 @@ object ContextCompactionEngine {
         messages: List<MessageEntity>,
         effectiveModel: String,
         windowOverride: Int = 0,
-        lastProviderPromptTokens: Int = 0
+        lastProviderPromptTokens: Int = 0,
+        totalCount: Int = messages.size,
+        compactedTotal: Int? = null
     ): ContextUsageSnapshot {
         val windowLimit = inferContextWindowTokens(effectiveModel, windowOverride)
         val compactedUpTo = conversation?.compactedUpToMessageId ?: 0L
@@ -282,7 +286,7 @@ object ContextCompactionEngine {
         }
 
         val compactedCount = if (hasCompaction) {
-            messages.count { it.id <= compactedUpTo }
+            compactedTotal ?: messages.count { it.id <= compactedUpTo }
         } else {
             0
         }
@@ -291,7 +295,7 @@ object ContextCompactionEngine {
         } else {
             messages
         }
-        val activeWindowMessages = selectCacheFriendlyHistoryWindow(uncompacted)
+        val activeWindowMessages = uncompacted.takeLast(historyWindowSize(totalCount - compactedCount))
         val activeHistoryTokens = activeWindowMessages.sumOf { msg ->
             UsageAnalytics.estimateTextTokens(msg.content) + 6
         }
@@ -304,7 +308,7 @@ object ContextCompactionEngine {
             activeHistoryTokens = activeHistoryTokens,
             activeMessageCount = activeWindowMessages.size,
             compactedMessageCount = compactedCount,
-            totalMessageCount = messages.size,
+            totalMessageCount = totalCount,
             lastProviderPromptTokens = lastProviderPromptTokens,
             hasCompaction = hasCompaction,
             compactedAt = conversation?.compactedAt ?: 0L,

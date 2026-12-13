@@ -137,6 +137,9 @@ class MainActivity : ComponentActivity() {
             val viewModel: QiYiViewModel = viewModel(
                 factory = QiYiViewModel.factory(app.repository, app.musicPlayer, app.generationManager)
             )
+            androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_PAUSE) {
+                viewModel.flushDrafts()
+            }
             val launchSlug by pendingMiniAppSlug.collectAsStateWithLifecycle()
             val sharePayload by pendingSharePayload.collectAsStateWithLifecycle()
             val launchTab by pendingLaunchTab.collectAsStateWithLifecycle()
@@ -632,10 +635,11 @@ private fun QiYiAppRoot(
                     Button(
                         onClick = {
                             onConsumeIncomingShare()
+                            val targetDraft = viewModel.currentDraftScopeKey()
                             selectedTab = 0
                             when (payload) {
                                 is IncomingSharePayload.TextOrUrl -> {
-                                    viewModel.updateDraftText(payload.text)
+                                    viewModel.updateDraftText(payload.text, targetDraft)
                                     viewModel.notify("已填入对话草稿箱，可补充提问后发送。")
                                 }
                                 is IncomingSharePayload.ImageUri -> {
@@ -643,7 +647,7 @@ private fun QiYiAppRoot(
                                         val res = runCatching { AvatarImageHelper.encodeChatImageFromUri(context, payload.uri, maxDim = 1280) }
                                         withContext(Dispatchers.Main) {
                                             res.onSuccess { (imgName, dataUri, localPath) ->
-                                                viewModel.addDraftImage(imgName, dataUri, localPath)
+                                                viewModel.addDraftImage(imgName, dataUri, localPath, targetDraft)
                                                 viewModel.notify("已将分享图片添加为对话附件。")
                                             }.onFailure { viewModel.notify(it.message ?: "读取分享图片失败。") }
                                         }
@@ -656,7 +660,7 @@ private fun QiYiAppRoot(
                                             val encoded = runCatching { AvatarImageHelper.encodeChatImageFromUri(context, u, maxDim = 1280) }.getOrNull()
                                             if (encoded != null) {
                                                 withContext(Dispatchers.Main) {
-                                                    viewModel.addDraftImage(encoded.first, encoded.second, encoded.third)
+                                                    viewModel.addDraftImage(encoded.first, encoded.second, encoded.third, targetDraft)
                                                 }
                                                 okCount++
                                             }
@@ -680,7 +684,7 @@ private fun QiYiAppRoot(
                                         withContext(Dispatchers.Main) {
                                             res.onSuccess { text ->
                                                 if (text.isNotBlank()) {
-                                                    viewModel.updateDraftText(text)
+                                                    viewModel.updateDraftText(text, targetDraft)
                                                     viewModel.notify("音频转写完成，已填入对话草稿箱。")
                                                 } else {
                                                     viewModel.notify("未从音频中识别出有效文字。")
@@ -696,11 +700,11 @@ private fun QiYiAppRoot(
                                             res.onSuccess { att ->
                                                 when (att) {
                                                     is ChatAttachmentResult.TextDocument -> {
-                                                        viewModel.addDraftAttachment(att.displayName, att.content)
+                                                        viewModel.addDraftAttachment(att.displayName, att.content, targetDraft)
                                                         viewModel.notify("已将分享文档添加为对话附件。")
                                                     }
                                                     is ChatAttachmentResult.ScannedPdfImages -> {
-                                                        att.renderedPages.forEach { (n, d, p) -> viewModel.addDraftImage(n, d, p) }
+                                                        att.renderedPages.forEach { (n, d, p) -> viewModel.addDraftImage(n, d, p, targetDraft) }
                                                         viewModel.notify("扫描版 PDF 已转前 ${att.renderedPages.size} 页图片附件。")
                                                     }
                                                 }

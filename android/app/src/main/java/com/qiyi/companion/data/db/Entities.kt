@@ -75,6 +75,12 @@ data class MessageEntity(
     val createdAt: Long = System.currentTimeMillis()
 )
 
+@Entity(tableName = "chat_drafts")
+data class ChatDraftEntity(
+    @PrimaryKey val scope: String,
+    val body: String
+)
+
 @Entity(tableName = "knowledge_documents")
 data class KnowledgeDocumentEntity(
     @PrimaryKey val id: String,

@@ -56,6 +56,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import com.qiyi.companion.data.MessageWindow
+import com.qiyi.companion.data.chat.ChatDraft
+import com.qiyi.companion.data.chat.ChatDraftStore
+import com.qiyi.companion.data.chat.DraftAttachment
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -89,14 +93,6 @@ data class QuotaCheckpointState(
     val isGroupChat: Boolean,
     val remainingSeconds: Long,
     val reason: String
-)
-
-data class DraftAttachment(
-    val name: String,
-    val content: String = "",
-    val isImage: Boolean = false,
-    val imageDataUri: String? = null,
-    val localPath: String = ""
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -268,17 +264,41 @@ class QiYiViewModel(
             if (id.isNullOrBlank()) null else list.firstOrNull { it.id == id }
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
-    val messages: StateFlow<List<MessageEntity>> = _activeConversationId
-        .flatMapLatest { cid ->
-            if (cid.isNullOrBlank()) flowOf(emptyList()) else repository.observeMessages(cid)
+    private val expandedHistory = MutableStateFlow<MessageWindow?>(null)
+    private var loadingHistory: Job? = null
+    val messageWindow = _activeConversationId.flatMapLatest { id ->
+        loadingHistory?.cancel()
+        expandedHistory.value = null
+        if (id == null) flowOf(MessageWindow())
+        else combine(repository.observeWindow(id), expandedHistory) { tail, expanded ->
+            expanded?.withTail(tail) ?: tail
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MessageWindow())
+
+    fun loadEarlier(id: String) {
+        val current = messageWindow.value
+        if (loadingHistory?.isActive == true || id != activeConversationId.value ||
+            current.conversationId != id || !current.hasEarlier) return
+        val first = current.messages.firstOrNull() ?: return
+        loadingHistory = viewModelScope.launch {
+            try {
+                val older = repository.earlierMessages(id, first.id)
+                if (activeConversationId.value == id && older.isNotEmpty()) {
+                    expandedHistory.value = current.copy(messages = older + current.messages)
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                notify("加载历史消息失败，请点击重试。")
+            }
+        }
+    }
 
     private val _isCompacting = MutableStateFlow(false)
     val isCompacting: StateFlow<Boolean> = _isCompacting.asStateFlow()
 
     val contextUsage: StateFlow<ContextUsageSnapshot> = combine(
-        combine(activeConversation, _activePersonaId, personas, messages, settings) { conv, pid, roleList, msgList, cfg ->
+        combine(activeConversation, _activePersonaId, personas, messageWindow, settings) { conv, pid, roleList, msgList, cfg ->
             val role = roleList.firstOrNull { it.id == (conv?.personaId ?: pid) } ?: roleList.firstOrNull()
             val model = repository.effectiveModelFor(role)
             Triple(Triple(conv, role, msgList), model, cfg.contextWindowOverride)
@@ -299,7 +319,9 @@ class QiYiViewModel(
         ContextCompactionEngine.calculateSnapshot(
             persona = role,
             conversation = conv,
-            messages = msgList,
+            messages = msgList.messages.takeLast(ContextCompactionEngine.MAX_ACTIVE_HISTORY_MESSAGES),
+            totalCount = msgList.counts.total,
+            compactedTotal = msgList.counts.compacted,
             effectiveModel = model,
             windowOverride = windowOverride,
             lastProviderPromptTokens = lastProviderPrompt
@@ -315,33 +337,20 @@ class QiYiViewModel(
         if (cid.isNullOrBlank()) StreamingState() else (map[cid] ?: StreamingState())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), StreamingState())
 
-    private val _quotaCheckpoint = MutableStateFlow<QuotaCheckpointState?>(null)
-    val quotaCheckpoint: StateFlow<QuotaCheckpointState?> = _quotaCheckpoint.asStateFlow()
+    private val checkpoints = MutableStateFlow<Map<String, QuotaCheckpointState>>(emptyMap())
+    val quotaCheckpoint = combine(checkpoints, _activeConversationId) { byId, id -> byId[id] }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
-    private val _draftAttachments = MutableStateFlow<List<DraftAttachment>>(emptyList())
-    val draftAttachments: StateFlow<List<DraftAttachment>> = _draftAttachments.asStateFlow()
+    private val draftStore = ChatDraftStore(repository.chatDraftDao, viewModelScope, ::notify)
+    val drafts get() = draftStore.drafts
+    val preparingTurns get() = draftStore.busy
+    val draftsReady get() = draftStore.ready
+    fun flushDrafts() = draftStore.flush()
 
-    private val _draftTextByScope = MutableStateFlow<Map<String, String>>(emptyMap())
-    val draftText: StateFlow<String> = combine(
-        _draftTextByScope,
-        _activeConversationId,
-        _activePersonaId
-    ) { map, cid, pid ->
-        val key = cid ?: "new:${pid.orEmpty()}"
-        map[key].orEmpty()
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, "")
+    fun currentDraftScopeKey() = ChatDraft.key(_activeConversationId.value, _activePersonaId.value)
 
-    private fun currentDraftScopeKey(): String =
-        _activeConversationId.value ?: "new:${_activePersonaId.value.orEmpty()}"
-
-    fun updateDraftText(text: String) {
-        val key = currentDraftScopeKey()
-        _draftTextByScope.value = _draftTextByScope.value + (key to text)
-    }
-
-    fun clearDraftText() {
-        val key = currentDraftScopeKey()
-        _draftTextByScope.value = _draftTextByScope.value - key
+    fun updateDraftText(text: String, key: String = currentDraftScopeKey()) {
+        draftStore.update(key, draftStore[key].copy(text = text))
     }
 
     private val _availableModels = MutableStateFlow<List<String>>(emptyList())
@@ -356,7 +365,7 @@ class QiYiViewModel(
     private val _notices = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val notices: SharedFlow<String> = _notices.asSharedFlow()
 
-    private var quotaTimerJob: Job? = null
+    private val quotaTimers = mutableMapOf<String, Job>()
 
     init {
         viewModelScope.launch {
@@ -395,8 +404,7 @@ class QiYiViewModel(
         // Restore persisted HTTP 429 resumable checkpoints on cold start
         viewModelScope.launch {
             val savedRuns = runCatching { repository.listResumableRuns() }.getOrDefault(emptyList())
-            val first = savedRuns.firstOrNull()
-            if (first != null) {
+            for (first in savedRuns) {
                 val remaining = ((first.resumeAtEpochMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(3L)
                 val pendingIds = first.pendingPersonaIds.split(",").map { it.trim() }.filter { it.isNotEmpty() }
                 if (pendingIds.isNotEmpty()) {
@@ -473,171 +481,140 @@ class QiYiViewModel(
         }
     }
 
-    fun addDraftAttachment(name: String, content: String) {
-        val cleanContent = content.trim()
-        if (cleanContent.isEmpty()) {
-            notify("附件内容为空，未添加。")
-            return
-        }
-        val current = _draftAttachments.value
-        if (current.size >= 4) {
-            notify("单次最多添加 4 个文本附件。")
-            return
-        }
-        _draftAttachments.value = current + DraftAttachment(name.trim().ifEmpty { "附件.txt" }, cleanContent.take(16000))
-        notify("已添加附件「${name.trim().ifEmpty { "附件.txt" }}」")
+    fun addDraftAttachment(name: String, content: String, key: String = currentDraftScopeKey()) {
+        val clean = content.trim()
+        if (clean.isEmpty()) return notify("附件内容为空，未添加。")
+        val limit = QiYiRepository.ATTACHMENT_CHAR_LIMIT
+        addAttachment(key, DraftAttachment(name.trim().ifBlank { "附件.txt" }, clean.take(limit), truncated = clean.length > limit))
     }
 
-    fun addDraftImage(name: String, dataUri: String, localPath: String = "") {
-        if (!dataUri.startsWith("data:image/")) {
-            notify("不支持的图片格式。")
-            return
-        }
-        val current = _draftAttachments.value
-        if (current.size >= 4) {
-            notify("单次最多添加 4 个附件。")
-            return
-        }
-        val cleanName = name.trim().ifEmpty { "图片.jpg" }
-        _draftAttachments.value = current + DraftAttachment(
-            name = cleanName,
-            content = "",
-            isImage = true,
-            imageDataUri = dataUri,
-            localPath = localPath
-        )
-        notify("已添加图片「$cleanName」")
+    fun addDraftImage(name: String, dataUri: String, localPath: String, key: String = currentDraftScopeKey()) {
+        if (!dataUri.startsWith("data:image/") || localPath.isBlank()) return notify("无法保存图片。")
+        addAttachment(key, DraftAttachment(name.trim().ifBlank { "图片.jpg" }, localPath = localPath))
     }
 
-    fun removeDraftAttachment(index: Int) {
-        val current = _draftAttachments.value
-        if (index in current.indices) {
-            val removed = current[index]
-            if (removed.isImage && removed.localPath.isNotBlank()) {
-                runCatching { java.io.File(removed.localPath).delete() }
-            }
-            _draftAttachments.value = current.filterIndexed { i, _ -> i != index }
+    private fun addAttachment(key: String, item: DraftAttachment) {
+        val draft = draftStore[key]
+        if (draft.attachments.size >= 4) return notify("单次最多添加 4 个附件。")
+        draftStore.update(key, draft.copy(attachments = draft.attachments + item))
+        if (item.truncated) notify("「${item.name}」仅发送前 ${item.content.length} 字，全文可导入书阁。")
+        else notify("已添加附件「${item.name}」")
+    }
+
+    fun removeDraftAttachment(index: Int, key: String) {
+        if (key in preparingTurns.value) return
+        val draft = draftStore[key]
+        val removed = draft.attachments.getOrNull(index) ?: return
+        draftStore.update(key, draft.copy(attachments = draft.attachments.filterIndexed { i, _ -> i != index }))
+        if (removed.isImage) viewModelScope.launch(Dispatchers.IO) {
+            runCatching { java.io.File(removed.localPath).delete() }
         }
     }
 
+    fun sendDraft(key: String) {
+        if (key == currentDraftScopeKey()) submitTurn(key, draftStore[key], consumeDraft = true)
+    }
+
+    // Programmatic requests (e.g. a mini-app repair) must never consume the user's draft.
     fun sendMessage(rawText: String) {
-        val text = rawText.trim()
-        val attachments = _draftAttachments.value
-        val activeCid = _activeConversationId.value
-        if (text.isEmpty() && attachments.isEmpty()) return
-        if (generationManager.isGenerating(activeCid)) {
-            notify("当前对话正在回复中，请稍候或先停止生成。")
-            return
-        }
+        submitTurn(currentDraftScopeKey(), ChatDraft(rawText), consumeDraft = false)
+    }
 
-        cancelQuotaCheckpoint()
+    private fun submitTurn(key: String, draft: ChatDraft, consumeDraft: Boolean) {
+        val text = draft.text.trim()
+        val attachments = draft.attachments
+        val activeCid = _activeConversationId.value
+        val selectedPersona = _activePersonaId.value
+        if (text.isEmpty() && attachments.isEmpty()) return
+        if (generationManager.isGenerating(activeCid)) return notify("当前对话正在回复中，请先停止生成。")
+        if (!draftStore.tryBegin(key)) return notify("正在准备对话，请稍候。")
 
         viewModelScope.launch {
-            val existingConv = _activeConversationId.value?.let { repository.getConversation(it) }
-            val isGroup = existingConv?.isGroup == true
-
-            val responderIds: List<String>
-            val convId: String
-            val pureQuery = text.ifEmpty { "请阅读我附带的文件并给出简明总结。" }
-
-            if (existingConv != null && isGroup) {
-                val allMap = personas.value.associateBy { it.id }
-                val participants = existingConv.participantIds
-                    .split(",")
-                    .mapNotNull { allMap[it.trim()] }
-                if (participants.isEmpty()) {
-                    notify("群聊成员不存在，请重新创建群聊。")
-                    return@launch
-                }
-                val responders = repository.resolveGroupResponders(pureQuery, participants)
-                if (responders.any { repository.effectiveModelFor(it).isBlank() }) {
-                    notify("请先在「设置」或「人设」中配置模型 ID。")
-                    return@launch
-                }
-                convId = existingConv.id
-                responderIds = responders.map { it.id }
-            } else {
-                val personaId = _activePersonaId.value ?: personas.value.firstOrNull()?.id
-                if (personaId == null) {
-                    notify("请先创建一位角色。")
-                    return@launch
-                }
-                val persona = repository.getPersona(personaId)
-                if (persona == null) {
-                    notify("未找到当前角色。")
-                    return@launch
-                }
-                if (repository.effectiveModelFor(persona).isBlank()) {
-                    notify("请先在「设置」或「人设」中填写模型 ID。")
-                    return@launch
-                }
-                convId = existingConv?.id ?: repository.createConversation(persona.id).id.also {
-                    _activeConversationId.value = it
-                }
-                responderIds = listOf(persona.id)
-            }
-
-            val textAttachments = attachments.filter { !it.isImage }
-            val imageAttachments = attachments.filter { it.isImage && !it.imageDataUri.isNullOrBlank() }
-            val savedImagePaths = imageAttachments.map { it.localPath }.filter { it.isNotBlank() }
-            val imagePathsJson = if (savedImagePaths.isNotEmpty()) {
-                kotlinx.serialization.json.JsonArray(
-                    savedImagePaths.map { kotlinx.serialization.json.JsonPrimitive(it) }
-                ).toString()
-            } else {
-                ""
-            }
-            val displayBase = if (savedImagePaths.isNotEmpty()) {
-                pureQuery
-            } else {
-                val imageMarker = if (imageAttachments.isNotEmpty()) {
-                    imageAttachments.joinToString(" ") { "[图片：${it.name}]" }
+            var committedId: String? = null
+            try {
+                val existing = activeCid?.let { requireNotNull(repository.getConversation(it)) { "该对话已不存在。" } }
+                val isGroup = existing?.isGroup == true
+                val pid = existing?.personaId ?: requireNotNull(selectedPersona) { "请先创建一位角色。" }
+                val query = text.ifEmpty { "请阅读我附带的文件并给出简明总结。" }
+                val responders = if (existing != null && isGroup) {
+                    val members = existing.participantIds.split(",").mapNotNull { repository.getPersona(it.trim()) }
+                    require(members.isNotEmpty()) { "群聊成员不存在，请重新创建群聊。" }
+                    repository.resolveGroupResponders(query, members)
                 } else {
-                    ""
+                    listOf(requireNotNull(repository.getPersona(pid)) { "未找到当前角色。" })
                 }
-                listOf(pureQuery, imageMarker).filter { it.isNotBlank() }.joinToString("\n")
+                require(responders.isNotEmpty() && responders.all { repository.effectiveModelFor(it).isNotBlank() }) {
+                    "请先在「设置」或「人设」中填写模型 ID。"
+                }
+                val paths = attachments.filter { it.isImage }.map { kotlinx.serialization.json.JsonPrimitive(it.localPath) }
+                val pathsJson = if (paths.isEmpty()) "" else kotlinx.serialization.json.JsonArray(paths).toString()
+                val images = if (paths.isEmpty()) emptyList() else repository.readDraftImages(pathsJson)
+                val content = repository.buildMessageWithAttachments(
+                    query, attachments.filterNot { it.isImage }.map { it.name to it.content }
+                )
+                if (consumeDraft) draftStore.awaitWrite(key)
+                val id = repository.commitTurn(pid, activeCid, content, pathsJson, key.takeIf { consumeDraft })
+                committedId = id
+                if (consumeDraft) draftStore.committed(key, id, draft)
+                clearQuotaTimer(id)
+                if (activeCid == null) {
+                    draftStore.tryBegin(id)
+                    if (currentDraftScopeKey() == key) _activeConversationId.value = id
+                }
+                val musicNote = if (settings.value.musicEnabled && (!settings.value.toolsEnabled || images.isNotEmpty())) {
+                    kotlinx.coroutines.withTimeoutOrNull(4500L) { maybeHandleChatMusicIntentSync(query) }.orEmpty()
+                } else ""
+                runResponderQueue(id, responders.map { it.id }, query, isGroup, images, musicNote)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                notify(error.message ?: if (committedId == null) "发送失败，草稿已保留。" else "消息已保存，生成失败。")
+            } finally {
+                committedId?.let { draftStore.finish(it) }
+                draftStore.finish(key)
             }
-            val fullUserContent = repository.buildMessageWithAttachments(
-                userText = displayBase,
-                attachments = textAttachments.map { it.name to it.content }
-            )
-            val imageDataUris = imageAttachments.mapNotNull { it.imageDataUri }
-            _draftAttachments.value = emptyList()
-            repository.saveUserMessage(convId, fullUserContent, imagePathsJson)
-            val turnMusicNote = if (settings.value.musicEnabled && (!settings.value.toolsEnabled || imageDataUris.isNotEmpty())) {
-                kotlinx.coroutines.withTimeoutOrNull(4500L) {
-                    maybeHandleChatMusicIntentSync(pureQuery)
-                }.orEmpty()
-            } else {
-                ""
-            }
-            runResponderQueue(
-                convId = convId,
-                responderIds = responderIds,
-                latestQuery = pureQuery,
-                isGroupChat = isGroup,
-                latestImageDataUris = imageDataUris,
-                turnMusicNote = turnMusicNote
-            )
         }
     }
 
-    fun regenerateAssistantMessage(message: MessageEntity) {
-        val convId = message.conversationId
-        if (generationManager.isGenerating(convId)) {
-            notify("当前对话正在生成回复，请先停止生成。")
-            return
+    fun retryLastQuestion(message: MessageEntity) = requestReply(message, branch = false)
+
+    fun regenerateAssistantMessage(message: MessageEntity) = requestReply(message, branch = true)
+
+    private fun requestReply(message: MessageEntity, branch: Boolean) {
+        val id = message.conversationId
+        if (generationManager.isGenerating(id) || !draftStore.tryBegin(id)) {
+            return notify("当前对话正在生成回复，请稍候。")
         }
         viewModelScope.launch {
-            val conv = repository.getConversation(convId) ?: return@launch
-            val targetPersonaId = message.senderPersonaId ?: conv.personaId
-            repository.deleteMessage(message.id)
-            runResponderQueue(
-                convId = convId,
-                responderIds = listOf(targetPersonaId),
-                latestQuery = "",
-                isGroupChat = conv.isGroup
-            )
+            try {
+                val conv = requireNotNull(repository.getConversation(id)) { "原对话不存在。" }
+                val question = if (branch) {
+                    requireNotNull(repository.questionBefore(message)) { "未找到原问题。" }
+                } else {
+                    require(message.role == "user" && repository.isLatest(message)) { "对话已更新，请检查最新消息。" }
+                    message
+                }
+                val query = QiYiRepository.stripAttachmentBlocks(question.content)
+                val responders = if (!branch && conv.isGroup) {
+                    val members = conv.participantIds.split(",").mapNotNull { repository.getPersona(it.trim()) }
+                    repository.resolveGroupResponders(query, members)
+                } else listOfNotNull(repository.getPersona(message.senderPersonaId ?: conv.personaId))
+                require(responders.isNotEmpty() && responders.all { repository.effectiveModelFor(it).isNotBlank() }) {
+                    "请先配置角色和模型。"
+                }
+                val target = if (branch) repository.branchConversation(id, question.id) else conv
+                if (branch) {
+                    if (_activeConversationId.value == id) _activeConversationId.value = target.id
+                    notify("正在新分支重新生成，原对话已保留。")
+                }
+                runResponderQueue(target.id, responders.map { it.id }, query, conv.isGroup)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                notify(error.message ?: "重试失败，原对话已保留。")
+            } finally {
+                draftStore.finish(id)
+            }
         }
     }
 
@@ -663,7 +640,7 @@ class QiYiViewModel(
                 runResponderQueue(
                     convId = convId,
                     responderIds = responderIds,
-                    latestQuery = clean,
+                    latestQuery = QiYiRepository.stripAttachmentBlocks(clean),
                     isGroupChat = conv.isGroup
                 )
             }.onFailure {
@@ -719,6 +696,9 @@ class QiYiViewModel(
         runCatching { repository.importScannedPdfWithVisionOcr(displayName, pages, onProgress) }
 
     fun deleteConversation(conversationId: String) {
+        if (conversationId in preparingTurns.value) return notify("正在保存消息，请稍候。")
+        clearQuotaTimer(conversationId)
+        draftStore.forget(conversationId)
         if (generationManager.isGenerating(conversationId)) {
             generationManager.stopGeneration(conversationId)
         }
@@ -738,7 +718,11 @@ class QiYiViewModel(
         viewModelScope.launch {
             val convId = _activeConversationId.value ?: run {
                 val pid = _activePersonaId.value ?: personas.value.firstOrNull()?.id ?: return@launch
-                repository.createConversation(pid).id.also { _activeConversationId.value = it }
+                val key = currentDraftScopeKey()
+                repository.createConversation(pid).id.also {
+                    draftStore.move(key, it)
+                    if (currentDraftScopeKey() == key) _activeConversationId.value = it
+                }
             }
             runCatching {
                 repository.updateConversationState(convId, userMood, assistantStyle, relationshipStage)
@@ -758,7 +742,7 @@ class QiYiViewModel(
         latestImageDataUris: List<String> = emptyList(),
         turnMusicNote: String = ""
     ) {
-        generationManager.startResponderQueue(
+        val started = generationManager.startResponderQueue(
             convId = convId,
             responderIds = responderIds,
             latestQuery = latestQuery,
@@ -766,13 +750,15 @@ class QiYiViewModel(
             latestImageDataUris = latestImageDataUris,
             turnMusicNote = turnMusicNote
         )
+        if (!started) notify("当前对话忙碌，未开始新回复。")
     }
 
     private fun scheduleQuotaResume(checkpoint: QuotaCheckpointState, persistToDb: Boolean = true) {
-        quotaTimerJob?.cancel()
-        _quotaCheckpoint.value = checkpoint
-        if (persistToDb) {
-            viewModelScope.launch {
+        val id = checkpoint.conversationId
+        clearQuotaTimer(id)
+        checkpoints.value += id to checkpoint
+        quotaTimers[id] = viewModelScope.launch {
+            if (persistToDb) {
                 repository.saveResumableRun(
                     ResumableRunEntity(
                         id = "run_${checkpoint.conversationId}",
@@ -785,52 +771,34 @@ class QiYiViewModel(
                     )
                 )
             }
-        }
-        notify("额度受限已持久化存档，将在 ${checkpoint.remainingSeconds} 秒后自动续跑。")
-        quotaTimerJob = viewModelScope.launch {
+            notify("额度受限，将在 ${checkpoint.remainingSeconds} 秒后自动续跑。")
             var left = checkpoint.remainingSeconds
             while (left > 0) {
                 delay(1000L)
-                left -= 1
-                _quotaCheckpoint.value = _quotaCheckpoint.value?.copy(remainingSeconds = left)
+                left--
+                checkpoints.value += id to checkpoint.copy(remainingSeconds = left)
             }
-            val current = _quotaCheckpoint.value ?: return@launch
-            _quotaCheckpoint.value = null
-            repository.deleteResumableRunsForConversation(current.conversationId)
-            if (!generationManager.isGenerating(current.conversationId)) {
-                runResponderQueue(
-                    convId = current.conversationId,
-                    responderIds = current.pendingPersonaIds,
-                    latestQuery = current.latestQuery,
-                    isGroupChat = current.isGroupChat
-                )
-            }
+            while (id in preparingTurns.value || generationManager.isGenerating(id)) delay(1000L)
+            retryQuotaCheckpointNow(id)
         }
     }
 
-    fun retryQuotaCheckpointNow() {
-        val current = _quotaCheckpoint.value ?: return
-        quotaTimerJob?.cancel()
-        _quotaCheckpoint.value = null
-        viewModelScope.launch { repository.deleteResumableRunsForConversation(current.conversationId) }
-        if (!generationManager.isGenerating(current.conversationId)) {
-            runResponderQueue(
-                convId = current.conversationId,
-                responderIds = current.pendingPersonaIds,
-                latestQuery = current.latestQuery,
-                isGroupChat = current.isGroupChat
-            )
-        }
+    private fun clearQuotaTimer(id: String) {
+        quotaTimers.remove(id)?.cancel()
+        checkpoints.value -= id
     }
 
-    fun cancelQuotaCheckpoint() {
-        val prev = _quotaCheckpoint.value
-        quotaTimerJob?.cancel()
-        quotaTimerJob = null
-        _quotaCheckpoint.value = null
-        if (prev != null) {
-            viewModelScope.launch { repository.deleteResumableRunsForConversation(prev.conversationId) }
-        }
+    fun retryQuotaCheckpointNow(id: String) {
+        val current = checkpoints.value[id] ?: return
+        if (id in preparingTurns.value || generationManager.isGenerating(id)) return
+        clearQuotaTimer(id)
+        viewModelScope.launch { repository.deleteResumableRunsForConversation(id) }
+        runResponderQueue(id, current.pendingPersonaIds, current.latestQuery, current.isGroupChat)
+    }
+
+    fun cancelQuotaCheckpoint(id: String) {
+        clearQuotaTimer(id)
+        viewModelScope.launch { repository.deleteResumableRunsForConversation(id) }
     }
 
     fun stopGeneration() {
@@ -890,6 +858,11 @@ class QiYiViewModel(
         viewModelScope.launch {
             runCatching { repository.deletePersona(persona.id) }
                 .onSuccess {
+                    draftStore.forget(ChatDraft.key(null, persona.id))
+                    allConversations.value.filter { it.personaId == persona.id }.forEach {
+                        draftStore.forget(it.id)
+                        clearQuotaTimer(it.id)
+                    }
                     if (_activePersonaId.value == persona.id) {
                         val fallback = personas.value.firstOrNull { it.id != persona.id }
                         _activePersonaId.value = fallback?.id

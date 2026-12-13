@@ -71,7 +71,37 @@ interface ConversationDao {
 }
 
 @Dao
+interface ChatDraftDao {
+    @Query("SELECT * FROM chat_drafts")
+    suspend fun listAll(): List<ChatDraftEntity>
+
+    @Upsert
+    suspend fun upsert(draft: ChatDraftEntity)
+
+    @Query("DELETE FROM chat_drafts WHERE scope = :scope")
+    suspend fun delete(scope: String)
+}
+
+@Dao
 interface MessageDao {
+    @Query("SELECT * FROM messages WHERE conversationId = :id AND id < :beforeId ORDER BY id DESC LIMIT :limit")
+    suspend fun earlier(id: String, beforeId: Long, limit: Int): List<MessageEntity>
+
+    @Query("SELECT * FROM messages WHERE conversationId = :id AND id > :afterId ORDER BY id DESC LIMIT :limit")
+    suspend fun latestAfter(id: String, afterId: Long, limit: Int): List<MessageEntity>
+
+    @Query("SELECT * FROM messages WHERE conversationId = :id AND id > :afterId ORDER BY id ASC")
+    suspend fun listAfter(id: String, afterId: Long): List<MessageEntity>
+
+    @Query("SELECT COUNT(*) FROM messages WHERE conversationId = :id AND id > :afterId")
+    suspend fun countAfter(id: String, afterId: Long): Int
+
+    @Query("""SELECT COUNT(*) AS total,
+        (SELECT COUNT(*) FROM messages WHERE conversationId = :id AND id <=
+            (SELECT compactedUpToMessageId FROM conversations WHERE id = :id AND contextSummary != '')) AS compacted
+        FROM messages WHERE conversationId = :id""")
+    fun observeCounts(id: String): Flow<MessageCounts>
+
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY id ASC")
     fun observeByConversation(conversationId: String): Flow<List<MessageEntity>>
 
@@ -81,8 +111,15 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE id = :id LIMIT 1")
     suspend fun getById(id: Long): MessageEntity?
 
-    @Query("SELECT * FROM messages WHERE conversationId = :conversationId AND id <= :upToId ORDER BY id ASC")
-    suspend fun listUpTo(conversationId: String, upToId: Long): List<MessageEntity>
+    @Query("SELECT * FROM messages WHERE conversationId = :id AND role = 'user' AND id < :before ORDER BY id DESC LIMIT 1")
+    suspend fun questionBefore(id: String, before: Long): MessageEntity?
+
+    @Query("""INSERT INTO messages (conversationId, role, content, reasoning, senderPersonaId, senderName,
+        stickerId, citationsJson, toolTrace, imagePathsJson, createdAt)
+        SELECT :destination, role, content, reasoning, senderPersonaId, senderName, stickerId,
+            citationsJson, toolTrace, imagePathsJson, createdAt
+        FROM messages WHERE conversationId = :source AND id <= :upTo ORDER BY id ASC""")
+    suspend fun copyIntoBranch(source: String, destination: String, upTo: Long)
 
     @Query("SELECT * FROM messages ORDER BY id ASC")
     suspend fun listAll(): List<MessageEntity>
@@ -99,6 +136,8 @@ interface MessageDao {
     @Insert
     suspend fun insertAll(messages: List<MessageEntity>)
 }
+
+data class MessageCounts(val total: Int, val compacted: Int)
 
 @Dao
 interface KnowledgeDao {

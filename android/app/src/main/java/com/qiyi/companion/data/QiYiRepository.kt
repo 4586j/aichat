@@ -101,6 +101,9 @@ import android.content.Context
 import android.provider.DocumentsContract
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import com.qiyi.companion.data.db.MessageCounts
+import com.qiyi.companion.data.knowledge.TurnMemory
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -121,6 +124,27 @@ import kotlinx.serialization.json.put
 import java.io.File
 import java.util.TreeMap
 import java.util.UUID
+
+data class MessageWindow(
+    val conversationId: String? = null,
+    val messages: List<MessageEntity> = emptyList(),
+    val counts: MessageCounts = MessageCounts(0, 0)
+) {
+    val hasEarlier get() = counts.total > messages.size
+
+    // Keep older pages only while they still overlap the live tail. An edit or a
+    // restore can invalidate that boundary, in which case reload from the tail.
+    fun withTail(tail: MessageWindow): MessageWindow {
+        if (conversationId != tail.conversationId || tail.messages.isEmpty()) return tail
+        val boundary = messages.binarySearchBy(tail.messages.first().id) { it.id }
+        if (boundary <= 0 || counts.total - messages.size + boundary + tail.messages.size != tail.counts.total) {
+            return tail
+        }
+        return tail.copy(messages = messages.subList(0, boundary) + tail.messages)
+    }
+
+    companion object { const val PAGE_SIZE = 50 }
+}
 
 data class BuiltPromptContext(
     val messages: List<ChatPromptMessage>,
@@ -165,6 +189,7 @@ class QiYiRepository(
     val lanSyncEngine: LanSyncEngine? = null
 ) {
     val settings: StateFlow<AppSettings> = prefs.settings
+    internal val chatDraftDao get() = db.chatDraftDao()
     val personas: Flow<List<PersonaEntity>> = db.personaDao().observeAll()
     val allConversations: Flow<List<ConversationEntity>> = db.conversationDao().observeAll()
     val knowledgeDocuments: Flow<List<KnowledgeDocumentEntity>> = db.knowledgeDao().observeDocuments()
@@ -222,6 +247,14 @@ class QiYiRepository(
         db.personaDao().upsert(defaultRole)
         return defaultRole
     }
+
+    fun observeWindow(id: String): Flow<MessageWindow> = db.messageDao().observeCounts(id).map { counts ->
+        val newest = db.messageDao().latestAfter(id, 0L, MessageWindow.PAGE_SIZE)
+        MessageWindow(id, newest.asReversed(), counts)
+    }
+
+    suspend fun earlierMessages(id: String, beforeId: Long) =
+        db.messageDao().earlier(id, beforeId, MessageWindow.PAGE_SIZE).asReversed()
 
     fun observeMessages(conversationId: String): Flow<List<MessageEntity>> =
         db.messageDao().observeByConversation(conversationId)
@@ -309,6 +342,11 @@ class QiYiRepository(
             }
         }
         db.scheduledTaskDao().deleteByPersonaId(id)
+        db.chatDraftDao().delete("new:$id")
+        convs.filter { it.personaId == id }.forEach {
+            db.chatDraftDao().delete(it.id)
+            db.resumableRunDao().deleteByConversation(it.id)
+        }
         db.personaDao().deleteById(id)
         cleanupOrphanChatImageFiles(affectedPaths)
         if (target != null && target.avatar.isNotBlank()) {
@@ -332,7 +370,11 @@ class QiYiRepository(
     suspend fun deleteConversation(id: String) {
         val candidateImages = db.messageDao().listByConversation(id)
             .flatMap { decodeImagePaths(it.imagePathsJson) }
-        db.conversationDao().deleteById(id)
+        db.withTransaction {
+            db.chatDraftDao().delete(id)
+            db.resumableRunDao().deleteByConversation(id)
+            db.conversationDao().deleteById(id)
+        }
         cleanupOrphanChatImageFiles(candidateImages)
     }
 
@@ -534,16 +576,22 @@ class QiYiRepository(
     fun resolveGroupResponders(userText: String, participants: List<PersonaEntity>): List<PersonaEntity> =
         Companion.resolveGroupResponders(userText, participants)
 
-    suspend fun branchConversation(sourceConversationId: String, upToMessageId: Long): ConversationEntity {
+    suspend fun questionBefore(message: MessageEntity) =
+        db.messageDao().questionBefore(message.conversationId, message.id)
+
+    suspend fun isLatest(message: MessageEntity) =
+        db.messageDao().latestAfter(message.conversationId, 0L, 1).firstOrNull()?.id == message.id
+
+    suspend fun branchConversation(sourceConversationId: String, upToMessageId: Long): ConversationEntity = db.withTransaction {
         val source = db.conversationDao().getById(sourceConversationId)
             ?: throw IllegalArgumentException("原对话不存在。")
-        val copiedMessages = db.messageDao().listUpTo(sourceConversationId, upToMessageId)
+        require(db.messageDao().getById(upToMessageId)?.conversationId == sourceConversationId) { "原消息不存在。" }
         val now = System.currentTimeMillis()
         val branch = ConversationEntity(
             id = UUID.randomUUID().toString(),
             personaId = source.personaId,
             title = "${source.title.take(28)} · 分支",
-            parentConversationId = source.parentConversationId ?: source.id,
+            parentConversationId = source.id,
             branchedFromMessageId = upToMessageId,
             isGroup = source.isGroup,
             participantIds = source.participantIds,
@@ -554,24 +602,30 @@ class QiYiRepository(
             updatedAt = now
         )
         db.conversationDao().upsert(branch)
-        db.messageDao().insertAll(
-            copiedMessages.map {
-                MessageEntity(
-                    conversationId = branch.id,
-                    role = it.role,
-                    content = it.content,
-                    reasoning = it.reasoning,
-                    senderPersonaId = it.senderPersonaId,
-                    senderName = it.senderName,
-                    stickerId = it.stickerId,
-                    citationsJson = it.citationsJson,
-                    toolTrace = it.toolTrace,
-                    imagePathsJson = it.imagePathsJson,
-                    createdAt = it.createdAt
-                )
-            }
-        )
-        return branch
+        db.messageDao().copyIntoBranch(sourceConversationId, branch.id, upToMessageId)
+        branch
+    }
+
+    suspend fun commitTurn(
+        personaId: String,
+        conversationId: String?,
+        content: String,
+        imagePathsJson: String,
+        draftScope: String?
+    ): String = db.withTransaction {
+        val id = conversationId ?: createConversation(personaId).id
+        saveUserMessage(id, content, imagePathsJson)
+        if (draftScope != null) db.chatDraftDao().delete(draftScope)
+        db.resumableRunDao().deleteByConversation(id)
+        id
+    }
+
+    suspend fun readDraftImages(imagePathsJson: String): List<String> = withContext(Dispatchers.IO) {
+        val images = loadStoredImageDataUris(imagePathsJson)
+        require(images.size == decodeImagePaths(imagePathsJson).size) {
+            "有图片已失效或过大，请移除后重新添加。"
+        }
+        images
     }
 
     suspend fun saveUserMessage(
@@ -766,7 +820,7 @@ class QiYiRepository(
         val cfg = prefs.settings.value
         val model = cfg.defaultModel.trim()
         require(model.isNotBlank()) { "请先配置模型 ID 后再自动提炼记忆。" }
-        val msgs = db.messageDao().listByConversation(conversationId).takeLast(12)
+        val msgs = db.messageDao().latestAfter(conversationId, 0L, 12).asReversed()
         require(msgs.size >= 2) { "当前对话内容较少，至少需要 2 条消息才能提炼记忆。" }
         val existingTexts = db.memoryDao().listAll().map { it.content.trim().lowercase(Locale.US) }.toSet()
 
@@ -845,14 +899,12 @@ class QiYiRepository(
         turnMusicNote: String = ""
     ): BuiltPromptContext {
         val conv = db.conversationDao().getById(conversationId)
-        val allMessages = db.messageDao().listByConversation(conversationId)
         val hasCompaction = conv != null && conv.compactedUpToMessageId > 0L && conv.contextSummary.isNotBlank()
-        val uncompacted = if (hasCompaction) {
-            allMessages.filter { it.id > conv!!.compactedUpToMessageId }
-        } else {
-            allMessages
+        val afterId = if (hasCompaction) conv!!.compactedUpToMessageId else 0L
+        val history = db.withTransaction {
+            val count = db.messageDao().countAfter(conversationId, afterId)
+            db.messageDao().latestAfter(conversationId, afterId, ContextCompactionEngine.historyWindowSize(count)).asReversed()
         }
-        val history = ContextCompactionEngine.selectCacheFriendlyHistoryWindow(uncompacted)
         val rawEffectiveQuery = latestQuery.trim().ifEmpty {
             stripAttachmentBlocks(history.lastOrNull { it.role == "user" }?.content.orEmpty())
         }
@@ -866,11 +918,7 @@ class QiYiRepository(
             emptyList()
         }
         val allMemoryCandidates = db.memoryDao().listRelevantCandidates(persona.id)
-        val memoryHits = KnowledgeEngine.recallMemories(
-            query = effectiveQuery,
-            candidates = allMemoryCandidates,
-            topK = 6
-        )
+        val memoryHits = TurnMemory.recall(effectiveQuery, history, allMemoryCandidates, persona.id)
         val triples = db.memoryTripleDao().listAll()
         val activeCfg = prefs.settings.value
 
@@ -884,6 +932,8 @@ class QiYiRepository(
             if (isGroupChat) {
                 append("\n当前处于多角色群聊，请仅以「").append(persona.name).append("」的身份自然接话，无需重复他人已说内容，也不要在开头自报姓名。")
             }
+            append("\n把记忆当作可能过时的背景，用户本轮的说法优先。仅在有帮助时自然地调整建议，避免复述档案或反复说“我记得”。")
+            append("上次的计划不代表已经发生，日期相对记录当时理解。遇到不确定的近况可以轻声询问，不要虚构结果或强行追问。")
             if (staticMemoryBlock.isNotBlank()) append(staticMemoryBlock)
             if (hasCompaction) {
                 append("\n\n<conversation_compacted_summary>\n")
@@ -1018,7 +1068,7 @@ class QiYiRepository(
         }
         return BuiltPromptContext(
             messages = promptMessages,
-            citationsJson = KnowledgeEngine.encodeCitations(knowledgeHits)
+            citationsJson = KnowledgeEngine.encodeCitations(knowledgeHits, memoryHits.map { it.memory.id })
         )
     }
 
@@ -2442,12 +2492,12 @@ class QiYiRepository(
         if (!currentSettings.autoCompactContext) return null
 
         val conv = db.conversationDao().getById(conversationId) ?: return null
-        val allMessages = db.messageDao().listByConversation(conversationId)
-        val uncompactedCount = if (conv.compactedUpToMessageId > 0L) {
-            allMessages.count { it.id > conv.compactedUpToMessageId }
-        } else {
-            allMessages.size
-        }
+        val afterId = if (conv.contextSummary.isBlank()) 0L else conv.compactedUpToMessageId
+        val uncompactedCount = db.messageDao().countAfter(conversationId, afterId)
+        if (uncompactedCount < ContextCompactionEngine.AUTO_COMPACT_MIN_UNCOMPACTED_MESSAGES) return null
+        val recent = db.messageDao().latestAfter(
+            conversationId, afterId, ContextCompactionEngine.historyWindowSize(uncompactedCount)
+        ).asReversed()
         val lastProviderPromptTokens = runCatching {
             db.usageDao().getLatestProviderPromptTokens(conversationId) ?: 0
         }.getOrDefault(0)
@@ -2455,7 +2505,7 @@ class QiYiRepository(
         val snapshot = ContextCompactionEngine.calculateSnapshot(
             persona = persona,
             conversation = conv,
-            messages = allMessages,
+            messages = recent,
             effectiveModel = effectiveModelFor(persona),
             windowOverride = currentSettings.contextWindowOverride,
             lastProviderPromptTokens = lastProviderPromptTokens
@@ -2493,7 +2543,7 @@ class QiYiRepository(
     ): CompactionResult {
         val conv = db.conversationDao().getById(conversationId)
             ?: throw IllegalArgumentException("当前对话不存在，请先发送消息后再压缩。")
-        val allMessages = db.messageDao().listByConversation(conversationId)
+        val allMessages = db.messageDao().listAfter(conversationId, conv.compactedUpToMessageId)
         val plan = ContextCompactionEngine.buildCompactionPlan(
             allMessages = allMessages,
             currentCompactedUpToId = conv.compactedUpToMessageId,
@@ -3183,6 +3233,8 @@ class QiYiRepository(
             return "\n\n<past_tool_executions>\n以下为该轮已真实执行完成的工具记录（切勿怀疑未调用或误判为幻觉）：\n$joined\n</past_tool_executions>"
         }
 
+        const val ATTACHMENT_CHAR_LIMIT = 16_000
+
         fun sanitizeAttachmentBlock(userText: String, attachments: List<Pair<String, String>>): String {
             if (attachments.isEmpty()) return userText
             return buildString {
@@ -3199,7 +3251,7 @@ class QiYiRepository(
                     val cleanBody = raw.trim()
                         .replace(Regex("</user_attachment\\b[^>]*>", RegexOption.IGNORE_CASE), "[/user_attachment]")
                         .replace(Regex("<user_attachment\\b", RegexOption.IGNORE_CASE), "[user_attachment")
-                        .take(16000)
+                        .take(ATTACHMENT_CHAR_LIMIT)
                     if (cleanBody.isNotEmpty()) {
                         append("\n\n<user_attachment name=\"").append(cleanName).append("\">\n")
                         append(cleanBody)

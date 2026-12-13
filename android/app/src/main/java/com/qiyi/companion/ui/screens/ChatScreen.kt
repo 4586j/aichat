@@ -10,6 +10,7 @@ import androidx.core.content.FileProvider
 import com.qiyi.companion.data.QiYiRepository
 import com.qiyi.companion.data.media.GardenCardImageExporter
 import com.qiyi.companion.data.media.VoiceAssistantEngine
+import com.qiyi.companion.data.chat.ChatDraft
 import android.graphics.BitmapFactory
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -104,9 +105,10 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -141,6 +143,7 @@ import com.qiyi.companion.data.context.ContextPressureLevel
 import com.qiyi.companion.data.document.ChatAttachmentResult
 import com.qiyi.companion.data.document.DocumentTextExtractor
 import com.qiyi.companion.data.db.ConversationEntity
+import com.qiyi.companion.data.db.MemoryEntity
 import com.qiyi.companion.data.db.MessageEntity
 import com.qiyi.companion.data.db.MusicTrackEntity
 import com.qiyi.companion.data.db.PersonaEntity
@@ -195,10 +198,20 @@ fun ChatScreen(
     val activePersonaId by viewModel.activePersonaId.collectAsStateWithLifecycle()
     val activeConversationId by viewModel.activeConversationId.collectAsStateWithLifecycle()
     val activeConversation by viewModel.activeConversation.collectAsStateWithLifecycle()
-    val messages by viewModel.messages.collectAsStateWithLifecycle()
-    val streaming by viewModel.streaming.collectAsStateWithLifecycle()
+    val window by viewModel.messageWindow.collectAsStateWithLifecycle()
+    val windowReady = activeConversationId == window.conversationId
+    val messages = if (windowReady) window.messages else emptyList()
+    val hasEarlier = windowReady && window.hasEarlier
+    val currentStream by viewModel.streaming.collectAsStateWithLifecycle()
+    val streaming = if (currentStream.conversationId == activeConversationId) currentStream else StreamingState()
     val quotaCheckpoint by viewModel.quotaCheckpoint.collectAsStateWithLifecycle()
-    val draftAttachments by viewModel.draftAttachments.collectAsStateWithLifecycle()
+    val drafts by viewModel.drafts.collectAsStateWithLifecycle()
+    val draftsReady by viewModel.draftsReady.collectAsStateWithLifecycle()
+    val preparingTurns by viewModel.preparingTurns.collectAsStateWithLifecycle()
+    val draftKey = ChatDraft.key(activeConversationId, activePersonaId)
+    val draft = drafts[draftKey]?.text.orEmpty()
+    val draftAttachments = drafts[draftKey]?.attachments.orEmpty()
+    val canEdit = draftsReady && activePersonaId != null && draftKey !in preparingTurns
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val contextUsage by viewModel.contextUsage.collectAsStateWithLifecycle()
     val isCompacting by viewModel.isCompacting.collectAsStateWithLifecycle()
@@ -234,7 +247,8 @@ fun ChatScreen(
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val coroutineScope = rememberCoroutineScope()
-    val draft by viewModel.draftText.collectAsStateWithLifecycle()
+    var pickerKey by rememberSaveable { mutableStateOf(draftKey) }
+    var voiceKey by rememberSaveable { mutableStateOf(draftKey) }
     var composerCollapsed by rememberSaveable { mutableStateOf(false) }
     var showChatStateDrawer by rememberSaveable { mutableStateOf(false) }
     var showChatStateDialog by remember { mutableStateOf(false) }
@@ -244,6 +258,10 @@ fun ChatScreen(
     var showModelSwitchSheet by remember { mutableStateOf(false) }
     var personaMenuExpanded by remember { mutableStateOf(false) }
     var lightboxImagePath by remember { mutableStateOf<String?>(null) }
+    var recalled by remember(draftKey) { mutableStateOf<Pair<String?, List<String>>?>(null) }
+    var editingRecalledMemory by remember { mutableStateOf<MemoryEntity?>(null) }
+    var editingRecalledText by remember { mutableStateOf("") }
+    var pendingLongDocument by remember { mutableStateOf<Triple<String, String, String>?>(null) }
     var pendingSaveExportFile by remember { mutableStateOf<java.io.File?>(null) }
     var editingUserMessage by remember { mutableStateOf<MessageEntity?>(null) }
     var draftBeforeVoice by remember { mutableStateOf("") }
@@ -269,7 +287,7 @@ fun ChatScreen(
             if (spoken.isNotEmpty()) {
                 val base = draftBeforeVoice.trimEnd()
                 val merged = if (base.isEmpty()) spoken else "$base $spoken"
-                viewModel.updateDraftText(merged)
+                viewModel.updateDraftText(merged, voiceKey)
             }
         }
     }
@@ -300,7 +318,7 @@ fun ChatScreen(
                     if (text.isNotBlank()) {
                         val base = draftBeforeVoice.trimEnd()
                         val merged = if (base.isEmpty()) text else "$base $text"
-                        viewModel.updateDraftText(merged)
+                        viewModel.updateDraftText(merged, voiceKey)
                     } else {
                         viewModel.notify("未识别到有效语音内容。")
                     }
@@ -314,6 +332,7 @@ fun ChatScreen(
 
     fun beginVoiceInput() {
         if (isTranscribingAudio) return
+        voiceKey = draftKey
         draftBeforeVoice = draft
         if (settings.sttModel.isNotBlank()) {
             val started = voiceEngine.startAudioRecording { err -> viewModel.notify(err) }
@@ -326,12 +345,12 @@ fun ChatScreen(
             onPartial = { partial ->
                 val base = draftBeforeVoice.trimEnd()
                 val merged = if (base.isEmpty()) partial else "$base $partial"
-                viewModel.updateDraftText(merged)
+                viewModel.updateDraftText(merged, voiceKey)
             },
             onFinal = { finalText ->
                 val base = draftBeforeVoice.trimEnd()
                 val merged = if (base.isEmpty()) finalText else "$base $finalText"
-                viewModel.updateDraftText(merged)
+                viewModel.updateDraftText(merged, voiceKey)
             },
             onError = { errMsg ->
                 viewModel.notify(errMsg)
@@ -378,13 +397,14 @@ fun ChatScreen(
             photoFile?.delete()
             return@rememberLauncherForActivityResult
         }
+        val target = pickerKey
         coroutineScope.launch(Dispatchers.IO) {
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", photoFile)
             val res = runCatching { AvatarImageHelper.encodeChatImageFromUri(context, uri, maxDim = 1280) }
             photoFile.delete()
             withContext(Dispatchers.Main) {
                 res.onSuccess { (imgName, dataUri, localPath) ->
-                    viewModel.addDraftImage(imgName, dataUri, localPath)
+                    viewModel.addDraftImage(imgName, dataUri, localPath, target)
                     viewModel.notify("拍照成功，已添加为图片附件。")
                 }.onFailure {
                     viewModel.notify(it.message ?: "处理拍照图片失败。")
@@ -397,6 +417,7 @@ fun ChatScreen(
         runCatching {
             val dir = File(context.cacheDir, "camera_captures").apply { mkdirs() }
             val tempFile = File(dir, "cam_${System.currentTimeMillis()}.jpg")
+            pickerKey = draftKey
             pendingCameraFile = tempFile
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", tempFile)
             cameraCaptureLauncher.launch(uri)
@@ -444,19 +465,25 @@ fun ChatScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
+        val target = pickerKey
         coroutineScope.launch(Dispatchers.IO) {
             val result = runCatching {
-                DocumentTextExtractor.extractForChatAttachment(context, uri, maxChars = 24_000)
+                DocumentTextExtractor.extractForChatAttachment(context, uri, maxChars = 120_000)
             }
             withContext(Dispatchers.Main) {
                 result.onSuccess { res ->
                     when (res) {
                         is ChatAttachmentResult.TextDocument -> {
-                            viewModel.addDraftAttachment(res.displayName, res.content)
+                            val clean = res.content.trim()
+                            if (clean.length > QiYiRepository.ATTACHMENT_CHAR_LIMIT) {
+                                pendingLongDocument = Triple(target, res.displayName, clean)
+                            } else {
+                                viewModel.addDraftAttachment(res.displayName, clean, target)
+                            }
                         }
                         is ChatAttachmentResult.ScannedPdfImages -> {
                             res.renderedPages.forEach { (name, dataUri, localPath) ->
-                                viewModel.addDraftImage(name, dataUri, localPath)
+                                viewModel.addDraftImage(name, dataUri, localPath, target)
                             }
                             viewModel.notify("检测到扫描版 PDF（共 ${res.totalPages} 页），已自动将前 ${res.renderedPages.size} 页转为高清图片附件。")
                         }
@@ -472,13 +499,14 @@ fun ChatScreen(
         contract = ActivityResultContracts.GetContent()
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
+        val target = pickerKey
         coroutineScope.launch(Dispatchers.IO) {
             val result = runCatching {
                 AvatarImageHelper.encodeChatImageFromUri(context, uri, maxDim = 1280)
             }
             withContext(Dispatchers.Main) {
                 result.onSuccess { (name, dataUri, localPath) ->
-                    viewModel.addDraftImage(name, dataUri, localPath)
+                    viewModel.addDraftImage(name, dataUri, localPath, target)
                 }.onFailure {
                     viewModel.notify(it.message ?: "读取图片失败。")
                 }
@@ -486,40 +514,38 @@ fun ChatScreen(
         }
     }
 
-    val listState = rememberLazyListState()
-    var lastSyncedConversationKey by rememberSaveable { mutableStateOf<String?>(null) }
-    var lastSyncedMessageCount by rememberSaveable { mutableIntStateOf(-1) }
-
-    val showScrollToBottom by remember {
-        derivedStateOf {
-            val total = listState.layoutInfo.totalItemsCount
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            total > 3 && lastVisible < total - 2
+    val listState = androidx.compose.runtime.key(draftKey) { rememberLazyListState() }
+    var followLatest by remember(draftKey) { mutableStateOf(true) }
+    val dragging by listState.interactionSource.collectIsDraggedAsState()
+    val showScrollToBottom = !followLatest && listState.canScrollForward
+    LaunchedEffect(listState, dragging) {
+        if (dragging) followLatest = false
+        else snapshotFlow { listState.canScrollForward }.collect { more ->
+            if (!more) followLatest = true
         }
     }
-
-    val convScrollKey = activeConversationId ?: "new:${activePersonaId.orEmpty()}"
-    LaunchedEffect(convScrollKey, messages.size) {
-        val targetIndex = messages.size + if (streaming.isStreaming) 1 else 0
-        val conversationChanged = lastSyncedConversationKey != convScrollKey
-        val hasNewMessages = lastSyncedMessageCount in 0 until messages.size
-        if (targetIndex > 0) {
-            if (conversationChanged) {
-                listState.scrollToItem(targetIndex - 1)
-            } else if (hasNewMessages && !showScrollToBottom) {
-                listState.scrollToItem(targetIndex - 1)
+    // Listen to actual layout changes, including replies taller than one viewport.
+    LaunchedEffect(listState, followLatest, windowReady) {
+        if (!followLatest || !windowReady) return@LaunchedEffect
+        snapshotFlow {
+            val info = listState.layoutInfo
+            Triple(info.totalItemsCount, info.visibleItemsInfo.lastOrNull()?.size, info.viewportEndOffset)
+        }.collect { (count, _, _) ->
+            if (count == 0 || !followLatest || listState.isScrollInProgress) return@collect
+            if (listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index != count - 1) {
+                listState.scrollToItem(count - 1)
             }
+            val info = listState.layoutInfo
+            val end = info.visibleItemsInfo.lastOrNull() ?: return@collect
+            val below = end.offset + end.size + info.afterContentPadding - info.viewportEndOffset
+            if (below > 0) listState.scrollBy(below.toFloat())
         }
-        lastSyncedConversationKey = convScrollKey
-        lastSyncedMessageCount = messages.size
     }
-
-    LaunchedEffect(streaming.isStreaming, streaming.content.length, streaming.reasoning.length, streaming.toolTrace.length) {
-        if (streaming.isStreaming && !showScrollToBottom) {
-            val targetIndex = messages.size + 1
-            if (targetIndex > 0) {
-                listState.scrollToItem(targetIndex - 1)
-            }
+    LaunchedEffect(listState, hasEarlier, followLatest) {
+        val id = activeConversationId ?: return@LaunchedEffect
+        if (!hasEarlier || followLatest) return@LaunchedEffect
+        snapshotFlow { listState.firstVisibleItemIndex <= 2 }.collect { nearTop ->
+            if (nearTop) viewModel.loadEarlier(id)
         }
     }
 
@@ -1002,11 +1028,11 @@ fun ChatScreen(
         }
 
         // 3. HTTP 429 Quota Checkpoint & Auto-Resume Banner
-        quotaCheckpoint?.let { cp ->
+        quotaCheckpoint?.takeIf { it.conversationId == activeConversationId }?.let { cp ->
             QuotaCheckpointBanner(
                 checkpoint = cp,
-                onRetryNow = { viewModel.retryQuotaCheckpointNow() },
-                onCancel = { viewModel.cancelQuotaCheckpoint() }
+                onRetryNow = { viewModel.retryQuotaCheckpointNow(cp.conversationId) },
+                onCancel = { viewModel.cancelQuotaCheckpoint(cp.conversationId) }
             )
         }
 
@@ -1036,7 +1062,18 @@ fun ChatScreen(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(20.dp)
             ) {
-                if (messages.isEmpty() && !streaming.isStreaming) {
+                if (hasEarlier) {
+                    item(key = "earlier") {
+                        TextButton(
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                followLatest = false
+                                activeConversationId?.let(viewModel::loadEarlier)
+                            }
+                        ) { Text("查看更早的消息", color = garden.bamboo) }
+                    }
+                }
+                if (windowReady && messages.isEmpty() && !streaming.isStreaming) {
                     item(key = "welcome") {
                         WelcomeCard(
                             persona = activePersona,
@@ -1056,12 +1093,16 @@ fun ChatScreen(
                         userAvatar = settings.userAvatar.ifBlank { "我" },
                         onBranch = { viewModel.branchFromMessage(msg.id) },
                         onRemember = { viewModel.rememberFromChat(msg.content) },
+                        onShowMemories = { ids -> recalled = (msg.senderPersonaId ?: activeConversation?.personaId) to ids },
                         onCopy = {
                             val cleanCopy = DocumentExporter.stripActionTagsForDisplay(msg.content).ifBlank { msg.content }
                             clipboard.setText(AnnotatedString(cleanCopy))
                             viewModel.notify("已复制到剪贴板")
                         },
                         onRegenerate = { viewModel.regenerateAssistantMessage(msg) },
+                        onRetry = if (msg.role == "user" && msg.id == messages.lastOrNull()?.id &&
+                            !streaming.isStreaming && draftKey !in preparingTurns && quotaCheckpoint == null
+                        ) ({ viewModel.retryLastQuestion(msg) }) else null,
                         onWriteMail = {
                             val title = activeConversation?.title?.ifBlank { "栖忆对谈摘录" } ?: "栖忆对谈摘录"
                             onWriteAsMail(title, msg.content)
@@ -1227,10 +1268,7 @@ fun ChatScreen(
                     modifier = Modifier
                         .clip(RoundedCornerShape(999.dp))
                         .clickable {
-                            coroutineScope.launch {
-                                val last = (messages.size + if (streaming.isStreaming) 1 else 0 - 1).coerceAtLeast(0)
-                                listState.animateScrollToItem(last)
-                            }
+                            followLatest = true
                         },
                     shape = RoundedCornerShape(999.dp),
                     color = garden.paperCard,
@@ -1261,7 +1299,7 @@ fun ChatScreen(
         // 5. Soft Collapsible Bottom Composer
         // Gemini-style Floating Unified Composer (zero outside bar clutter, full-width typing + integrated bottom toolbar)
         var composerFocused by remember { mutableStateOf(false) }
-        val canSend = draft.isNotBlank() || draftAttachments.isNotEmpty()
+        val canSend = canEdit && (draft.isNotBlank() || draftAttachments.isNotEmpty())
         val anyLinkageEnabled = settings.toolsEnabled || settings.musicEnabled || settings.stickerEnabled
         val composerBorderColor by animateColorAsState(
             targetValue = if (composerFocused) garden.bamboo.copy(alpha = 0.58f) else garden.lineSoft,
@@ -1445,7 +1483,7 @@ fun ChatScreen(
                                                     .size(18.dp)
                                                     .clip(CircleShape)
                                                     .background(Color.Black.copy(alpha = 0.65f))
-                                                    .clickable { viewModel.removeDraftAttachment(idx) },
+                                                    .clickable { viewModel.removeDraftAttachment(idx, draftKey) },
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 Icon(
@@ -1474,7 +1512,7 @@ fun ChatScreen(
                                                     tint = garden.bamboo
                                                 )
                                                 Text(
-                                                    text = att.name,
+                                                    text = if (att.truncated) "仅前 ${att.content.length} 字 · ${att.name}" else att.name,
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = garden.ink,
                                                     maxLines = 1,
@@ -1486,7 +1524,7 @@ fun ChatScreen(
                                                     contentDescription = "移除附件",
                                                     modifier = Modifier
                                                         .size(14.dp)
-                                                        .clickable { viewModel.removeDraftAttachment(idx) },
+                                                        .clickable { viewModel.removeDraftAttachment(idx, draftKey) },
                                                     tint = garden.muted
                                                 )
                                             }
@@ -1525,7 +1563,8 @@ fun ChatScreen(
                             }
                             BasicTextField(
                                 value = draft,
-                                onValueChange = { viewModel.updateDraftText(it) },
+                                readOnly = !canEdit,
+                                onValueChange = { viewModel.updateDraftText(it, draftKey) },
                                 textStyle = MaterialTheme.typography.bodyMedium.copy(
                                     fontSize = 15.5.sp,
                                     color = garden.text,
@@ -1560,7 +1599,7 @@ fun ChatScreen(
                                     modifier = Modifier
                                         .size(34.dp)
                                         .clip(CircleShape)
-                                        .clickable { attachImageLauncher.launch("image/*") },
+                                        .clickable(enabled = canEdit) { pickerKey = draftKey; attachImageLauncher.launch("image/*") },
                                     shape = CircleShape,
                                     color = garden.paperDeep.copy(alpha = 0.65f)
                                 ) {
@@ -1597,7 +1636,7 @@ fun ChatScreen(
                                     modifier = Modifier
                                         .size(34.dp)
                                         .clip(CircleShape)
-                                        .clickable { attachFileLauncher.launch(DocumentTextExtractor.SUPPORTED_OPEN_DOCUMENT_MIMES) },
+                                        .clickable(enabled = canEdit) { pickerKey = draftKey; attachFileLauncher.launch(DocumentTextExtractor.SUPPORTED_OPEN_DOCUMENT_MIMES) },
                                     shape = CircleShape,
                                     color = garden.paperDeep.copy(alpha = 0.65f)
                                 ) {
@@ -1722,11 +1761,7 @@ fun ChatScreen(
                                             if (streaming.isStreaming) {
                                                 viewModel.stopGeneration()
                                             } else {
-                                                val toSend = draft.trim()
-                                                if (toSend.isNotEmpty() || draftAttachments.isNotEmpty()) {
-                                                    viewModel.clearDraftText()
-                                                    viewModel.sendMessage(toSend)
-                                                }
+                                                viewModel.sendDraft(draftKey)
                                             }
                                         },
                                     shape = CircleShape,
@@ -1946,7 +1981,7 @@ fun ChatScreen(
                                 .clip(RoundedCornerShape(12.dp))
                                 .clickable {
                                     val merged = if (draft.isBlank()) snip.content else "${draft.trimEnd()}\n${snip.content}"
-                                    viewModel.updateDraftText(merged)
+                                    viewModel.updateDraftText(merged, draftKey)
                                     showSnippetsSheet = false
                                 },
                             shape = RoundedCornerShape(12.dp),
@@ -2238,6 +2273,190 @@ fun ChatScreen(
             ExtensionsSheet(viewModel = viewModel)
         }
     }
+    recalled?.let { (speaker, ids) ->
+        val memories by viewModel.memories.collectAsStateWithLifecycle()
+        val matches = memories.filter { it.id in ids && (it.personaId == null || it.personaId == speaker) }
+        val dateFmt = remember { SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()) }
+        AlertDialog(
+            onDismissRequest = { recalled = null },
+            containerColor = garden.paperCard,
+            title = { Text("本轮联想的记忆", color = garden.ink) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "以下记忆曾提供给模型作参考，可在此直接修正或忘记：",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = garden.muted
+                    )
+                    if (matches.isEmpty()) {
+                        Text(
+                            "本轮联想的记忆均已删除或不可用。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = garden.muted
+                        )
+                    } else {
+                        matches.forEach { mem ->
+                            val categoryLabel = when (mem.category) {
+                                "fact" -> "事实"
+                                "preference" -> "偏好"
+                                "habit" -> "习惯"
+                                "plan" -> "计划"
+                                "event" -> "经历"
+                                "relationship" -> "关系"
+                                else -> mem.category.ifBlank { "记忆" }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = garden.paper,
+                                border = BorderStroke(0.6.dp, garden.lineSoft),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = buildString {
+                                                append(categoryLabel)
+                                                if (mem.personaId == null) append(" · 全局")
+                                                append(" · ")
+                                                append(dateFmt.format(Date(mem.updatedAt)))
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = garden.muted
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            TextButton(
+                                                onClick = {
+                                                    editingRecalledMemory = mem
+                                                    editingRecalledText = mem.content
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                            ) {
+                                                Text("修改", style = MaterialTheme.typography.labelSmall, color = garden.bamboo)
+                                            }
+                                            TextButton(
+                                                onClick = { viewModel.deleteMemory(mem) },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                            ) {
+                                                Text("忘记", style = MaterialTheme.typography.labelSmall, color = garden.cinnabar)
+                                            }
+                                        }
+                                    }
+                                    Text(
+                                        text = mem.content,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = garden.ink
+                                    )
+                                }
+                            }
+                        }
+                        if (matches.size < ids.size) {
+                            Text(
+                                "另有 ${ids.size - matches.size} 条记忆已删除或不可用。",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = garden.muted
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { recalled = null }) { Text("关闭") } }
+        )
+    }
+
+    editingRecalledMemory?.let { mem ->
+        AlertDialog(
+            onDismissRequest = { editingRecalledMemory = null },
+            containerColor = garden.paperCard,
+            title = { Text("修改记忆", color = garden.ink) },
+            text = {
+                OutlinedTextField(
+                    value = editingRecalledText,
+                    onValueChange = { editingRecalledText = it },
+                    label = { Text("记忆内容") },
+                    minLines = 2,
+                    maxLines = 5,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = editingRecalledText.trim().isNotEmpty(),
+                    onClick = {
+                        viewModel.saveMemory(
+                            existingId = mem.id,
+                            personaId = mem.personaId,
+                            category = mem.category,
+                            content = editingRecalledText.trim(),
+                            importance = mem.importance,
+                            isPinned = mem.isPinned
+                        ) {
+                            editingRecalledMemory = null
+                        }
+                    }
+                ) {
+                    Text("保存")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingRecalledMemory = null }) { Text("取消") }
+            }
+        )
+    }
+
+    pendingLongDocument?.let { (targetKey, docName, fullContent) ->
+        AlertDialog(
+            onDismissRequest = { pendingLongDocument = null },
+            containerColor = garden.paperCard,
+            title = { Text("文档超出直发上限", color = garden.ink) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "「$docName」已提取 ${fullContent.length} 字，超过单次对话直发上限（${QiYiRepository.ATTACHMENT_CHAR_LIMIT} 字）。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = garden.ink
+                    )
+                    Text(
+                        text = "推荐导入书阁保留全文，自动切片索引供多轮精准检索；若仅需临时速览，也可以仅发送前 ${QiYiRepository.ATTACHMENT_CHAR_LIMIT} 字。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = garden.muted
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val title = docName.substringBeforeLast('.').trim().ifBlank { docName }
+                        viewModel.importKnowledgeDocument(
+                            title = title,
+                            rawContent = fullContent,
+                            sourceName = docName
+                        )
+                        pendingLongDocument = null
+                    }
+                ) {
+                    Text("导入书阁（保留全文）")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.addDraftAttachment(docName, fullContent, targetKey)
+                        pendingLongDocument = null
+                    }
+                ) {
+                    Text("仅发前 ${QiYiRepository.ATTACHMENT_CHAR_LIMIT} 字")
+                }
+            }
+        )
+    }
+
     lightboxImagePath?.let { path ->
         ImageLightboxDialog(
             imagePath = path,
@@ -2555,8 +2774,10 @@ private fun MessageBubble(
     userAvatar: String,
     onBranch: () -> Unit,
     onRemember: () -> Unit,
+    onShowMemories: (List<String>) -> Unit,
     onCopy: () -> Unit,
     onRegenerate: () -> Unit,
+    onRetry: (() -> Unit)?,
     onWriteMail: () -> Unit,
     onPreviewImage: (String) -> Unit,
     miniAppLookup: Map<String, com.qiyi.companion.data.db.MiniAppEntity> = emptyMap(),
@@ -2649,6 +2870,9 @@ private fun MessageBubble(
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                if (onRetry != null) {
+                    TextButton(onClick = onRetry) { Text("重试回复", color = garden.bamboo) }
+                }
                 IconButton(onClick = onEditResend, modifier = Modifier.size(28.dp)) {
                     Icon(Icons.Default.Edit, contentDescription = "编辑并重发", modifier = Modifier.size(15.dp), tint = garden.muted)
                 }
@@ -2763,13 +2987,17 @@ private fun MessageBubble(
                         Surface(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(999.dp))
-                                .clickable { selectedCitation = cite },
+                                .clickable {
+                                    if (cite.memoryIds.isEmpty()) selectedCitation = cite
+                                    else onShowMemories(cite.memoryIds)
+                                },
                             shape = RoundedCornerShape(999.dp),
                             color = garden.paperCard,
                             border = BorderStroke(0.7.dp, garden.gold.copy(alpha = 0.55f))
                         ) {
                             Text(
-                                text = "[${cite.index}] 《${cite.documentTitle.take(14)}》",
+                                text = if (cite.memoryIds.isEmpty()) "[${cite.index}] 《${cite.documentTitle.take(14)}》"
+                                    else "本轮联想 · ${cite.memoryIds.size} 条记忆",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = garden.ink,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
@@ -3036,7 +3264,7 @@ private fun MessageBubble(
                     )
                 }
                 IconButton(onClick = onRegenerate, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.Refresh, contentDescription = "重新生成", modifier = Modifier.size(17.dp), tint = garden.muted)
+                    Icon(Icons.Default.Refresh, contentDescription = "在新分支重新生成", modifier = Modifier.size(17.dp), tint = garden.muted)
                 }
                 IconButton(onClick = onBranch, modifier = Modifier.size(32.dp)) {
                     Icon(Icons.AutoMirrored.Filled.CallSplit, contentDescription = "从此分支", modifier = Modifier.size(17.dp), tint = garden.muted)

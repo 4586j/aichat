@@ -422,6 +422,10 @@ class ChatGenerationManager(
                         return@launch
                     }
                 }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                _notices.tryEmit(error.message ?: "准备回复失败，已保留原消息，可稍后重试。")
             } finally {
                 approvalBroker.cancelConversation(convId)
                 questionBroker.cancelConversation(convId)
