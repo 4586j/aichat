@@ -4,6 +4,7 @@ import com.qiyi.companion.data.db.AgentSkillEntity
 import com.qiyi.companion.data.db.ConversationEntity
 import com.qiyi.companion.data.db.CustomHttpToolEntity
 import com.qiyi.companion.data.db.CustomThemeEntity
+import com.qiyi.companion.data.db.ExtensionRevisionEntity
 import com.qiyi.companion.data.db.KnowledgeChunkEntity
 import com.qiyi.companion.data.db.KnowledgeDocumentEntity
 import com.qiyi.companion.data.db.MailDraftEntity
@@ -18,7 +19,10 @@ import com.qiyi.companion.data.db.MusicTrackEntity
 import com.qiyi.companion.data.db.PersonaEntity
 import com.qiyi.companion.data.db.ScheduledTaskEntity
 import com.qiyi.companion.data.db.SecretMetadataEntity
+import com.qiyi.companion.data.diary.DiaryEntry
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -70,7 +74,12 @@ data class QiYiBackupEnvelope(
     val customHttpTools: List<BackupCustomHttpTool> = emptyList(),
     val miniApps: List<BackupMiniApp> = emptyList(),
     val miniAppKv: List<BackupMiniAppKv> = emptyList(),
-    val customThemes: List<BackupCustomTheme> = emptyList()
+    val customThemes: List<BackupCustomTheme> = emptyList(),
+    val extensionRevisions: List<BackupExtensionRevision> = emptyList(),
+    val diaries: List<DiaryEntry> = emptyList(),
+    val knowledgeDocTags: Map<String, List<String>> = emptyMap(),
+    val conversationScopeTags: Map<String, List<String>> = emptyMap(),
+    val userAvatar: String = ""
 )
 
 @Serializable
@@ -117,6 +126,7 @@ data class BackupMessage(
     val stickerId: String = "",
     val citationsJson: String = "",
     val toolTrace: String = "",
+    val imagePathsJson: String = "",
     val createdAt: Long = 0L
 )
 
@@ -311,6 +321,18 @@ data class BackupCustomTheme(
     val updatedAt: Long = 0L
 )
 
+@Serializable
+data class BackupExtensionRevision(
+    val id: String,
+    val assetKey: String,
+    val assetType: String,
+    val assetId: String,
+    val assetSlug: String = "",
+    val summary: String = "",
+    val snapshotJson: String,
+    val createdAt: Long = 0L
+)
+
 data class BackupPayload(
     val personas: List<PersonaEntity>,
     val conversations: List<ConversationEntity>,
@@ -329,7 +351,12 @@ data class BackupPayload(
     val customHttpTools: List<CustomHttpToolEntity> = emptyList(),
     val miniApps: List<MiniAppEntity> = emptyList(),
     val miniAppKv: List<MiniAppKvEntity> = emptyList(),
-    val customThemes: List<CustomThemeEntity> = emptyList()
+    val customThemes: List<CustomThemeEntity> = emptyList(),
+    val extensionRevisions: List<ExtensionRevisionEntity> = emptyList(),
+    val diaries: List<DiaryEntry> = emptyList(),
+    val knowledgeDocTags: Map<String, List<String>> = emptyMap(),
+    val conversationScopeTags: Map<String, List<String>> = emptyMap(),
+    val userAvatar: String = ""
 )
 
 /**
@@ -338,12 +365,45 @@ data class BackupPayload(
  */
 object BackupCodec {
     const val FORMAT_NAME = "qiyi-android-backup"
-    const val FORMAT_VERSION = 2
+    const val FORMAT_VERSION = 3
 
     private val json = Json {
         prettyPrint = false
         ignoreUnknownKeys = true
         encodeDefaults = true
+    }
+
+    internal fun isPortableArchivePath(path: String): Boolean {
+        val clean = path.trim()
+        return clean.startsWith("media/") && !clean.contains("..") && !clean.contains('\\')
+    }
+
+    internal fun isDeviceFilePath(value: String): Boolean {
+        val v = value.trim()
+        return v.startsWith("/") || v.startsWith("file://") ||
+            (v.length >= 3 && v[1] == ':' && (v[2] == '\\' || v[2] == '/'))
+    }
+
+    private fun sanitizeAvatarForExport(raw: String): String {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return ""
+        if (isPortableArchivePath(clean)) return clean
+        if (isDeviceFilePath(clean)) return ""
+        return clean
+    }
+
+    private fun sanitizeImagePathsJsonForExport(raw: String): String {
+        if (raw.isBlank()) return ""
+        val paths = runCatching {
+            json.decodeFromString(ListSerializer(String.serializer()), raw)
+        }.getOrDefault(emptyList())
+        val portable = paths.map { it.trim() }.filter { isPortableArchivePath(it) }
+        return if (portable.isEmpty()) "" else json.encodeToString(ListSerializer(String.serializer()), portable)
+    }
+
+    private fun sanitizeThemeBgForExport(raw: String): String {
+        val clean = raw.trim()
+        return if (isPortableArchivePath(clean)) clean else ""
     }
 
     fun encodeBackup(payload: BackupPayload): String {
@@ -356,7 +416,7 @@ object BackupCodec {
             version = FORMAT_VERSION,
             exportedAt = iso,
             personas = payload.personas.map {
-                BackupPersona(it.id, it.name, it.description, it.systemPrompt, it.tone, it.greeting, it.avatar, it.model, it.createdAt)
+                BackupPersona(it.id, it.name, it.description, it.systemPrompt, it.tone, it.greeting, sanitizeAvatarForExport(it.avatar), it.model, it.createdAt)
             },
             conversations = payload.conversations.map {
                 BackupConversation(
@@ -389,6 +449,7 @@ object BackupCodec {
                     stickerId = it.stickerId,
                     citationsJson = it.citationsJson,
                     toolTrace = it.toolTrace,
+                    imagePathsJson = sanitizeImagePathsJsonForExport(it.imagePathsJson),
                     createdAt = it.createdAt
                 )
             },
@@ -489,8 +550,15 @@ object BackupCodec {
                 BackupMiniAppKv(it.id, it.appSlug, it.entryKey, it.entryValue, it.updatedAt)
             },
             customThemes = payload.customThemes.map {
-                BackupCustomTheme(it.id, it.slug, it.name, it.isDark, it.tokensJson, it.bubbleCornerDp, it.fontStyle, "", it.chatBackgroundAlpha, it.createdAt, it.updatedAt)
-            }
+                BackupCustomTheme(it.id, it.slug, it.name, it.isDark, it.tokensJson, it.bubbleCornerDp, it.fontStyle, sanitizeThemeBgForExport(it.chatBackgroundPath), it.chatBackgroundAlpha, it.createdAt, it.updatedAt)
+            },
+            extensionRevisions = payload.extensionRevisions.map {
+                BackupExtensionRevision(it.id, it.assetKey, it.assetType, it.assetId, it.assetSlug, it.summary, it.snapshotJson, it.createdAt)
+            },
+            diaries = payload.diaries,
+            knowledgeDocTags = payload.knowledgeDocTags,
+            conversationScopeTags = payload.conversationScopeTags,
+            userAvatar = sanitizeAvatarForExport(payload.userAvatar)
         )
         return json.encodeToString(QiYiBackupEnvelope.serializer(), envelope)
     }
@@ -539,6 +607,7 @@ object BackupCodec {
                     stickerId = it.stickerId,
                     citationsJson = it.citationsJson,
                     toolTrace = it.toolTrace,
+                    imagePathsJson = it.imagePathsJson,
                     createdAt = it.createdAt
                 )
             },
@@ -656,9 +725,20 @@ object BackupCodec {
                 MiniAppKvEntity(it.id, it.appSlug, it.entryKey, it.entryValue, it.updatedAt)
             },
             customThemes = envelope.customThemes.map {
-                val validBg = if (it.chatBackgroundPath.isNotBlank() && File(it.chatBackgroundPath).exists()) it.chatBackgroundPath else ""
+                val validBg = when {
+                    isPortableArchivePath(it.chatBackgroundPath) -> it.chatBackgroundPath.trim()
+                    it.chatBackgroundPath.isNotBlank() && File(it.chatBackgroundPath).exists() -> it.chatBackgroundPath
+                    else -> ""
+                }
                 CustomThemeEntity(it.id, it.slug, it.name, it.isDark, it.tokensJson, it.bubbleCornerDp, it.fontStyle, validBg, it.chatBackgroundAlpha, it.createdAt, it.updatedAt)
-            }
+            },
+            extensionRevisions = envelope.extensionRevisions.map {
+                ExtensionRevisionEntity(it.id, it.assetKey, it.assetType, it.assetId, it.assetSlug, it.summary, it.snapshotJson, it.createdAt)
+            },
+            diaries = envelope.diaries,
+            knowledgeDocTags = envelope.knowledgeDocTags,
+            conversationScopeTags = envelope.conversationScopeTags,
+            userAvatar = envelope.userAvatar
         )
     }
 

@@ -6,6 +6,10 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.qiyi.companion.data.QiYiRepository
+import com.qiyi.companion.data.backup.ArchiveWriteStats
+import com.qiyi.companion.data.tasks.TaskRunOutcome
+import java.io.File
+import java.io.OutputStream
 import com.qiyi.companion.data.agent.ApprovalTicket
 import com.qiyi.companion.data.agent.UserQuestionAnswer
 import com.qiyi.companion.data.agent.UserQuestionTicket
@@ -422,18 +426,13 @@ class QiYiViewModel(
                 }
             }
         }
-        // Lightweight foreground periodic scheduler for enabled tasks
+        // Foreground periodic sweep routed through the unified ScheduledTaskCoordinator
+        // (reads authoritative Room tasks directly and shares per-task mutex + backoff with JobScheduler)
         viewModelScope.launch {
             while (true) {
                 delay(60_000L)
-                val now = System.currentTimeMillis()
-                val due = scheduledTasks.value.filter {
-                    it.enabled && (now - it.lastRunAt) >= it.intervalMinutes * 60_000L
-                }
-                for (task in due) {
-                    if (_runningTaskId.value == null && streamingByConversation.value.isEmpty()) {
-                        runCatching { repository.runScheduledTaskNow(task) }
-                    }
+                if (_runningTaskId.value == null && streamingByConversation.value.isEmpty()) {
+                    runCatching { repository.runDueScheduledTasks(source = "foreground") }
                 }
             }
         }
@@ -1214,6 +1213,9 @@ class QiYiViewModel(
 
     fun effectiveModelFor(persona: PersonaEntity?): String = repository.effectiveModelFor(persona)
 
+    private val _isBackupBusy = MutableStateFlow(false)
+    val isBackupBusy: StateFlow<Boolean> = _isBackupBusy.asStateFlow()
+
     fun exportFullBackup(onReady: (fileName: String, jsonText: String) -> Unit) {
         viewModelScope.launch {
             runCatching { repository.exportFullBackupJson() }
@@ -1224,11 +1226,76 @@ class QiYiViewModel(
         }
     }
 
+    fun exportBackupToStream(
+        fullArchive: Boolean,
+        passphrase: String?,
+        openOutputStream: () -> OutputStream?
+    ) {
+        if (_isBackupBusy.value) {
+            notify("正在处理备份，请稍候。")
+            return
+        }
+        viewModelScope.launch {
+            _isBackupBusy.value = true
+            try {
+                val msg = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    val out = openOutputStream() ?: throw IllegalStateException("无法打开备份目标文件。")
+                    out.use { stream ->
+                        if (fullArchive) {
+                            val stats: ArchiveWriteStats = repository.exportFullBackupArchive(stream, passphrase)
+                            val missingHint = if (stats.missingMediaCount > 0) {
+                                "（另有 ${stats.missingMediaCount} 个已失效本地文件跳过）"
+                            } else {
+                                ""
+                            }
+                            val encLabel = if (!passphrase.isNullOrBlank()) "已加密" else "明文"
+                            "完整归档已导出（$encLabel · 含 ${stats.mediaCount} 个媒体文件 · 不含 API Key）$missingHint。"
+                        } else {
+                            repository.exportLightweightBackupToStream(stream, passphrase)
+                            val encLabel = if (!passphrase.isNullOrBlank()) "已加密" else "明文"
+                            "轻量快照已导出（$encLabel JSON · 不含 API Key）。"
+                        }
+                    }
+                }
+                recordLastBackupNow()
+                notify(msg)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                notify(e.message ?: "导出备份失败。")
+            } finally {
+                _isBackupBusy.value = false
+            }
+        }
+    }
+
     fun importFullBackup(rawJson: String) {
         viewModelScope.launch {
             runCatching { repository.importFullBackupJson(rawJson) }
                 .onSuccess { summary -> notify(summary) }
                 .onFailure { notify(it.message ?: "导入备份失败。") }
+        }
+    }
+
+    fun importBackupFile(
+        stagedFile: File,
+        passphrase: String? = null,
+        onResult: (Result<String>) -> Unit = {}
+    ) {
+        if (_isBackupBusy.value) {
+            notify("正在处理备份，请稍候。")
+            return
+        }
+        viewModelScope.launch {
+            _isBackupBusy.value = true
+            try {
+                val res = runCatching { repository.importBackupFile(stagedFile, passphrase) }
+                res.onSuccess { summary -> notify(summary) }
+                    .onFailure { err -> notify(err.message ?: "导入备份失败。") }
+                onResult(res)
+            } finally {
+                _isBackupBusy.value = false
+            }
         }
     }
 
@@ -1508,10 +1575,22 @@ class QiYiViewModel(
         if (_runningTaskId.value != null) return
         viewModelScope.launch {
             _runningTaskId.value = task.id
-            runCatching { repository.runScheduledTaskNow(task) }
-                .onSuccess { notify("定时任务「${task.title}」执行完成。") }
-                .onFailure { notify(it.message ?: "任务执行失败。") }
-            _runningTaskId.value = null
+            try {
+                when (val outcome = repository.runScheduledTaskCoordinated(task.id, force = true, source = "manual")) {
+                    is TaskRunOutcome.Succeeded -> notify("定时任务「${task.title}」执行完成。")
+                    is TaskRunOutcome.Failed -> notify(outcome.error.message ?: "任务执行失败。")
+                    is TaskRunOutcome.Skipped -> notify(
+                        if (outcome.reason == "running") "定时任务「${task.title}」正在后台执行中，请稍候。"
+                        else "任务暂未执行（${outcome.reason}）。"
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                notify(e.message ?: "任务执行失败。")
+            } finally {
+                _runningTaskId.value = null
+            }
         }
     }
 

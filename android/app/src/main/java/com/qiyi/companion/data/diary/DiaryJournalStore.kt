@@ -79,6 +79,32 @@ class DiaryJournalStore(context: Context) {
         writeInternal(updated)
     }
 
+    fun mergeEntries(imported: List<DiaryEntry>): Int {
+        if (imported.isEmpty()) return 0
+        val byDate = LinkedHashMap<String, DiaryEntry>()
+        _entries.value.forEach { byDate[it.dateKey] = it }
+        var applied = 0
+        for (entry in imported) {
+            val key = entry.dateKey.trim()
+            if (key.isEmpty()) continue
+            val existing = byDate[key]
+            val clean = entry.copy(
+                dateKey = key,
+                title = entry.title.trim().ifEmpty { "$key · 栖忆回响" }.take(60),
+                mood = entry.mood.trim().ifEmpty { "宁静" }.take(12),
+                summary = entry.summary.trim().take(4000),
+                highlights = entry.highlights.map { it.trim() }.filter { it.isNotEmpty() }.take(8),
+                createdAt = if (entry.createdAt > 0L) entry.createdAt else (existing?.createdAt ?: System.currentTimeMillis()),
+                updatedAt = if (entry.updatedAt > 0L) entry.updatedAt else System.currentTimeMillis()
+            )
+            byDate[key] = clean
+            applied++
+        }
+        val merged = byDate.values.sortedByDescending { it.dateKey }.take(365)
+        writeInternal(merged)
+        return applied
+    }
+
     private fun readInternal(): List<DiaryEntry> {
         val raw = prefs.getString(KEY_ENTRIES_JSON, "").orEmpty()
         if (raw.isBlank()) return emptyList()

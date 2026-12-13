@@ -36,7 +36,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ExtensionRevisionEntity::class
     ],
     version = 13,
-    exportSchema = false
+    exportSchema = true
 )
 abstract class QiYiDatabase : RoomDatabase() {
     abstract fun personaDao(): PersonaDao

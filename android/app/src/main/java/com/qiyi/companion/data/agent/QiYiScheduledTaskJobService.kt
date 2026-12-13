@@ -103,18 +103,17 @@ class QiYiScheduledTaskJobService : JobService() {
         activeJob = scope.launch {
             var shouldReschedule = false
             try {
-                val now = System.currentTimeMillis()
-                val dueTasks = app.database.scheduledTaskDao().listAll().filter {
-                    it.enabled && (now - it.lastRunAt) >= it.intervalMinutes * 60_000L
-                }
-                for (task in dueTasks) {
-                    val res = runCatching { app.repository.runScheduledTaskNow(task) }
-                    res.onSuccess { resultText ->
+                val summary = app.repository.runDueScheduledTasks(
+                    source = "job_scheduler",
+                    onTaskSucceeded = { task, resultText ->
                         ScheduledTaskScheduler.postTaskResultNotification(applicationContext, task, resultText)
-                    }.onFailure {
-                        shouldReschedule = true
                     }
+                )
+                if (summary.failed > 0) {
+                    shouldReschedule = true
                 }
+            } catch (_: Exception) {
+                shouldReschedule = true
             } finally {
                 jobFinished(params, shouldReschedule)
             }

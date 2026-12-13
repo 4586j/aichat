@@ -45,6 +45,33 @@ class KnowledgeTagStore(private val storeFile: File? = null) {
         state.docTags.toMap()
     }
 
+    fun allConversationScopeTagsMap(): Map<String, List<String>> = synchronized(lock) {
+        state.conversationScopeTags.toMap()
+    }
+
+    fun mergeFromBackup(
+        docTags: Map<String, List<String>>,
+        conversationScopeTags: Map<String, List<String>>
+    ) = synchronized(lock) {
+        if (docTags.isEmpty() && conversationScopeTags.isEmpty()) return@synchronized
+        val nextDocs = state.docTags.toMutableMap()
+        for ((docId, tags) in docTags) {
+            val clean = tags.map { normalizeTag(it) }.filter { it.isNotEmpty() }.distinct().take(8)
+            if (docId.isNotBlank() && clean.isNotEmpty()) {
+                nextDocs[docId] = clean
+            }
+        }
+        val nextScopes = state.conversationScopeTags.toMutableMap()
+        for ((convId, tags) in conversationScopeTags) {
+            val clean = tags.map { normalizeTag(it) }.filter { it.isNotEmpty() }.distinct().sorted()
+            if (convId.isNotBlank() && clean.isNotEmpty()) {
+                nextScopes[convId] = clean
+            }
+        }
+        state = state.copy(docTags = nextDocs, conversationScopeTags = nextScopes)
+        persistLocked()
+    }
+
     fun allTags(): List<String> = synchronized(lock) {
         state.docTags.values.flatten().distinct().sorted()
     }

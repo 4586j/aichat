@@ -531,6 +531,9 @@ interface CustomThemeDao {
 
 @Dao
 interface ExtensionRevisionDao {
+    @Query("SELECT * FROM extension_revisions ORDER BY createdAt DESC")
+    suspend fun listAll(): List<ExtensionRevisionEntity>
+
     @Query("SELECT * FROM extension_revisions WHERE assetKey = :assetKey ORDER BY createdAt DESC")
     suspend fun listByAssetKey(assetKey: String): List<ExtensionRevisionEntity>
 

@@ -14,8 +14,8 @@ android {
         applicationId = "com.qiyi.companion"
         minSdk = 26
         targetSdk = 35
-        versionCode = 25
-        versionName = "1.6.2"
+        versionCode = 26
+        versionName = "1.7.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -49,6 +49,10 @@ android {
             excludes += "/META-INF/versions/9/OSGI-INF/MANIFEST.MF"
         }
     }
+}
+
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
 }
 
 dependencies {

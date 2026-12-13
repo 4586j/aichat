@@ -44,6 +44,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -65,8 +66,15 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.qiyi.companion.data.agent.a11y.QiYiAccessibilityService
 import com.qiyi.companion.data.agent.overlay.QiYiFloatingOrbService
-import com.qiyi.companion.data.backup.BackupCodec
+import com.qiyi.companion.data.backup.BackupArchiveEngine
+import com.qiyi.companion.data.backup.BackupImportFormat
+import com.qiyi.companion.data.backup.BackupInspection
 import com.qiyi.companion.data.media.AvatarImageHelper
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
 import com.qiyi.companion.data.prefs.GardenThemeMode
 import com.qiyi.companion.ui.QiYiViewModel
 import com.qiyi.companion.ui.theme.GardenSealAvatar
@@ -99,6 +107,7 @@ fun SettingsScreen(
     val availableModels by viewModel.availableModels.collectAsStateWithLifecycle()
     val isFetchingModels by viewModel.isFetchingModels.collectAsStateWithLifecycle()
     val isTestingConnection by viewModel.isTestingConnection.collectAsStateWithLifecycle()
+    val isBackupBusy by viewModel.isBackupBusy.collectAsStateWithLifecycle()
     val personas by viewModel.personas.collectAsStateWithLifecycle()
     val conversations by viewModel.allConversations.collectAsStateWithLifecycle()
     val docs by viewModel.knowledgeDocuments.collectAsStateWithLifecycle()
@@ -144,7 +153,8 @@ fun SettingsScreen(
     var syncedBaseUrl by remember { mutableStateOf(settings.baseUrl) }
     var syncedDefaultModel by remember { mutableStateOf(settings.defaultModel) }
     var syncedEmbeddingModel by remember { mutableStateOf(settings.embeddingModel) }
-    var pendingBackupJson by remember { mutableStateOf<String?>(null) }
+    var pendingExportArchive by remember { mutableStateOf(true) }
+    var pendingExportPassphrase by remember { mutableStateOf<String?>(null) }
 
     var musicBaseUrl by rememberSaveable { mutableStateOf(settings.musicBaseUrl) }
     var musicSource by rememberSaveable { mutableStateOf(settings.musicSource) }
@@ -180,51 +190,67 @@ fun SettingsScreen(
         musicKeyInput.isNotBlank() ||
         clearMusicKey
 
-    val exportBackupLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/json")
+    val exportArchiveLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
-        val json = pendingBackupJson
-        pendingBackupJson = null
-        if (uri == null || json == null) return@rememberLauncherForActivityResult
-        coroutineScope.launch(Dispatchers.IO) {
-            val result = runCatching {
-                context.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { it.write(json) }
-                    ?: throw IllegalStateException("无法写入备份文件。")
-            }
-            withContext(Dispatchers.Main) {
-                result.onSuccess {
-                    viewModel.recordLastBackupNow()
-                    viewModel.notify("整库备份已导出（不含 API Key）。")
-                }.onFailure {
-                    viewModel.notify(it.message ?: "导出备份失败。")
-                }
-            }
+        val pass = pendingExportPassphrase
+        pendingExportPassphrase = null
+        if (uri == null) return@rememberLauncherForActivityResult
+        viewModel.exportBackupToStream(fullArchive = true, passphrase = pass) {
+            context.contentResolver.openOutputStream(uri)
         }
     }
 
-    var pendingEncryptedImportRaw by remember { mutableStateOf<String?>(null) }
+    val exportJsonBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        val pass = pendingExportPassphrase
+        pendingExportPassphrase = null
+        if (uri == null) return@rememberLauncherForActivityResult
+        viewModel.exportBackupToStream(fullArchive = false, passphrase = pass) {
+            context.contentResolver.openOutputStream(uri)
+        }
+    }
+
+    var pendingEncryptedImport by remember { mutableStateOf<Pair<File, BackupInspection>?>(null) }
     var importPassphraseInput by remember { mutableStateOf("") }
     var showExportPassphraseDialog by remember { mutableStateOf(false) }
     var exportPassphraseInput by remember { mutableStateOf("") }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            pendingEncryptedImport?.first?.let { f -> runCatching { f.delete() } }
+        }
+    }
 
     val importBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         coroutineScope.launch(Dispatchers.IO) {
-            val result = runCatching {
-                AvatarImageHelper.readBoundedUtf8FromUri(context, uri, maxChars = 20_000_000, fallbackName = "backup.json").second
+            val stagedFile = File(context.cacheDir, "backup_import_${UUID.randomUUID()}.tmp")
+            val inspected = runCatching {
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    BackupArchiveEngine.copyStreamBounded(input, stagedFile)
+                } ?: throw IllegalStateException("无法打开所选备份文件。")
+                BackupArchiveEngine.inspectBackupFile(stagedFile)
             }
             withContext(Dispatchers.Main) {
-                result.onSuccess { raw ->
-                    if (BackupCodec.isEncryptedBackup(raw)) {
+                inspected.onSuccess { info ->
+                    if (info.format == BackupImportFormat.ENCRYPTED_ARCHIVE ||
+                        info.format == BackupImportFormat.ENCRYPTED_JSON
+                    ) {
+                        pendingEncryptedImport?.first?.let { old -> runCatching { old.delete() } }
                         importPassphraseInput = ""
-                        pendingEncryptedImportRaw = raw
+                        pendingEncryptedImport = stagedFile to info
                     } else {
-                        viewModel.importFullBackup(raw)
+                        viewModel.importBackupFile(stagedFile, passphrase = null) {
+                            runCatching { stagedFile.delete() }
+                        }
                     }
-                }.onFailure {
-                    viewModel.notify(it.message ?: "读取备份文件失败。")
+                }.onFailure { err ->
+                    runCatching { stagedFile.delete() }
+                    viewModel.notify(err.message ?: "读取备份文件失败。")
                 }
             }
         }
@@ -570,17 +596,20 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         GardenWindowButton(
-                            text = "导出整库备份",
+                            text = if (isBackupBusy) "处理中…" else "导出整库备份",
                             primary = true,
+                            enabled = !isBackupBusy,
                             onClick = {
                                 exportPassphraseInput = ""
+                                pendingExportArchive = true
                                 showExportPassphraseDialog = true
                             },
                             modifier = Modifier.weight(1f)
                         )
                         GardenWindowButton(
                             text = "导入备份恢复",
-                            onClick = { importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
+                            enabled = !isBackupBusy,
+                            onClick = { importBackupLauncher.launch(arrayOf("*/*")) },
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -592,16 +621,32 @@ fun SettingsScreen(
                         containerColor = garden.paperCard,
                         title = { Text("导出整库备份", style = MaterialTheme.typography.titleSmall, color = garden.ink) },
                         text = {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    FilterChip(
+                                        selected = pendingExportArchive,
+                                        onClick = { pendingExportArchive = true },
+                                        label = { Text("完整归档 .qiyi") }
+                                    )
+                                    FilterChip(
+                                        selected = !pendingExportArchive,
+                                        onClick = { pendingExportArchive = false },
+                                        label = { Text("轻量快照 .json") }
+                                    )
+                                }
                                 Text(
-                                    text = "可选设置加密口令（≥4位，使用 AES-256-GCM 认证加密）；留空则导出兼容旧版的明文 JSON。",
+                                    text = if (pendingExportArchive) {
+                                        "完整归档包含数据库、流光日记、书阁标签、聊天图片、角色头像与主题背景，并附 SHA-256 完整性校验。API Key 绝不写入。"
+                                    } else {
+                                        "轻量快照仅导出文字数据、日记、记忆与配置（不含本地图片与背景），体积小且兼容旧版。"
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = garden.muted
                                 )
                                 OutlinedTextField(
                                     value = exportPassphraseInput,
                                     onValueChange = { exportPassphraseInput = it },
-                                    label = { Text("加密口令（可选）") },
+                                    label = { Text("加密口令（可选，≥4 位）") },
                                     singleLine = true,
                                     visualTransformation = PasswordVisualTransformation(),
                                     modifier = Modifier.fillMaxWidth()
@@ -617,22 +662,16 @@ fun SettingsScreen(
                                         return@TextButton
                                     }
                                     showExportPassphraseDialog = false
-                                    viewModel.exportFullBackup { fileName, plainJson ->
-                                        val finalPayload = if (pass.isNotEmpty()) {
-                                            BackupCodec.encryptBackupJson(plainJson, pass)
-                                        } else {
-                                            plainJson
-                                        }
-                                        val finalName = if (pass.isNotEmpty() && !fileName.contains("encrypted")) {
-                                            fileName.replace(".json", "-encrypted.json")
-                                        } else {
-                                            fileName
-                                        }
-                                        pendingBackupJson = finalPayload
-                                        exportBackupLauncher.launch(finalName)
+                                    val dateTag = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
+                                    val encSuffix = if (pass.isNotEmpty()) "-encrypted" else ""
+                                    pendingExportPassphrase = pass.ifEmpty { null }
+                                    if (pendingExportArchive) {
+                                        exportArchiveLauncher.launch("qiyi-backup-$dateTag$encSuffix.qiyi")
+                                    } else {
+                                        exportJsonBackupLauncher.launch("qiyi-backup-$dateTag$encSuffix.json")
                                     }
                                 }
-                            ) { Text("导出", color = garden.bamboo) }
+                            ) { Text("选择保存位置", color = garden.bamboo) }
                         },
                         dismissButton = {
                             TextButton(onClick = { showExportPassphraseDialog = false }) { Text("取消") }
@@ -640,15 +679,23 @@ fun SettingsScreen(
                     )
                 }
 
-                pendingEncryptedImportRaw?.let { encRaw ->
+                pendingEncryptedImport?.let { (stagedFile, inspection) ->
+                    val counts = inspection.manifest?.counts
                     AlertDialog(
-                        onDismissRequest = { pendingEncryptedImportRaw = null },
+                        onDismissRequest = {
+                            pendingEncryptedImport = null
+                            runCatching { stagedFile.delete() }
+                        },
                         containerColor = garden.paperCard,
                         title = { Text("输入备份解密口令", style = MaterialTheme.typography.titleSmall, color = garden.ink) },
                         text = {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text(
-                                    text = "检测到 AES-GCM 加密备份文件，请输入导出时设置的口令。",
+                                    text = if (counts != null) {
+                                        "检测到加密归档包（含 ${counts.conversations} 段对话 · ${counts.memories} 条记忆 · ${counts.diaries} 篇日记 · ${counts.mediaFiles} 个媒体文件），请输入导出时设置的口令。"
+                                    } else {
+                                        "检测到 AES-GCM 加密备份文件，请输入导出时设置的口令。"
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = garden.muted
                                 )
@@ -664,21 +711,25 @@ fun SettingsScreen(
                         },
                         confirmButton = {
                             TextButton(
+                                enabled = !isBackupBusy && importPassphraseInput.trim().isNotEmpty(),
                                 onClick = {
-                                    val decrypted = runCatching {
-                                        BackupCodec.decryptBackupJson(encRaw, importPassphraseInput)
-                                    }
-                                    decrypted.onSuccess { plainJson ->
-                                        pendingEncryptedImportRaw = null
-                                        viewModel.importFullBackup(plainJson)
-                                    }.onFailure { err ->
-                                        viewModel.notify(err.message ?: "解密失败，请核对口令。")
+                                    val pass = importPassphraseInput.trim()
+                                    viewModel.importBackupFile(stagedFile, passphrase = pass) { res ->
+                                        if (res.isSuccess) {
+                                            pendingEncryptedImport = null
+                                            runCatching { stagedFile.delete() }
+                                        }
                                     }
                                 }
-                            ) { Text("解密并恢复", color = garden.bamboo) }
+                            ) { Text(if (isBackupBusy) "解密恢复中…" else "解密并恢复", color = garden.bamboo) }
                         },
                         dismissButton = {
-                            TextButton(onClick = { pendingEncryptedImportRaw = null }) { Text("取消") }
+                            TextButton(
+                                onClick = {
+                                    pendingEncryptedImport = null
+                                    runCatching { stagedFile.delete() }
+                                }
+                            ) { Text("取消") }
                         }
                     )
                 }

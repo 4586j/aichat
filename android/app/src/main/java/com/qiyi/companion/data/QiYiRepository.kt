@@ -24,8 +24,12 @@ import com.qiyi.companion.data.network.AgentPlanState
 import com.qiyi.companion.data.network.AgentPlanStep
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
+import com.qiyi.companion.data.backup.ArchiveWriteStats
+import com.qiyi.companion.data.backup.BackupArchiveEngine
 import com.qiyi.companion.data.backup.BackupCodec
+import com.qiyi.companion.data.backup.BackupImportFormat
 import com.qiyi.companion.data.backup.BackupPayload
+import java.io.OutputStream
 import com.qiyi.companion.data.card.PersonaCardCodec
 import com.qiyi.companion.data.context.ContextCompactionEngine
 import com.qiyi.companion.data.db.AgentAuditLogEntity
@@ -82,6 +86,9 @@ import com.qiyi.companion.data.ssh.SshCommandHistoryStore
 import com.qiyi.companion.data.ssh.SshHostProfile
 import com.qiyi.companion.data.ssh.SshHostStore
 import com.qiyi.companion.data.sync.LanSyncEngine
+import com.qiyi.companion.data.tasks.DueSweepSummary
+import com.qiyi.companion.data.tasks.ScheduledTaskCoordinator
+import com.qiyi.companion.data.tasks.TaskRunOutcome
 import com.qiyi.companion.data.tools.DeterministicToolRegistry
 import com.qiyi.companion.data.usage.UsageAnalytics
 import com.qiyi.companion.data.workshop.CustomHttpToolEngine
@@ -213,6 +220,12 @@ class QiYiRepository(
     private val musicCandidateStore = MusicCandidateStore(appFilesDir)
     val knowledgeTagStore = KnowledgeTagStore(appFilesDir?.let { File(it, "knowledge_tags_v1.json") })
     private val agentPlanStore = AgentPlanStore(appFilesDir)
+    val taskCoordinator: ScheduledTaskCoordinator = ScheduledTaskCoordinator(
+        listTasks = { db.scheduledTaskDao().listAll() },
+        getTaskById = { db.scheduledTaskDao().getById(it) },
+        executeTask = { task -> executeScheduledTaskInternal(task) },
+        stateFile = appFilesDir?.let { File(it, "scheduled_task_state_v1.json") }
+    )
     private val _latestAgentMusicResults = MutableStateFlow<List<MusicTrackEntity>>(emptyList())
     val latestAgentMusicResults: StateFlow<List<MusicTrackEntity>> = _latestAgentMusicResults.asStateFlow()
 
@@ -2681,6 +2694,7 @@ class QiYiRepository(
             createdAt = existing?.createdAt ?: System.currentTimeMillis()
         )
         db.scheduledTaskDao().upsert(entity)
+        taskCoordinator.resetBackoff(entity.id)
         if (appContext != null) {
             ScheduledTaskScheduler.sync(appContext, db.scheduledTaskDao().listAll(), prefs.settings.value.backgroundTasksEnabled)
         }
@@ -2689,12 +2703,34 @@ class QiYiRepository(
 
     suspend fun deleteScheduledTask(id: String) {
         db.scheduledTaskDao().deleteById(id)
+        taskCoordinator.clearState(id)
         if (appContext != null) {
             ScheduledTaskScheduler.sync(appContext, db.scheduledTaskDao().listAll(), prefs.settings.value.backgroundTasksEnabled)
         }
     }
 
+    suspend fun runScheduledTaskCoordinated(
+        taskId: String,
+        force: Boolean,
+        source: String
+    ): TaskRunOutcome = taskCoordinator.runTask(taskId, force = force, source = source)
+
+    suspend fun runDueScheduledTasks(
+        source: String,
+        onTaskSucceeded: ((ScheduledTaskEntity, String) -> Unit)? = null
+    ): DueSweepSummary = taskCoordinator.runDueTasks(source = source, onTaskSucceeded = onTaskSucceeded)
+
     suspend fun runScheduledTaskNow(task: ScheduledTaskEntity): String {
+        return when (val outcome = taskCoordinator.runTask(task.id, force = true, source = "direct")) {
+            is TaskRunOutcome.Succeeded -> outcome.result
+            is TaskRunOutcome.Failed -> throw outcome.error
+            is TaskRunOutcome.Skipped -> throw IllegalStateException(
+                if (outcome.reason == "running") "该定时任务正在执行中，请稍候。" else "定时任务当前无法执行（${outcome.reason}）。"
+            )
+        }
+    }
+
+    private suspend fun executeScheduledTaskInternal(task: ScheduledTaskEntity): String {
         val persona = db.personaDao().getById(task.personaId)
             ?: db.personaDao().listAll().firstOrNull()
             ?: throw IllegalStateException("未找到可用角色。")
@@ -2983,8 +3019,8 @@ class QiYiRepository(
         return remoteMusicClient.searchOnline(cfg.musicBaseUrl, prefs.getMusicApiKey(), query, chosen)
     }
 
-    suspend fun exportFullBackupJson(): String {
-        val payload = BackupPayload(
+    private suspend fun collectFullBackupPayload(): BackupPayload = withContext(Dispatchers.IO) {
+        BackupPayload(
             personas = db.personaDao().listAll(),
             conversations = db.conversationDao().listAll(),
             messages = db.messageDao().listAll(),
@@ -3004,15 +3040,70 @@ class QiYiRepository(
             customHttpTools = db.customHttpToolDao().listAll(),
             miniApps = db.miniAppDao().listAll(),
             miniAppKv = db.miniAppKvDao().listAll(),
-            customThemes = db.customThemeDao().listAll()
+            customThemes = db.customThemeDao().listAll(),
+            extensionRevisions = db.extensionRevisionDao().listAll(),
+            diaries = diaryJournalStore?.listEntries().orEmpty(),
+            knowledgeDocTags = knowledgeTagStore.allDocTagsMap(),
+            conversationScopeTags = knowledgeTagStore.allConversationScopeTagsMap(),
+            userAvatar = prefs.settings.value.userAvatar
         )
-        return BackupCodec.encodeBackup(payload)
     }
 
-    suspend fun importFullBackupJson(rawJson: String): String {
+    suspend fun exportFullBackupJson(): String = withContext(Dispatchers.IO) {
+        BackupCodec.encodeBackup(collectFullBackupPayload())
+    }
+
+    suspend fun exportLightweightBackupToStream(
+        outputStream: OutputStream,
+        passphrase: String? = null
+    ) = withContext(Dispatchers.IO) {
+        val plainJson = BackupCodec.encodeBackup(collectFullBackupPayload())
+        val finalText = if (!passphrase.isNullOrBlank()) {
+            BackupCodec.encryptBackupJson(plainJson, passphrase)
+        } else {
+            plainJson
+        }
+        outputStream.bufferedWriter(Charsets.UTF_8).use { it.write(finalText) }
+    }
+
+    suspend fun exportFullBackupArchive(
+        outputStream: OutputStream,
+        passphrase: String? = null
+    ): ArchiveWriteStats = withContext(Dispatchers.IO) {
+        val payload = collectFullBackupPayload()
+        BackupArchiveEngine.writeArchive(payload, outputStream, passphrase)
+    }
+
+    suspend fun importFullBackupJson(rawJson: String): String = withContext(Dispatchers.IO) {
         val payload = BackupCodec.decodeBackup(rawJson)
+        applyBackupPayload(payload, restoredMediaCount = 0)
+    }
+
+    suspend fun importBackupFile(stagedFile: File, passphrase: String? = null): String = withContext(Dispatchers.IO) {
+        val inspection = BackupArchiveEngine.inspectBackupFile(stagedFile)
+        when (inspection.format) {
+            BackupImportFormat.PLAIN_ARCHIVE, BackupImportFormat.ENCRYPTED_ARCHIVE -> {
+                val filesDir = appFilesDir ?: throw IllegalStateException("本地存储目录未初始化，无法恢复媒体文件。")
+                val result = BackupArchiveEngine.readArchive(stagedFile, filesDir, passphrase)
+                applyBackupPayload(result.payload, restoredMediaCount = result.restoredMediaCount)
+            }
+            BackupImportFormat.PLAIN_JSON, BackupImportFormat.ENCRYPTED_JSON -> {
+                val payload = BackupArchiveEngine.readJsonBackupFile(stagedFile, passphrase)
+                applyBackupPayload(payload, restoredMediaCount = 0)
+            }
+        }
+    }
+
+    private suspend fun applyBackupPayload(payload: BackupPayload, restoredMediaCount: Int): String {
         db.withTransaction {
-            payload.personas.forEach { db.personaDao().upsert(it) }
+            payload.personas.forEach { persona ->
+                val safeAvatar = when {
+                    BackupCodec.isPortableArchivePath(persona.avatar) -> ""
+                    BackupCodec.isDeviceFilePath(persona.avatar) && !File(persona.avatar.removePrefix("file://")).exists() -> ""
+                    else -> persona.avatar
+                }
+                db.personaDao().upsert(persona.copy(avatar = safeAvatar))
+            }
             payload.conversations.forEach { db.conversationDao().upsert(it) }
 
             val oldToNewByConv = HashMap<String, TreeMap<Long, Long>>()
@@ -3021,7 +3112,15 @@ class QiYiRepository(
                 val convMap = oldToNewByConv.getOrPut(convId) { TreeMap() }
                 db.messageDao().deleteByConversation(convId)
                 for (msg in msgs.sortedBy { it.id }) {
-                    val newId = db.messageDao().insert(msg.copy(id = 0L))
+                    val safeImagePaths = if (msg.imagePathsJson.isBlank()) {
+                        ""
+                    } else {
+                        val validPaths = decodeImagePaths(msg.imagePathsJson).filter { path ->
+                            !BackupCodec.isPortableArchivePath(path) && File(path).exists()
+                        }
+                        if (validPaths.isEmpty()) "" else Json.encodeToString(ListSerializer(String.serializer()), validPaths)
+                    }
+                    val newId = db.messageDao().insert(msg.copy(id = 0L, imagePathsJson = safeImagePaths))
                     if (msg.id > 0L) {
                         convMap[msg.id] = newId
                     }
@@ -3062,9 +3161,35 @@ class QiYiRepository(
             payload.customHttpTools.forEach { db.customHttpToolDao().upsert(it) }
             payload.miniApps.forEach { db.miniAppDao().upsert(it) }
             payload.miniAppKv.forEach { db.miniAppKvDao().upsert(it) }
-            payload.customThemes.forEach { db.customThemeDao().upsert(it) }
+            payload.customThemes.forEach { theme ->
+                val safeBg = if (theme.chatBackgroundPath.isNotBlank() &&
+                    !BackupCodec.isPortableArchivePath(theme.chatBackgroundPath) &&
+                    File(theme.chatBackgroundPath).exists()
+                ) theme.chatBackgroundPath else ""
+                db.customThemeDao().upsert(theme.copy(chatBackgroundPath = safeBg))
+            }
+            payload.extensionRevisions.forEach { db.extensionRevisionDao().insert(it) }
         }
-        return "已恢复 ${payload.personas.size} 个角色、${payload.conversations.size} 段对话、${payload.knowledgeDocuments.size} 篇文档、${payload.memories.size} 条记忆、${payload.agentSkills.size} 个技能与 ${payload.miniApps.size} 个小应用。"
+
+        val restoredDiaries = diaryJournalStore?.mergeEntries(payload.diaries) ?: 0
+        knowledgeTagStore.mergeFromBackup(payload.knowledgeDocTags, payload.conversationScopeTags)
+        val incomingUserAvatar = payload.userAvatar.trim()
+        if (incomingUserAvatar.isNotEmpty() && !BackupCodec.isPortableArchivePath(incomingUserAvatar)) {
+            val isFile = BackupCodec.isDeviceFilePath(incomingUserAvatar)
+            if (!isFile || File(incomingUserAvatar.removePrefix("file://")).exists()) {
+                prefs.setUserAvatar(incomingUserAvatar)
+            }
+        }
+
+        return buildString {
+            append("已恢复 ${payload.personas.size} 个角色、${payload.conversations.size} 段对话、${payload.knowledgeDocuments.size} 篇文档、${payload.memories.size} 条记忆")
+            if (restoredDiaries > 0) append("、$restoredDiaries 篇日记")
+            if (restoredMediaCount > 0) append("、$restoredMediaCount 个媒体文件")
+            if (payload.agentSkills.isNotEmpty() || payload.miniApps.isNotEmpty()) {
+                append("、${payload.agentSkills.size} 个技能与 ${payload.miniApps.size} 个小应用")
+            }
+            append("。")
+        }
     }
 
     suspend fun exportConversationMarkdown(conversationId: String): Pair<String, String> {
