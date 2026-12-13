@@ -82,7 +82,14 @@ data class AppSettings(
     val sttBaseUrl: String = "",
     val sttModel: String = "",
     val hasSttApiKey: Boolean = false,
-    val composerSeasonMode: String = "auto" // "auto" | "spring" | "summer" | "autumn" | "winter" | "off"
+    val composerSeasonMode: String = "auto", // "auto" | "spring" | "summer" | "autumn" | "winter" | "off"
+    val userNickname: String = "",
+    val onboardingCompleted: Boolean = false,
+    val proactiveCompanionEnabled: Boolean = true,
+    val quietHoursEnabled: Boolean = true,
+    val quietStartHour: Int = 23,
+    val quietEndHour: Int = 8,
+    val dismissedFollowUpDate: String = ""
 )
 
 /**
@@ -170,8 +177,66 @@ class SecurePreferences(context: Context) {
         sttBaseUrl = plainPrefs.getString(KEY_STT_BASE_URL, "") ?: "",
         sttModel = plainPrefs.getString(KEY_STT_MODEL, "") ?: "",
         hasSttApiKey = getSttApiKey().isNotBlank(),
-        composerSeasonMode = plainPrefs.getString(KEY_COMPOSER_SEASON_MODE, "auto") ?: "auto"
+        composerSeasonMode = plainPrefs.getString(KEY_COMPOSER_SEASON_MODE, "auto") ?: "auto",
+        userNickname = plainPrefs.getString(KEY_USER_NICKNAME, "") ?: "",
+        onboardingCompleted = plainPrefs.getBoolean(KEY_ONBOARDING_COMPLETED, false),
+        proactiveCompanionEnabled = plainPrefs.getBoolean(KEY_PROACTIVE_COMPANION_ENABLED, true),
+        quietHoursEnabled = plainPrefs.getBoolean(KEY_QUIET_HOURS_ENABLED, true),
+        quietStartHour = plainPrefs.getInt(KEY_QUIET_START_HOUR, 23).coerceIn(0, 23),
+        quietEndHour = plainPrefs.getInt(KEY_QUIET_END_HOUR, 8).coerceIn(0, 23),
+        dismissedFollowUpDate = plainPrefs.getString(KEY_DISMISSED_FOLLOWUP_DATE, "") ?: ""
     )
+
+    fun setUserNickname(nickname: String) {
+        val clean = nickname.trim().take(24)
+        plainPrefs.edit().putString(KEY_USER_NICKNAME, clean).apply()
+        _settings.update { it.copy(userNickname = clean) }
+    }
+
+    fun markOnboardingCompleted(nickname: String? = null) {
+        val editor = plainPrefs.edit().putBoolean(KEY_ONBOARDING_COMPLETED, true)
+        val cleanNick = nickname?.trim()?.take(24)
+        if (cleanNick != null) {
+            editor.putString(KEY_USER_NICKNAME, cleanNick)
+        }
+        editor.apply()
+        _settings.update {
+            it.copy(
+                onboardingCompleted = true,
+                userNickname = cleanNick ?: it.userNickname
+            )
+        }
+    }
+
+    fun setCompanionCareSettings(
+        proactiveEnabled: Boolean? = null,
+        quietHoursEnabled: Boolean? = null,
+        quietStartHour: Int? = null,
+        quietEndHour: Int? = null
+    ) {
+        val editor = plainPrefs.edit()
+        if (proactiveEnabled != null) editor.putBoolean(KEY_PROACTIVE_COMPANION_ENABLED, proactiveEnabled)
+        if (quietHoursEnabled != null) editor.putBoolean(KEY_QUIET_HOURS_ENABLED, quietHoursEnabled)
+        val s = quietStartHour?.coerceIn(0, 23)
+        val e = quietEndHour?.coerceIn(0, 23)
+        if (s != null) editor.putInt(KEY_QUIET_START_HOUR, s)
+        if (e != null) editor.putInt(KEY_QUIET_END_HOUR, e)
+        editor.apply()
+        _settings.update {
+            it.copy(
+                proactiveCompanionEnabled = proactiveEnabled ?: it.proactiveCompanionEnabled,
+                quietHoursEnabled = quietHoursEnabled ?: it.quietHoursEnabled,
+                quietStartHour = s ?: it.quietStartHour,
+                quietEndHour = e ?: it.quietEndHour
+            )
+        }
+    }
+
+    fun dismissFollowUpForDate(dateKey: String) {
+        val clean = dateKey.trim().take(16)
+        plainPrefs.edit().putString(KEY_DISMISSED_FOLLOWUP_DATE, clean).apply()
+        _settings.update { it.copy(dismissedFollowUpDate = clean) }
+    }
 
     fun setComposerSeasonMode(mode: String) {
         val clean = if (mode in setOf("auto", "spring", "summer", "autumn", "winter", "off")) mode else "auto"
@@ -820,6 +885,13 @@ class SecurePreferences(context: Context) {
         private const val KEY_STT_MODEL = "stt_model"
         private const val KEY_STT_API_KEY = "stt_api_key"
         private const val KEY_COMPOSER_SEASON_MODE = "composer_season_mode"
+        private const val KEY_USER_NICKNAME = "user_nickname"
+        private const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
+        private const val KEY_PROACTIVE_COMPANION_ENABLED = "proactive_companion_enabled"
+        private const val KEY_QUIET_HOURS_ENABLED = "quiet_hours_enabled"
+        private const val KEY_QUIET_START_HOUR = "quiet_start_hour"
+        private const val KEY_QUIET_END_HOUR = "quiet_end_hour"
+        private const val KEY_DISMISSED_FOLLOWUP_DATE = "dismissed_followup_date"
         const val DEFAULT_PROFILE_ID = "default"
         private val profileJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 

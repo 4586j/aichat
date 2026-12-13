@@ -90,6 +90,32 @@ data class MessageFtsEntity(
     val tokens: String
 )
 
+@Entity(
+    tableName = "message_versions",
+    foreignKeys = [
+        ForeignKey(
+            entity = MessageEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["messageId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index("messageId"), Index("conversationId")]
+)
+data class MessageVersionEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val messageId: Long,
+    val conversationId: String,
+    val versionIndex: Int,
+    val content: String,
+    val reasoning: String = "",
+    val stickerId: String = "",
+    val citationsJson: String = "",
+    val toolTrace: String = "",
+    val isActive: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
 @Entity(tableName = "knowledge_documents")
 data class KnowledgeDocumentEntity(
     @PrimaryKey val id: String,

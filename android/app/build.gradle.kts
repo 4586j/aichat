@@ -14,8 +14,8 @@ android {
         applicationId = "com.qiyi.companion"
         minSdk = 26
         targetSdk = 35
-        versionCode = 27
-        versionName = "1.8.0"
+        versionCode = 28
+        versionName = "1.9.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

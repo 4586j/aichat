@@ -93,6 +93,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.qiyi.companion.data.db.MiniAppEntity
 import com.qiyi.companion.data.media.MusicPlaybackState
 import com.qiyi.companion.ui.QiYiViewModel
+import com.qiyi.companion.ui.onboarding.OnboardingWizardDialog
 import com.qiyi.companion.ui.screens.ChatScreen
 import com.qiyi.companion.ui.screens.CreateGroupChatDialog
 import com.qiyi.companion.ui.screens.HistoryDrawerContent
@@ -312,13 +313,23 @@ private fun QiYiAppRoot(
         }
     }
 
-    LaunchedEffect(Unit) {
+    val streamingByConv by viewModel.streamingByConversation.collectAsStateWithLifecycle()
+    val scheduledTasks by viewModel.scheduledTasks.collectAsStateWithLifecycle()
+    var notificationPrompted by rememberSaveable { mutableStateOf(false) }
+
+    // Defer POST_NOTIFICATIONS prompt until background generation or scheduled tasks are actually active
+    LaunchedEffect(streamingByConv.isNotEmpty(), settings.backgroundTasksEnabled, scheduledTasks.size, settings.onboardingCompleted) {
+        if (notificationPrompted) return@LaunchedEffect
+        val needsNotification = streamingByConv.isNotEmpty() ||
+            (settings.onboardingCompleted && settings.backgroundTasksEnabled && scheduledTasks.any { it.enabled })
+        if (!needsNotification) return@LaunchedEffect
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
                 context,
                 Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) {
+                notificationPrompted = true
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
@@ -587,6 +598,18 @@ private fun QiYiAppRoot(
                 viewModel = viewModel,
                 initialHostId = drawerSshHostId,
                 onDismiss = { showSshFromDrawer = false }
+            )
+        }
+
+        val shouldShowFirstRunOnboarding = !settings.onboardingCompleted &&
+            settings.defaultModel.isBlank() &&
+            !settings.hasApiKey &&
+            personas.isNotEmpty()
+        if (shouldShowFirstRunOnboarding) {
+            OnboardingWizardDialog(
+                viewModel = viewModel,
+                personas = personas,
+                onFinish = {}
             )
         }
 

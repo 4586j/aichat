@@ -35,6 +35,23 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 
+data class MessageRunMetrics(
+    val model: String,
+    val firstTokenMs: Long,
+    val durationMs: Long,
+    val promptTokens: Int,
+    val cachedPromptTokens: Int,
+    val completionTokens: Int,
+    val toolCallCount: Int,
+    val citationCount: Int
+) {
+    val tokensPerSec: Double
+        get() = if (durationMs > 0L) (completionTokens * 1000.0 / durationMs) else 0.0
+
+    val cacheHitPercent: Int
+        get() = if (promptTokens > 0) ((cachedPromptTokens * 100.0 / promptTokens).toInt().coerceIn(0, 100)) else 0
+}
+
 internal class ConversationJobRegistry {
     private val activeJobs = ConcurrentHashMap<String, Job>()
 
@@ -84,6 +101,9 @@ class ChatGenerationManager(
     private val _streamingByConversation = MutableStateFlow<Map<String, StreamingState>>(emptyMap())
     val streamingByConversation: StateFlow<Map<String, StreamingState>> = _streamingByConversation.asStateFlow()
 
+    private val _messageRunMetrics = MutableStateFlow<Map<Long, MessageRunMetrics>>(emptyMap())
+    val messageRunMetrics: StateFlow<Map<Long, MessageRunMetrics>> = _messageRunMetrics.asStateFlow()
+
     private val _notices = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val notices: SharedFlow<String> = _notices.asSharedFlow()
 
@@ -113,7 +133,8 @@ class ChatGenerationManager(
         latestQuery: String,
         isGroupChat: Boolean,
         latestImageDataUris: List<String> = emptyList(),
-        turnMusicNote: String = ""
+        turnMusicNote: String = "",
+        replaceMessageId: Long? = null
     ): Boolean {
         if (responderIds.isEmpty()) return false
         if (jobRegistry.isActive(convId)) return false
@@ -128,12 +149,14 @@ class ChatGenerationManager(
                     val toolSteps = mutableListOf<String>()
                     var latestPlan = AgentPlanState()
                     val startedAt = System.currentTimeMillis()
+                    var firstTokenAt = 0L
                     var promptTok = 0
                     var cachedTok = 0
                     var completionTok = 0
                     var reasoningTok = 0
                     var totalTok = 0
                     var usageFromProvider = false
+                    val isInPlaceRegen = replaceMessageId != null && index == 0
 
                     updateStreamState(
                         convId,
@@ -143,7 +166,8 @@ class ChatGenerationManager(
                             speakerName = persona.name,
                             speakerAvatar = persona.avatar.ifBlank { persona.name.take(1) },
                             content = "",
-                            reasoning = ""
+                            reasoning = "",
+                            statusHint = if (isInPlaceRegen) "正在整理上下文，生成新版本…" else "正在检索书阁与记忆…"
                         )
                     )
                     syncForegroundNotification(persona.name)
@@ -156,7 +180,8 @@ class ChatGenerationManager(
                                 onCompactingStart = {
                                     updateStreamContent(
                                         convId,
-                                        toolTrace = "自动整理早期上下文中…"
+                                        toolTrace = "自动整理早期上下文中…",
+                                        statusHint = "正在整理早期上下文…"
                                     )
                                 }
                             )
@@ -176,10 +201,15 @@ class ChatGenerationManager(
                             latestQuery = latestQuery,
                             isGroupChat = isGroupChat,
                             latestImageDataUris = latestImageDataUris,
-                            turnMusicNote = turnMusicNote
+                            turnMusicNote = turnMusicNote,
+                            excludeMessageId = if (isInPlaceRegen) replaceMessageId else null
                         )
                     }
                     val promptMessages = promptContext.messages
+                    updateStreamContent(
+                        convId,
+                        statusHint = if (isInPlaceRegen) "正在生成新版本回答…" else "正在等待模型响应…"
+                    )
 
                     try {
                         val settingsNow = repository.settings.value
@@ -232,11 +262,22 @@ class ChatGenerationManager(
                         ).collect { chunk ->
                             when (chunk) {
                                 is StreamChunk.ContentDelta -> {
+                                    if (firstTokenAt == 0L) {
+                                        firstTokenAt = System.currentTimeMillis()
+                                        updateStreamContent(
+                                            convId,
+                                            statusHint = if (isInPlaceRegen) "正在生成新版本…" else "正在生成回答…"
+                                        )
+                                    }
                                     contentBuilder.append(chunk.text)
                                     pendingUiContent = true
                                     flushStreamUi(force = false)
                                 }
                                 is StreamChunk.ReasoningDelta -> {
+                                    if (firstTokenAt == 0L) {
+                                        firstTokenAt = System.currentTimeMillis()
+                                        updateStreamContent(convId, statusHint = "正在思考中…")
+                                    }
                                     reasoningBuilder.append(chunk.text)
                                     pendingUiReasoning = true
                                     flushStreamUi(force = false)
@@ -322,16 +363,27 @@ class ChatGenerationManager(
                             } else {
                                 ""
                             }
-                            val savedMsgId = repository.saveAssistantMessage(
-                                conversationId = convId,
-                                content = finalContent.ifEmpty { "（模型未返回正文）" },
-                                reasoning = finalReasoning,
-                                senderPersonaId = persona.id,
-                                senderName = persona.name,
-                                stickerId = matchedSticker,
-                                citationsJson = promptContext.citationsJson,
-                                toolTrace = toolSteps.joinToString("\n")
-                            )
+                            val savedMsgId = if (isInPlaceRegen) {
+                                repository.appendAssistantMessageVersion(
+                                    targetMessageId = replaceMessageId!!,
+                                    content = finalContent.ifEmpty { "（模型未返回正文）" },
+                                    reasoning = finalReasoning,
+                                    stickerId = matchedSticker,
+                                    citationsJson = promptContext.citationsJson,
+                                    toolTrace = toolSteps.joinToString("\n")
+                                )
+                            } else {
+                                repository.saveAssistantMessage(
+                                    conversationId = convId,
+                                    content = finalContent.ifEmpty { "（模型未返回正文）" },
+                                    reasoning = finalReasoning,
+                                    senderPersonaId = persona.id,
+                                    senderName = persona.name,
+                                    stickerId = matchedSticker,
+                                    citationsJson = promptContext.citationsJson,
+                                    toolTrace = toolSteps.joinToString("\n")
+                                )
+                            }
                             if (latestPlan.steps.isNotEmpty()) {
                                 repository.saveMessagePlan(
                                     savedMsgId,
@@ -345,10 +397,11 @@ class ChatGenerationManager(
                             val estComp = if (usageFromProvider && completionTok > 0) completionTok
                             else (UsageAnalytics.estimateTextTokens(finalContent) + estReasoning).coerceAtLeast(1)
                             val estTotal = if (usageFromProvider && totalTok > 0) totalTok else (estPrompt + estComp)
+                            val effectiveModel = repository.effectiveModelFor(persona)
                             repository.recordUsage(
                                 conversationId = convId,
                                 personaId = persona.id,
-                                model = repository.effectiveModelFor(persona),
+                                model = effectiveModel,
                                 promptTokens = estPrompt,
                                 cachedPromptTokens = cachedTok,
                                 completionTokens = estComp,
@@ -357,11 +410,38 @@ class ChatGenerationManager(
                                 durationMs = elapsedMs,
                                 source = if (usageFromProvider) "provider" else "estimated"
                             )
+                            val citeCount = runCatching {
+                                com.qiyi.companion.data.knowledge.KnowledgeEngine
+                                    .decodeCitations(promptContext.citationsJson)
+                                    .count { it.memoryIds.isEmpty() }
+                            }.getOrDefault(0)
+                            val firstMs = if (firstTokenAt > startedAt) (firstTokenAt - startedAt) else elapsedMs
+                            _messageRunMetrics.update { map ->
+                                val next = LinkedHashMap<Long, MessageRunMetrics>()
+                                val existing = map.entries.toList()
+                                val trimFrom = (existing.size - 199).coerceAtLeast(0)
+                                for (k in trimFrom until existing.size) {
+                                    next[existing[k].key] = existing[k].value
+                                }
+                                next[savedMsgId] = MessageRunMetrics(
+                                    model = effectiveModel,
+                                    firstTokenMs = firstMs,
+                                    durationMs = elapsedMs,
+                                    promptTokens = estPrompt,
+                                    cachedPromptTokens = cachedTok,
+                                    completionTokens = estComp,
+                                    toolCallCount = toolSteps.size,
+                                    citationCount = citeCount
+                                )
+                                next
+                            }
                         }
                     } catch (cancel: CancellationException) {
                         val partialContent = contentBuilder.toString().trim()
                         val partialReasoning = reasoningBuilder.toString().trim()
-                        if (partialContent.isNotEmpty()) {
+                        if (isInPlaceRegen) {
+                            _notices.tryEmit("已停止重新生成，原回答保持不变。")
+                        } else if (partialContent.isNotEmpty()) {
                             withContext(NonCancellable) {
                                 runCatching {
                                     repository.saveAssistantMessage(
@@ -374,12 +454,14 @@ class ChatGenerationManager(
                                     )
                                 }
                             }
+                            _notices.tryEmit("已停止生成。")
+                        } else {
+                            _notices.tryEmit("已停止生成。")
                         }
-                        _notices.tryEmit("已停止生成。")
                         throw cancel
                     } catch (err: ModelServiceException) {
                         val partialContent = contentBuilder.toString().trim()
-                        if (partialContent.isNotEmpty()) {
+                        if (!isInPlaceRegen && partialContent.isNotEmpty()) {
                             repository.saveAssistantMessage(
                                 conversationId = convId,
                                 content = "$partialContent\n\n（连接中断，已保留已生成内容）",
@@ -389,7 +471,7 @@ class ChatGenerationManager(
                                 toolTrace = toolSteps.joinToString("\n")
                             )
                         }
-                        if (err.isQuotaLimit) {
+                        if (err.isQuotaLimit && !isInPlaceRegen) {
                             val waitSeconds = (err.retryAfterSeconds ?: 60L).coerceIn(5L, 600L)
                             _quotaCheckpoints.tryEmit(
                                 QuotaCheckpointState(
@@ -403,12 +485,13 @@ class ChatGenerationManager(
                             )
                             return@launch
                         } else {
-                            _notices.tryEmit(err.message ?: "生成回复失败，请检查网络或模型配置。")
+                            val suffix = if (isInPlaceRegen) "（原回答已完整保留）" else ""
+                            _notices.tryEmit((err.message ?: "生成回复失败，请检查网络或模型配置。") + suffix)
                             return@launch
                         }
                     } catch (err: Exception) {
                         val partialContent = contentBuilder.toString().trim()
-                        if (partialContent.isNotEmpty()) {
+                        if (!isInPlaceRegen && partialContent.isNotEmpty()) {
                             repository.saveAssistantMessage(
                                 conversationId = convId,
                                 content = "$partialContent\n\n（网络异常，已保留已生成内容）",
@@ -418,7 +501,8 @@ class ChatGenerationManager(
                                 toolTrace = toolSteps.joinToString("\n")
                             )
                         }
-                        _notices.tryEmit(err.message ?: "生成回复失败，请检查网络或模型配置。")
+                        val suffix = if (isInPlaceRegen) "（原回答已完整保留）" else ""
+                        _notices.tryEmit((err.message ?: "生成回复失败，请检查网络或模型配置。") + suffix)
                         return@launch
                     }
                 }
@@ -450,14 +534,16 @@ class ChatGenerationManager(
         convId: String,
         content: String? = null,
         reasoning: String? = null,
-        toolTrace: String? = null
+        toolTrace: String? = null,
+        statusHint: String? = null
     ) {
         _streamingByConversation.update { map ->
             val prev = map[convId] ?: return@update map
             map + (convId to prev.copy(
                 content = content ?: prev.content,
                 reasoning = reasoning ?: prev.reasoning,
-                toolTrace = toolTrace ?: prev.toolTrace
+                toolTrace = toolTrace ?: prev.toolTrace,
+                statusHint = statusHint ?: prev.statusHint
             ))
         }
     }

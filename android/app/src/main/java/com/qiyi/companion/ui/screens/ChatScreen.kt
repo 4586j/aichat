@@ -11,6 +11,9 @@ import com.qiyi.companion.data.QiYiRepository
 import com.qiyi.companion.data.media.GardenCardImageExporter
 import com.qiyi.companion.data.media.VoiceAssistantEngine
 import com.qiyi.companion.data.chat.ChatDraft
+import com.qiyi.companion.data.chat.MessageRunMetrics
+import com.qiyi.companion.data.chat.MessageVersionSummary
+import com.qiyi.companion.ui.chat.AssistantMessageActionStrip
 import com.qiyi.companion.ui.chat.rememberAsyncBitmap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -150,7 +153,10 @@ import com.qiyi.companion.data.db.PersonaEntity
 import com.qiyi.companion.data.agent.DocumentExporter
 import com.qiyi.companion.data.agent.UserQuestionTicket
 import com.qiyi.companion.data.knowledge.CitationItem
+import com.qiyi.companion.data.knowledge.CompanionFollowUpCard
+import com.qiyi.companion.data.knowledge.CompanionFollowUpPlanner
 import com.qiyi.companion.data.knowledge.KnowledgeEngine
+import com.qiyi.companion.ui.onboarding.OnboardingWizardDialog
 import com.qiyi.companion.data.media.AvatarImageHelper
 import com.qiyi.companion.data.media.musicSourceLabel
 import com.qiyi.companion.data.media.StickerCard
@@ -204,6 +210,8 @@ fun ChatScreen(
     val hasEarlier = windowReady && window.hasEarlier
     val hasNewer = windowReady && window.hasNewer
     val highlightedMessageId by viewModel.highlightedMessageId.collectAsStateWithLifecycle()
+    val messageVersionSummaries by viewModel.messageVersionSummaries.collectAsStateWithLifecycle()
+    val messageRunMetrics by viewModel.messageRunMetrics.collectAsStateWithLifecycle()
     val currentStream by viewModel.streaming.collectAsStateWithLifecycle()
     val streaming = if (currentStream.conversationId == activeConversationId) currentStream else StreamingState()
     val quotaCheckpoint by viewModel.quotaCheckpoint.collectAsStateWithLifecycle()
@@ -222,6 +230,7 @@ fun ChatScreen(
     val agentSkills by viewModel.agentSkills.collectAsStateWithLifecycle()
     val mcpServers by viewModel.mcpServers.collectAsStateWithLifecycle()
     val miniApps by viewModel.miniApps.collectAsStateWithLifecycle()
+    val memories by viewModel.memories.collectAsStateWithLifecycle()
     val musicState by viewModel.musicState.collectAsStateWithLifecycle()
     val activeApprovals = remember(pendingApprovals, activeConversationId) {
         pendingApprovals.values
@@ -258,6 +267,7 @@ fun ChatScreen(
     var showExtensionsSheet by remember { mutableStateOf(false) }
     var showContextSheet by remember { mutableStateOf(false) }
     var showModelSwitchSheet by remember { mutableStateOf(false) }
+    var showQuickSetupWizard by remember { mutableStateOf(false) }
     var personaMenuExpanded by remember { mutableStateOf(false) }
     var lightboxImagePath by remember { mutableStateOf<String?>(null) }
     var recalled by remember(draftKey) { mutableStateOf<Pair<String?, List<String>>?>(null) }
@@ -1092,10 +1102,34 @@ fun ChatScreen(
                 }
                 if (windowReady && messages.isEmpty() && !streaming.isStreaming) {
                     item(key = "welcome") {
+                        val followUpCard = remember(
+                            memories,
+                            activePersonaId,
+                            settings.userNickname,
+                            settings.proactiveCompanionEnabled,
+                            settings.quietHoursEnabled,
+                            settings.quietStartHour,
+                            settings.quietEndHour,
+                            settings.dismissedFollowUpDate
+                        ) {
+                            CompanionFollowUpPlanner.planFollowUp(
+                                memories = memories,
+                                personaId = activePersonaId,
+                                userNickname = settings.userNickname,
+                                enabled = settings.proactiveCompanionEnabled,
+                                quietHoursEnabled = settings.quietHoursEnabled,
+                                quietStartHour = settings.quietStartHour,
+                                quietEndHour = settings.quietEndHour,
+                                dismissedDateKey = settings.dismissedFollowUpDate
+                            )
+                        }
                         WelcomeCard(
                             persona = activePersona,
                             effectiveModel = effectiveModel,
                             isGroup = isGroup,
+                            followUpCard = if (isGroup) null else followUpCard,
+                            onDismissFollowUp = { viewModel.dismissFollowUpToday() },
+                            onOpenQuickSetup = { showQuickSetupWizard = true },
                             onSelectPrompt = { promptText -> viewModel.updateDraftText(promptText) }
                         )
                     }
@@ -1134,6 +1168,9 @@ fun ChatScreen(
                             viewModel.notify("已复制到剪贴板")
                         },
                         onRegenerate = { viewModel.regenerateAssistantMessage(msg) },
+                        versionSummary = messageVersionSummaries[msg.id],
+                        runMetrics = messageRunMetrics[msg.id],
+                        onSwitchVersion = { delta -> viewModel.switchMessageVersion(msg.id, delta) },
                         onRetry = if (msg.role == "user" && msg.id == messages.lastOrNull()?.id &&
                             !streaming.isStreaming && draftKey !in preparingTurns && quotaCheckpoint == null
                         ) ({ viewModel.retryLastQuestion(msg) }) else null,
@@ -2130,7 +2167,7 @@ fun ChatScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "修改后将删除该消息之后的旧回复，并重新生成回答。",
+                        text = "若该消息后已有回复，将自动创建新分支重发，原对话与旧回复完整保留。",
                         style = MaterialTheme.typography.labelSmall,
                         color = garden.muted
                     )
@@ -2493,6 +2530,14 @@ fun ChatScreen(
         )
     }
 
+    if (showQuickSetupWizard && personas.isNotEmpty()) {
+        OnboardingWizardDialog(
+            viewModel = viewModel,
+            personas = personas,
+            onFinish = { showQuickSetupWizard = false }
+        )
+    }
+
     lightboxImagePath?.let { path ->
         ImageLightboxDialog(
             imagePath = path,
@@ -2706,6 +2751,9 @@ private fun WelcomeCard(
     persona: PersonaEntity?,
     effectiveModel: String,
     isGroup: Boolean,
+    followUpCard: CompanionFollowUpCard? = null,
+    onDismissFollowUp: () -> Unit = {},
+    onOpenQuickSetup: () -> Unit = {},
     onSelectPrompt: (String) -> Unit = {}
 ) {
     val garden = LocalGardenColors.current
@@ -2784,15 +2832,63 @@ private fun WelcomeCard(
             }
         }
 
+        if (followUpCard != null) {
+            Spacer(Modifier.height(14.dp))
+            Surface(
+                shape = IosSquircleShape(16.dp),
+                color = garden.bambooSoft.copy(alpha = 0.55f),
+                border = BorderStroke(0.7.dp, garden.bamboo.copy(alpha = 0.35f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = followUpCard.badge,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = garden.bambooDark,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = followUpCard.greeting,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = garden.ink
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TextButton(
+                            onClick = onDismissFollowUp,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                        ) {
+                            Text("今日忽略", style = MaterialTheme.typography.labelSmall, color = garden.muted)
+                        }
+                        TextButton(
+                            onClick = { onSelectPrompt(followUpCard.draftPrompt) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+                        ) {
+                            Text("聊聊这件事", style = MaterialTheme.typography.labelSmall, color = garden.bambooDark, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        }
+
         if (!isGroup && effectiveModel.isBlank()) {
             Spacer(Modifier.height(16.dp))
             Surface(
                 shape = IosSquircleShape(14.dp),
                 color = garden.cinnabarSoft.copy(alpha = 0.7f),
-                border = BorderStroke(0.6.dp, garden.cinnabar.copy(alpha = 0.35f))
+                border = BorderStroke(0.6.dp, garden.cinnabar.copy(alpha = 0.35f)),
+                modifier = Modifier
+                    .clip(IosSquircleShape(14.dp))
+                    .clickable { onOpenQuickSetup() }
             ) {
                 Text(
-                    text = "提示：前往顶部「设置」填写模型 Base URL、API Key 与默认模型 ID 即可开聊。",
+                    text = "尚未配置模型 · 点击快速完成 3 步连接，或前往「设置」填写 Base URL 与 API Key。",
                     style = MaterialTheme.typography.labelSmall,
                     color = garden.cinnabar,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
@@ -2813,6 +2909,9 @@ private fun MessageBubble(
     onShowMemories: (List<String>) -> Unit,
     onCopy: () -> Unit,
     onRegenerate: () -> Unit,
+    versionSummary: MessageVersionSummary? = null,
+    runMetrics: MessageRunMetrics? = null,
+    onSwitchVersion: (Int) -> Unit = {},
     onRetry: (() -> Unit)?,
     onWriteMail: () -> Unit,
     onPreviewImage: (String) -> Unit,
@@ -3297,42 +3396,20 @@ private fun MessageBubble(
 
             Spacer(Modifier.height(6.dp))
 
-            // Clean Gemini-style minimal action icon strip
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(onClick = onCopy, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.ContentCopy, contentDescription = "复制", modifier = Modifier.size(16.dp), tint = garden.muted)
-                }
-                IconButton(onClick = onToggleSpeak, modifier = Modifier.size(32.dp)) {
-                    Icon(
-                        imageVector = if (isSpeaking) Icons.Default.StopCircle else Icons.AutoMirrored.Filled.VolumeUp,
-                        contentDescription = if (isSpeaking) "停止朗读" else "语音朗读",
-                        modifier = Modifier.size(17.dp),
-                        tint = if (isSpeaking) garden.cinnabar else garden.muted
-                    )
-                }
-                IconButton(onClick = onRegenerate, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.Refresh, contentDescription = "在新分支重新生成", modifier = Modifier.size(17.dp), tint = garden.muted)
-                }
-                IconButton(onClick = onBranch, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.AutoMirrored.Filled.CallSplit, contentDescription = "从此分支", modifier = Modifier.size(17.dp), tint = garden.muted)
-                }
-                IconButton(onClick = onRemember, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.BookmarkAdd, contentDescription = "记入长期记忆", modifier = Modifier.size(17.dp), tint = garden.muted)
-                }
-                IconButton(onClick = onArchiveToKnowledge, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.LibraryBooks, contentDescription = "归档入书阁", modifier = Modifier.size(16.dp), tint = garden.muted)
-                }
-                IconButton(onClick = onShareCardImage, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.PhotoLibrary, contentDescription = "生成宣纸长图分享", modifier = Modifier.size(16.dp), tint = garden.muted)
-                }
-                IconButton(onClick = onWriteMail, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.MailOutline, contentDescription = "写成邮件", modifier = Modifier.size(17.dp), tint = garden.muted)
-                }
-            }
+            AssistantMessageActionStrip(
+                isSpeaking = isSpeaking,
+                versionSummary = versionSummary,
+                runMetrics = runMetrics,
+                onSwitchVersion = onSwitchVersion,
+                onCopy = onCopy,
+                onToggleSpeak = onToggleSpeak,
+                onRegenerate = onRegenerate,
+                onBranch = onBranch,
+                onRemember = onRemember,
+                onArchiveToKnowledge = onArchiveToKnowledge,
+                onShareCardImage = onShareCardImage,
+                onWriteMail = onWriteMail
+            )
         }
     }
 }
@@ -3371,7 +3448,7 @@ private fun StreamingBubble(
                 color = garden.bambooSoft
             ) {
                 Text(
-                    text = if (streaming.content.isBlank()) "思考中…" else "回应中…",
+                    text = streaming.statusHint.ifBlank { if (streaming.content.isBlank()) "思考中…" else "回应中…" },
                     fontSize = 10.5.sp,
                     fontWeight = FontWeight.Medium,
                     color = garden.bamboo,
@@ -3422,7 +3499,7 @@ private fun StreamingBubble(
             )
         } else {
             Text(
-                text = "正在组织回复…",
+                text = streaming.statusHint.ifBlank { "正在组织回复…" },
                 style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, lineHeight = 24.sp),
                 color = garden.muted
             )

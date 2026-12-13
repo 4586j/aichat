@@ -13,6 +13,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ConversationEntity::class,
         MessageEntity::class,
         MessageFtsEntity::class,
+        MessageVersionEntity::class,
         ChatDraftEntity::class,
         KnowledgeDocumentEntity::class,
         KnowledgeChunkEntity::class,
@@ -36,7 +37,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CustomThemeEntity::class,
         ExtensionRevisionEntity::class
     ],
-    version = 14,
+    version = 15,
     exportSchema = true
 )
 abstract class QiYiDatabase : RoomDatabase() {
@@ -44,6 +45,7 @@ abstract class QiYiDatabase : RoomDatabase() {
     abstract fun conversationDao(): ConversationDao
     abstract fun messageDao(): MessageDao
     abstract fun messageFtsDao(): MessageFtsDao
+    abstract fun messageVersionDao(): MessageVersionDao
     abstract fun chatDraftDao(): ChatDraftDao
     abstract fun knowledgeDao(): KnowledgeDao
     abstract fun memoryDao(): MemoryDao
@@ -500,6 +502,31 @@ abstract class QiYiDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_14_15 = object : Migration(14, 15) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `message_versions` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `messageId` INTEGER NOT NULL,
+                        `conversationId` TEXT NOT NULL,
+                        `versionIndex` INTEGER NOT NULL,
+                        `content` TEXT NOT NULL,
+                        `reasoning` TEXT NOT NULL,
+                        `stickerId` TEXT NOT NULL,
+                        `citationsJson` TEXT NOT NULL,
+                        `toolTrace` TEXT NOT NULL,
+                        `isActive` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        FOREIGN KEY(`messageId`) REFERENCES `messages`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_message_versions_messageId` ON `message_versions` (`messageId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_message_versions_conversationId` ON `message_versions` (`conversationId`)")
+            }
+        }
+
         fun getInstance(context: Context): QiYiDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -520,7 +547,8 @@ abstract class QiYiDatabase : RoomDatabase() {
                         MIGRATION_10_11,
                         MIGRATION_11_12,
                         MIGRATION_12_13,
-                        MIGRATION_13_14
+                        MIGRATION_13_14,
+                        MIGRATION_14_15
                     )
                     .build()
                     .also { instance = it }

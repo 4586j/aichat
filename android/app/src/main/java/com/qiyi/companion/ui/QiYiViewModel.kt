@@ -16,6 +16,8 @@ import com.qiyi.companion.data.agent.UserQuestionAnswer
 import com.qiyi.companion.data.agent.UserQuestionTicket
 import com.qiyi.companion.data.agent.WebSearchResult
 import com.qiyi.companion.data.chat.ChatGenerationManager
+import com.qiyi.companion.data.chat.MessageRunMetrics
+import com.qiyi.companion.data.chat.MessageVersionSummary
 import com.qiyi.companion.data.context.ContextCompactionEngine
 import com.qiyi.companion.data.context.ContextUsageSnapshot
 import com.qiyi.companion.data.network.AgentPlanState
@@ -88,7 +90,8 @@ data class StreamingState(
     val content: String = "",
     val reasoning: String = "",
     val toolTrace: String = "",
-    val plan: AgentPlanState = AgentPlanState()
+    val plan: AgentPlanState = AgentPlanState(),
+    val statusHint: String = ""
 )
 
 data class QuotaCheckpointState(
@@ -295,6 +298,21 @@ class QiYiViewModel(
             expanded?.withTail(tail) ?: tail
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MessageWindow())
+
+    val messageRunMetrics: StateFlow<Map<Long, MessageRunMetrics>> = generationManager.messageRunMetrics
+
+    val messageVersionSummaries: StateFlow<Map<Long, MessageVersionSummary>> =
+        _activeConversationId.flatMapLatest { id ->
+            if (id.isNullOrBlank()) flowOf(emptyMap())
+            else repository.observeMessageVersionSummaries(id)
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    fun switchMessageVersion(messageId: Long, delta: Int) {
+        viewModelScope.launch {
+            runCatching { repository.switchMessageVersion(messageId, delta) }
+                .onFailure { notify(it.message ?: "切换回答版本失败。") }
+        }
+    }
 
     fun clearHighlightedMessage() {
         _highlightedMessageId.value = null
@@ -661,12 +679,23 @@ class QiYiViewModel(
                 require(responders.isNotEmpty() && responders.all { repository.effectiveModelFor(it).isNotBlank() }) {
                     "请先配置角色和模型。"
                 }
-                val target = if (branch) repository.branchConversation(id, question.id) else conv
-                if (branch) {
-                    if (_activeConversationId.value == id) _activeConversationId.value = target.id
-                    notify("正在新分支重新生成，原对话已保留。")
+                val canReplaceInPlace = branch && message.role == "assistant" && repository.isLatest(message)
+                if (canReplaceInPlace) {
+                    runResponderQueue(
+                        convId = conv.id,
+                        responderIds = responders.map { it.id },
+                        latestQuery = query,
+                        isGroupChat = conv.isGroup,
+                        replaceMessageId = message.id
+                    )
+                } else {
+                    val target = if (branch) repository.branchConversation(id, question.id) else conv
+                    if (branch) {
+                        if (_activeConversationId.value == id) _activeConversationId.value = target.id
+                        notify("正在新分支重新生成，原对话已保留。")
+                    }
+                    runResponderQueue(target.id, responders.map { it.id }, query, conv.isGroup)
                 }
-                runResponderQueue(target.id, responders.map { it.id }, query, conv.isGroup)
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
@@ -687,9 +716,20 @@ class QiYiViewModel(
         if (clean.isEmpty()) return
         viewModelScope.launch {
             val conv = repository.getConversation(convId) ?: return@launch
+            val isLatestMsg = repository.isLatest(message)
             runCatching {
-                repository.editUserMessageAndTruncateAfter(convId, message, clean)
-            }.onSuccess {
+                if (isLatestMsg) {
+                    repository.editUserMessageAndTruncateAfter(convId, message, clean)
+                    convId
+                } else {
+                    val branched = repository.editUserMessageInNewBranch(convId, message, clean)
+                    if (_activeConversationId.value == convId) {
+                        _activeConversationId.value = branched.id
+                    }
+                    notify("已在新分支重发修改后的消息，原对话已保留。")
+                    branched.id
+                }
+            }.onSuccess { targetConvId ->
                 val responderIds = if (conv.isGroup) {
                     val pIds = conv.participantIds.split(",").map { it.trim() }.filter { it.isNotEmpty() }
                     pIds.ifEmpty { listOf(conv.personaId) }
@@ -697,7 +737,7 @@ class QiYiViewModel(
                     listOf(conv.personaId)
                 }
                 runResponderQueue(
-                    convId = convId,
+                    convId = targetConvId,
                     responderIds = responderIds,
                     latestQuery = QiYiRepository.stripAttachmentBlocks(clean),
                     isGroupChat = conv.isGroup
@@ -802,7 +842,8 @@ class QiYiViewModel(
         latestQuery: String,
         isGroupChat: Boolean,
         latestImageDataUris: List<String> = emptyList(),
-        turnMusicNote: String = ""
+        turnMusicNote: String = "",
+        replaceMessageId: Long? = null
     ) {
         val started = generationManager.startResponderQueue(
             convId = convId,
@@ -810,7 +851,8 @@ class QiYiViewModel(
             latestQuery = latestQuery,
             isGroupChat = isGroupChat,
             latestImageDataUris = latestImageDataUris,
-            turnMusicNote = turnMusicNote
+            turnMusicNote = turnMusicNote,
+            replaceMessageId = replaceMessageId
         )
         if (!started) notify("当前对话忙碌，未开始新回复。")
     }
@@ -1150,6 +1192,29 @@ class QiYiViewModel(
     fun setThemeMode(mode: GardenThemeMode) {
         repository.setThemeMode(mode)
         notify("已切换至「${mode.label}」主题")
+    }
+
+    fun setUserNickname(nickname: String) {
+        repository.setUserNickname(nickname)
+        notify(if (nickname.isBlank()) "已清除称呼设置。" else "伙伴今后会称呼你为「${nickname.trim()}」。")
+    }
+
+    fun completeOnboarding(nickname: String? = null) {
+        repository.completeOnboarding(nickname)
+    }
+
+    fun setCompanionCareSettings(
+        proactiveEnabled: Boolean? = null,
+        quietHoursEnabled: Boolean? = null,
+        quietStartHour: Int? = null,
+        quietEndHour: Int? = null
+    ) {
+        repository.setCompanionCareSettings(proactiveEnabled, quietHoursEnabled, quietStartHour, quietEndHour)
+    }
+
+    fun dismissFollowUpToday() {
+        val today = com.qiyi.companion.data.knowledge.CompanionFollowUpPlanner.todayDateKey()
+        repository.dismissFollowUpForDate(today)
     }
 
     fun setUserAvatar(avatar: String) {

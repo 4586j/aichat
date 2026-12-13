@@ -1236,6 +1236,72 @@ fun SettingsScreen(
                     )
                     HorizontalDivider(color = garden.lineSoft, modifier = Modifier.padding(vertical = 6.dp))
                     SettingsToggleRow(
+                        title = "主动轻续聊提醒（纯本地）",
+                        subtitle = "结合近 7 天计划/事件记忆在新对话轻声续聊，零额外模型消耗",
+                        checked = settings.proactiveCompanionEnabled,
+                        onCheckedChange = { viewModel.setCompanionCareSettings(proactiveEnabled = it) }
+                    )
+                    if (settings.proactiveCompanionEnabled) {
+                        Spacer(Modifier.height(6.dp))
+                        SettingsToggleRow(
+                            title = "免打扰时段（${settings.quietStartHour}:00 - ${settings.quietEndHour}:00）",
+                            subtitle = "夜间休息时段不展示主动续聊提醒卡片",
+                            checked = settings.quietHoursEnabled,
+                            onCheckedChange = { viewModel.setCompanionCareSettings(quietHoursEnabled = it) }
+                        )
+                        if (settings.quietHoursEnabled) {
+                            Spacer(Modifier.height(6.dp))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                listOf(
+                                    Triple(22, 8, "22:00 - 08:00"),
+                                    Triple(23, 8, "23:00 - 08:00"),
+                                    Triple(0, 7, "00:00 - 07:00")
+                                ).forEach { (startH, endH, label) ->
+                                    val selected = settings.quietStartHour == startH && settings.quietEndHour == endH
+                                    FilterChip(
+                                        selected = selected,
+                                        onClick = {
+                                            viewModel.setCompanionCareSettings(
+                                                quietStartHour = startH,
+                                                quietEndHour = endH
+                                            )
+                                        },
+                                        label = { Text(label, style = MaterialTheme.typography.labelSmall) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    HorizontalDivider(color = garden.lineSoft, modifier = Modifier.padding(vertical = 6.dp))
+                    run {
+                        var nickDraft by remember(settings.userNickname) { mutableStateOf(settings.userNickname) }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = nickDraft,
+                                onValueChange = { nickDraft = it.take(24) },
+                                label = { Text("伙伴对我的称呼（可选）") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                enabled = nickDraft.trim() != settings.userNickname,
+                                onClick = { viewModel.setUserNickname(nickDraft) }
+                            ) {
+                                Text("保存", color = garden.bamboo)
+                            }
+                        }
+                    }
+                    HorizontalDivider(color = garden.lineSoft, modifier = Modifier.padding(vertical = 6.dp))
+                    SettingsToggleRow(
                         title = "长对话自动上下文压缩",
                         subtitle = "上下文占用达 75% 或接近 36 条窗口边界时，自动折叠早期对话为结构化交接摘要（保留近 6 条原文）",
                         checked = settings.autoCompactContext,

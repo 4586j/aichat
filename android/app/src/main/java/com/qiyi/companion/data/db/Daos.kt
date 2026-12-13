@@ -138,6 +138,19 @@ interface MessageDao {
 
     @Insert
     suspend fun insertAll(messages: List<MessageEntity>)
+
+    @Query("""UPDATE messages
+        SET content = :content, reasoning = :reasoning, stickerId = :stickerId,
+            citationsJson = :citationsJson, toolTrace = :toolTrace
+        WHERE id = :id""")
+    suspend fun updateAssistantContent(
+        id: Long,
+        content: String,
+        reasoning: String,
+        stickerId: String,
+        citationsJson: String,
+        toolTrace: String
+    )
 }
 
 data class MessageCounts(val total: Int, val compacted: Int)
@@ -187,6 +200,33 @@ interface MessageFtsDao {
         sinceEpochMs: Long,
         limit: Int
     ): List<MessageEntity>
+}
+
+@Dao
+interface MessageVersionDao {
+    @Query("SELECT * FROM message_versions WHERE conversationId = :conversationId ORDER BY messageId ASC, versionIndex ASC, id ASC")
+    fun observeByConversation(conversationId: String): Flow<List<MessageVersionEntity>>
+
+    @Query("SELECT * FROM message_versions WHERE messageId = :messageId ORDER BY versionIndex ASC, id ASC")
+    suspend fun listByMessage(messageId: Long): List<MessageVersionEntity>
+
+    @Query("SELECT * FROM message_versions ORDER BY id ASC")
+    suspend fun listAll(): List<MessageVersionEntity>
+
+    @Insert
+    suspend fun insert(version: MessageVersionEntity): Long
+
+    @Insert
+    suspend fun insertAll(versions: List<MessageVersionEntity>)
+
+    @Query("UPDATE message_versions SET isActive = 0 WHERE messageId = :messageId")
+    suspend fun clearActiveForMessage(messageId: Long)
+
+    @Query("UPDATE message_versions SET isActive = 1 WHERE id = :versionId")
+    suspend fun markActive(versionId: Long)
+
+    @Query("DELETE FROM message_versions WHERE conversationId = :conversationId")
+    suspend fun deleteByConversation(conversationId: String)
 }
 
 @Dao

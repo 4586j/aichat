@@ -13,6 +13,7 @@ import com.qiyi.companion.data.db.McpServerEntity
 import com.qiyi.companion.data.db.MemoryEntity
 import com.qiyi.companion.data.db.MemoryTripleEntity
 import com.qiyi.companion.data.db.MessageEntity
+import com.qiyi.companion.data.db.MessageVersionEntity
 import com.qiyi.companion.data.db.MiniAppEntity
 import com.qiyi.companion.data.db.MiniAppKvEntity
 import com.qiyi.companion.data.db.MusicTrackEntity
@@ -79,7 +80,8 @@ data class QiYiBackupEnvelope(
     val diaries: List<DiaryEntry> = emptyList(),
     val knowledgeDocTags: Map<String, List<String>> = emptyMap(),
     val conversationScopeTags: Map<String, List<String>> = emptyMap(),
-    val userAvatar: String = ""
+    val userAvatar: String = "",
+    val messageVersions: List<BackupMessageVersion> = emptyList()
 )
 
 @Serializable
@@ -322,6 +324,20 @@ data class BackupCustomTheme(
 )
 
 @Serializable
+data class BackupMessageVersion(
+    val messageId: Long,
+    val conversationId: String,
+    val versionIndex: Int,
+    val content: String,
+    val reasoning: String = "",
+    val stickerId: String = "",
+    val citationsJson: String = "",
+    val toolTrace: String = "",
+    val isActive: Boolean = false,
+    val createdAt: Long = 0L
+)
+
+@Serializable
 data class BackupExtensionRevision(
     val id: String,
     val assetKey: String,
@@ -356,7 +372,8 @@ data class BackupPayload(
     val diaries: List<DiaryEntry> = emptyList(),
     val knowledgeDocTags: Map<String, List<String>> = emptyMap(),
     val conversationScopeTags: Map<String, List<String>> = emptyMap(),
-    val userAvatar: String = ""
+    val userAvatar: String = "",
+    val messageVersions: List<MessageVersionEntity> = emptyList()
 )
 
 /**
@@ -365,7 +382,7 @@ data class BackupPayload(
  */
 object BackupCodec {
     const val FORMAT_NAME = "qiyi-android-backup"
-    const val FORMAT_VERSION = 3
+    const val FORMAT_VERSION = 4
 
     private val json = Json {
         prettyPrint = false
@@ -558,7 +575,21 @@ object BackupCodec {
             diaries = payload.diaries,
             knowledgeDocTags = payload.knowledgeDocTags,
             conversationScopeTags = payload.conversationScopeTags,
-            userAvatar = sanitizeAvatarForExport(payload.userAvatar)
+            userAvatar = sanitizeAvatarForExport(payload.userAvatar),
+            messageVersions = payload.messageVersions.map {
+                BackupMessageVersion(
+                    messageId = it.messageId,
+                    conversationId = it.conversationId,
+                    versionIndex = it.versionIndex,
+                    content = it.content,
+                    reasoning = it.reasoning,
+                    stickerId = it.stickerId,
+                    citationsJson = it.citationsJson,
+                    toolTrace = it.toolTrace,
+                    isActive = it.isActive,
+                    createdAt = it.createdAt
+                )
+            }
         )
         return json.encodeToString(QiYiBackupEnvelope.serializer(), envelope)
     }
@@ -738,7 +769,22 @@ object BackupCodec {
             diaries = envelope.diaries,
             knowledgeDocTags = envelope.knowledgeDocTags,
             conversationScopeTags = envelope.conversationScopeTags,
-            userAvatar = envelope.userAvatar
+            userAvatar = envelope.userAvatar,
+            messageVersions = envelope.messageVersions.map {
+                MessageVersionEntity(
+                    id = 0L,
+                    messageId = it.messageId,
+                    conversationId = it.conversationId,
+                    versionIndex = it.versionIndex,
+                    content = it.content,
+                    reasoning = it.reasoning,
+                    stickerId = it.stickerId,
+                    citationsJson = it.citationsJson,
+                    toolTrace = it.toolTrace,
+                    isActive = it.isActive,
+                    createdAt = it.createdAt
+                )
+            }
         )
     }
 

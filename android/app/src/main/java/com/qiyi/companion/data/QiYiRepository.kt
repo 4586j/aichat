@@ -31,6 +31,8 @@ import com.qiyi.companion.data.backup.BackupImportFormat
 import com.qiyi.companion.data.backup.BackupPayload
 import java.io.OutputStream
 import com.qiyi.companion.data.card.PersonaCardCodec
+import com.qiyi.companion.data.chat.MessageVersionLogic
+import com.qiyi.companion.data.chat.MessageVersionSummary
 import com.qiyi.companion.data.context.ContextCompactionEngine
 import com.qiyi.companion.data.db.AgentAuditLogEntity
 import com.qiyi.companion.data.db.AgentSkillEntity
@@ -49,6 +51,7 @@ import com.qiyi.companion.data.db.MemoryEntity
 import com.qiyi.companion.data.db.MemoryTripleEntity
 import com.qiyi.companion.data.db.MessageEntity
 import com.qiyi.companion.data.db.MessageFtsEntity
+import com.qiyi.companion.data.db.MessageVersionEntity
 import com.qiyi.companion.data.db.MiniAppEntity
 import com.qiyi.companion.data.db.MusicTrackEntity
 import com.qiyi.companion.data.db.PersonaEntity
@@ -329,6 +332,116 @@ class QiYiRepository(
 
     fun observeMessages(conversationId: String): Flow<List<MessageEntity>> =
         db.messageDao().observeByConversation(conversationId)
+
+    fun observeMessageVersionSummaries(conversationId: String): Flow<Map<Long, MessageVersionSummary>> =
+        db.messageVersionDao().observeByConversation(conversationId).map { list ->
+            MessageVersionLogic.summarizeByMessage(list)
+        }
+
+    suspend fun appendAssistantMessageVersion(
+        targetMessageId: Long,
+        content: String,
+        reasoning: String,
+        stickerId: String = "",
+        citationsJson: String = "",
+        toolTrace: String = ""
+    ): Long {
+        val now = System.currentTimeMillis()
+        db.withTransaction {
+            val orig = db.messageDao().getById(targetMessageId)
+                ?: throw IllegalStateException("原消息不存在。")
+            val existing = db.messageVersionDao().listByMessage(targetMessageId)
+            val toInsert = MessageVersionLogic.planAppendVersion(
+                originalMessage = orig,
+                existingVersions = existing,
+                newContent = content,
+                newReasoning = reasoning,
+                newStickerId = stickerId,
+                newCitationsJson = citationsJson,
+                newToolTrace = toolTrace,
+                nowMs = now
+            )
+            db.messageVersionDao().clearActiveForMessage(targetMessageId)
+            db.messageVersionDao().insertAll(toInsert)
+            db.messageDao().updateAssistantContent(
+                id = targetMessageId,
+                content = content,
+                reasoning = reasoning,
+                stickerId = stickerId,
+                citationsJson = citationsJson,
+                toolTrace = toolTrace
+            )
+            indexMessageForSearch(targetMessageId, content)
+            db.conversationDao().touch(orig.conversationId, now)
+        }
+        return targetMessageId
+    }
+
+    suspend fun switchMessageVersion(messageId: Long, delta: Int): MessageVersionSummary? {
+        return db.withTransaction {
+            val versions = db.messageVersionDao().listByMessage(messageId)
+            val target = MessageVersionLogic.resolveTargetVersion(versions, delta) ?: return@withTransaction null
+            db.messageVersionDao().clearActiveForMessage(messageId)
+            db.messageVersionDao().markActive(target.id)
+            db.messageDao().updateAssistantContent(
+                id = messageId,
+                content = target.content,
+                reasoning = target.reasoning,
+                stickerId = target.stickerId,
+                citationsJson = target.citationsJson,
+                toolTrace = target.toolTrace
+            )
+            indexMessageForSearch(messageId, target.content)
+            val updated = versions.map { it.copy(isActive = it.id == target.id) }
+            MessageVersionLogic.summarizeByMessage(updated)[messageId]
+        }
+    }
+
+    suspend fun editUserMessageInNewBranch(
+        sourceConversationId: String,
+        originalMessage: MessageEntity,
+        newContent: String
+    ): ConversationEntity {
+        val clean = newContent.trim()
+        require(clean.isNotEmpty()) { "消息内容不能为空。" }
+        val source = db.conversationDao().getById(sourceConversationId)
+            ?: throw IllegalArgumentException("原对话不存在。")
+        val now = System.currentTimeMillis()
+        val prevMsg = db.messageDao().earlier(sourceConversationId, originalMessage.id, 1).firstOrNull()
+        val branch = ConversationEntity(
+            id = UUID.randomUUID().toString(),
+            personaId = source.personaId,
+            title = "${source.title.take(22)} · 编辑分支",
+            parentConversationId = source.id,
+            branchedFromMessageId = prevMsg?.id,
+            isGroup = source.isGroup,
+            participantIds = source.participantIds,
+            userMood = source.userMood,
+            assistantStyle = source.assistantStyle,
+            relationshipStage = source.relationshipStage,
+            contextSummary = if (prevMsg != null && source.compactedUpToMessageId in 1L..prevMsg.id) source.contextSummary else "",
+            compactedUpToMessageId = if (prevMsg != null && source.compactedUpToMessageId in 1L..prevMsg.id) source.compactedUpToMessageId else 0L,
+            compactedAt = if (prevMsg != null && source.compactedUpToMessageId in 1L..prevMsg.id) source.compactedAt else 0L,
+            createdAt = now,
+            updatedAt = now
+        )
+        db.withTransaction {
+            db.conversationDao().upsert(branch)
+            if (prevMsg != null) {
+                db.messageDao().copyIntoBranch(sourceConversationId, branch.id, prevMsg.id)
+            }
+            val newId = db.messageDao().insert(
+                originalMessage.copy(
+                    id = 0L,
+                    conversationId = branch.id,
+                    content = clean,
+                    createdAt = now
+                )
+            )
+            indexMessageForSearch(newId, clean)
+        }
+        return branch
+    }
 
     suspend fun getPersona(id: String): PersonaEntity? = db.personaDao().getById(id)
 
@@ -1038,15 +1151,18 @@ class QiYiRepository(
         latestQuery: String = "",
         isGroupChat: Boolean = false,
         latestImageDataUris: List<String> = emptyList(),
-        turnMusicNote: String = ""
+        turnMusicNote: String = "",
+        excludeMessageId: Long? = null
     ): BuiltPromptContext {
         val conv = db.conversationDao().getById(conversationId)
         val hasCompaction = conv != null && conv.compactedUpToMessageId > 0L && conv.contextSummary.isNotBlank()
         val afterId = if (hasCompaction) conv!!.compactedUpToMessageId else 0L
-        val history = db.withTransaction {
+        val rawHistory = db.withTransaction {
             val count = db.messageDao().countAfter(conversationId, afterId)
-            db.messageDao().latestAfter(conversationId, afterId, ContextCompactionEngine.historyWindowSize(count)).asReversed()
+            val fetchLimit = ContextCompactionEngine.historyWindowSize(count) + if (excludeMessageId != null) 1 else 0
+            db.messageDao().latestAfter(conversationId, afterId, fetchLimit).asReversed()
         }
+        val history = if (excludeMessageId != null) rawHistory.filterNot { it.id == excludeMessageId } else rawHistory
         val rawEffectiveQuery = latestQuery.trim().ifEmpty {
             stripAttachmentBlocks(history.lastOrNull { it.role == "user" }?.content.orEmpty())
         }
@@ -1070,6 +1186,9 @@ class QiYiRepository(
         val staticSystem = buildString {
             append("角色名称：").append(persona.name).append('\n')
             if (persona.tone.isNotBlank()) append("说话语气：").append(persona.tone).append('\n')
+            if (activeCfg.userNickname.isNotBlank()) {
+                append("用户希望你称呼他/她为「").append(activeCfg.userNickname).append("」。\n")
+            }
             append("人设设定：\n").append(persona.systemPrompt)
             if (isGroupChat) {
                 append("\n当前处于多角色群聊，请仅以「").append(persona.name).append("」的身份自然接话，无需重复他人已说内容，也不要在开头自报姓名。")
@@ -2869,6 +2988,9 @@ class QiYiRepository(
         val sys = buildString {
             append("角色名称：").append(persona.name).append('\n')
             if (persona.tone.isNotBlank()) append("说话语气：").append(persona.tone).append('\n')
+            if (cfg.userNickname.isNotBlank()) {
+                append("用户希望你称呼他/她为「").append(cfg.userNickname).append("」。\n")
+            }
             append("人设设定：\n").append(persona.systemPrompt)
             append("\n当前为后台定时任务自动执行：可使用只读搜索、网页抓取、记忆、书阁和沙箱计算工具，但严禁要求人工确认，请直接输出简洁、实用的结果。")
         }
@@ -3091,6 +3213,19 @@ class QiYiRepository(
 
     fun setThemeMode(mode: GardenThemeMode) = prefs.setThemeMode(mode)
 
+    fun setUserNickname(nickname: String) = prefs.setUserNickname(nickname)
+
+    fun completeOnboarding(nickname: String?) = prefs.markOnboardingCompleted(nickname)
+
+    fun setCompanionCareSettings(
+        proactiveEnabled: Boolean? = null,
+        quietHoursEnabled: Boolean? = null,
+        quietStartHour: Int? = null,
+        quietEndHour: Int? = null
+    ) = prefs.setCompanionCareSettings(proactiveEnabled, quietHoursEnabled, quietStartHour, quietEndHour)
+
+    fun dismissFollowUpForDate(dateKey: String) = prefs.dismissFollowUpForDate(dateKey)
+
     suspend fun setUserAvatar(avatar: String) {
         val prev = prefs.settings.value.userAvatar
         prefs.setUserAvatar(avatar)
@@ -3174,7 +3309,8 @@ class QiYiRepository(
             diaries = diaryJournalStore?.listEntries().orEmpty(),
             knowledgeDocTags = knowledgeTagStore.allDocTagsMap(),
             conversationScopeTags = knowledgeTagStore.allConversationScopeTagsMap(),
-            userAvatar = prefs.settings.value.userAvatar
+            userAvatar = prefs.settings.value.userAvatar,
+            messageVersions = db.messageVersionDao().listAll()
         )
     }
 
@@ -3262,6 +3398,15 @@ class QiYiRepository(
                 val remapped = BackupCodec.remapConversationMessageReferences(conv, convIds, parentIds)
                 if (remapped != conv) {
                     db.conversationDao().upsert(remapped)
+                }
+            }
+            if (payload.messageVersions.isNotEmpty()) {
+                val remappedVersions = payload.messageVersions.mapNotNull { ver ->
+                    val newMsgId = oldToNewByConv[ver.conversationId]?.get(ver.messageId) ?: return@mapNotNull null
+                    ver.copy(id = 0L, messageId = newMsgId)
+                }
+                if (remappedVersions.isNotEmpty()) {
+                    db.messageVersionDao().insertAll(remappedVersions)
                 }
             }
 
