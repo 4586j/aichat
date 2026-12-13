@@ -134,7 +134,8 @@ class ChatGenerationManager(
         isGroupChat: Boolean,
         latestImageDataUris: List<String> = emptyList(),
         turnMusicNote: String = "",
-        replaceMessageId: Long? = null
+        replaceMessageId: Long? = null,
+        turnContextNote: String = ""
     ): Boolean {
         if (responderIds.isEmpty()) return false
         if (jobRegistry.isActive(convId)) return false
@@ -202,7 +203,8 @@ class ChatGenerationManager(
                             isGroupChat = isGroupChat,
                             latestImageDataUris = latestImageDataUris,
                             turnMusicNote = turnMusicNote,
-                            excludeMessageId = if (isInPlaceRegen) replaceMessageId else null
+                            excludeMessageId = if (isInPlaceRegen) replaceMessageId else null,
+                            turnContextNote = turnContextNote
                         )
                     }
                     val promptMessages = promptContext.messages

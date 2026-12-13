@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -38,14 +39,11 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.HealthAndSafety
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.MenuBook
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
-import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.material3.AlertDialog
@@ -59,6 +57,8 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -83,16 +83,15 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.qiyi.companion.data.agent.ApprovalTicket
-import com.qiyi.companion.data.db.MessageEntity
 import com.qiyi.companion.data.ssh.SshClientEngine
 import com.qiyi.companion.data.ssh.SshCommandRecord
 import com.qiyi.companion.data.ssh.SshCommandRisk
+import com.qiyi.companion.data.ssh.SshContextPrompt
 import com.qiyi.companion.data.ssh.SshHostMetrics
 import com.qiyi.companion.data.ssh.SshHostProfile
 import com.qiyi.companion.data.ssh.SshHostStore
 import com.qiyi.companion.ui.QiYiViewModel
-import com.qiyi.companion.ui.StreamingState
+import com.qiyi.companion.ui.ssh.SshAiChatPane
 import com.qiyi.companion.ui.theme.GardenTagPill
 import com.qiyi.companion.ui.theme.GardenWindowButton
 import com.qiyi.companion.ui.theme.LocalGardenColors
@@ -143,10 +142,19 @@ fun SshOpsDialog(
     val allCommandRecords by viewModel.sshCommandRecords.collectAsStateWithLifecycle()
     val streamingMap by viewModel.streamingByConversation.collectAsStateWithLifecycle()
     val pendingApprovalsMap by viewModel.pendingApprovals.collectAsStateWithLifecycle()
+    val pendingQuestionsMap by viewModel.pendingQuestions.collectAsStateWithLifecycle()
+    val snackbarHostState = remember { SnackbarHostState() }
+    val showLocalNotice: (String) -> Unit = { msg ->
+        scope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(msg)
+        }
+    }
 
     var activeHost by remember(initialHostId) {
         mutableStateOf(initialHostId?.let { id -> hosts.firstOrNull { it.id == id } })
     }
+    var fleetAiMode by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(initialHostId, hosts) {
         if (initialHostId != null && activeHost == null) {
             activeHost = hosts.firstOrNull { it.id == initialHostId }
@@ -274,24 +282,31 @@ fun SshOpsDialog(
         }
     }
 
+    val isDarkWorkspace = currentActive != null || fleetAiMode
+
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .imePadding()
+        ) {
         Surface(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(horizontal = 8.dp, vertical = 14.dp),
             shape = RoundedCornerShape(20.dp),
-            color = if (currentActive != null) TermBg else garden.paper,
-            border = BorderStroke(1.dp, if (currentActive != null) TermBorder else garden.line)
+            color = if (isDarkWorkspace) TermBg else garden.paper,
+            border = BorderStroke(1.dp, if (isDarkWorkspace) TermBorder else garden.line)
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
                 // Header
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(if (currentActive != null) TermCard else garden.paperCard)
+                        .background(if (isDarkWorkspace) TermCard else garden.paperCard)
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
@@ -326,6 +341,28 @@ fun SshOpsDialog(
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
+                        } else if (fleetAiMode) {
+                            IconButton(
+                                onClick = { fleetAiMode = false },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回主机列表", tint = TermText)
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "✦ 跨主机 AI 运维对话",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = TermGold,
+                                    maxLines = 1
+                                )
+                                Text(
+                                    text = "已接入 ${hosts.size} 台主机 · 支持对比巡检与审批协同",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TermMuted,
+                                    maxLines = 1
+                                )
+                            }
                         } else {
                             Icon(Icons.Default.Terminal, contentDescription = null, tint = garden.bamboo, modifier = Modifier.size(20.dp))
                             Column(modifier = Modifier.weight(1f)) {
@@ -345,7 +382,22 @@ fun SshOpsDialog(
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (currentActive == null) {
+                        if (currentActive == null && !fleetAiMode) {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = garden.goldSoft,
+                                border = BorderStroke(0.7.dp, garden.gold.copy(alpha = 0.5f)),
+                                modifier = Modifier.clickable { fleetAiMode = true }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = garden.gold, modifier = Modifier.size(13.dp))
+                                    Text("AI对话", style = MaterialTheme.typography.labelSmall, color = garden.ink)
+                                }
+                            }
                             Surface(
                                 shape = RoundedCornerShape(16.dp),
                                 color = garden.bamboo,
@@ -363,7 +415,23 @@ fun SshOpsDialog(
                                     Text("新增主机", style = MaterialTheme.typography.labelSmall, color = garden.paperCard)
                                 }
                             }
-                        } else {
+                        } else if (fleetAiMode) {
+                            TextButton(
+                                onClick = {
+                                    viewModel.clearSshOpsConversation(SshContextPrompt.MULTI_HOST_CONV_ID, onFeedback = showLocalNotice)
+                                }
+                            ) {
+                                Text("清空对话", style = MaterialTheme.typography.labelSmall, color = TermMuted)
+                            }
+                        } else if (currentActive != null && hostWorkspaceMode == 0) {
+                            TextButton(
+                                onClick = {
+                                    viewModel.clearSshOpsConversation(SshContextPrompt.hostConvId(currentActive.id), onFeedback = showLocalNotice)
+                                }
+                            ) {
+                                Text("清空对话", style = MaterialTheme.typography.labelSmall, color = TermMuted)
+                            }
+                        } else if (currentActive != null && hostWorkspaceMode == 1) {
                             TextButton(onClick = { terminalLogs.clear() }) {
                                 Text("清屏", style = MaterialTheme.typography.labelSmall, color = TermMuted)
                             }
@@ -372,14 +440,48 @@ fun SshOpsDialog(
                             Icon(
                                 Icons.Default.Close,
                                 contentDescription = "关闭",
-                                tint = if (currentActive != null) TermMuted else garden.muted
+                                tint = if (isDarkWorkspace) TermMuted else garden.muted
                             )
                         }
                     }
                 }
-                HorizontalDivider(color = if (currentActive != null) TermBorder else garden.line, thickness = 0.7.dp)
+                HorizontalDivider(color = if (isDarkWorkspace) TermBorder else garden.line, thickness = 0.7.dp)
 
-                if (currentActive == null) {
+                if (currentActive == null && fleetAiMode) {
+                    val fleetConvId = SshContextPrompt.MULTI_HOST_CONV_ID
+                    val fleetMetricsMap = remember(metricsByHost) {
+                        metricsByHost.mapValues { (_, m) ->
+                            "CPU ${m.cpuPercent.toInt()}%, 内存 ${m.memPercent.toInt()}%, 磁盘 ${m.diskPercent.toInt()}%"
+                        }
+                    }
+                    val fleetTurnNote = remember(hosts, fleetMetricsMap) {
+                        SshContextPrompt.buildMultiHostTurnContext(hosts, fleetMetricsMap)
+                    }
+                    SshAiChatPane(
+                        convId = fleetConvId,
+                        activeHost = null,
+                        hosts = hosts,
+                        viewModel = viewModel,
+                        streaming = streamingMap[fleetConvId],
+                        pendingApproval = pendingApprovalsMap.values.firstOrNull { it.conversationId == fleetConvId },
+                        pendingQuestion = pendingQuestionsMap.values.firstOrNull { it.conversationId == fleetConvId },
+                        turnContextNote = fleetTurnNote,
+                        onSendPrompt = { txt ->
+                            viewModel.sendSshMultiHostAgentMessage(
+                                hosts = hosts,
+                                userText = txt,
+                                metricsSummaryByHost = fleetMetricsMap,
+                                onFeedback = showLocalNotice
+                            )
+                        },
+                        onFillCommandToTerminal = null,
+                        onRunCommandInTerminal = null,
+                        onNotifyLocal = showLocalNotice,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                    )
+                } else if (currentActive == null) {
                     // HOST LIST VIEW
                     LazyColumn(
                         modifier = Modifier
@@ -559,10 +661,11 @@ fun SshOpsDialog(
                                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
                                             GardenWindowButton(
-                                                text = "打开终端",
+                                                text = "AI 运维 / 终端",
                                                 primary = true,
                                                 onClick = {
                                                     terminalLogs.clear()
+                                                    fleetAiMode = false
                                                     activeHost = host
                                                 },
                                                 modifier = Modifier.weight(1f)
@@ -673,14 +776,46 @@ fun SshOpsDialog(
 
                     when (hostWorkspaceMode) {
                         0 -> {
-                            SshAiOpsPane(
-                                host = currentActive,
+                            val singleTurnNote = remember(currentActive, metricsSummaryText, recentManualSummary) {
+                                SshContextPrompt.buildSingleHostTurnContext(
+                                    host = currentActive,
+                                    metricsSummary = metricsSummaryText,
+                                    recentManualLogs = recentManualSummary
+                                )
+                            }
+                            SshAiChatPane(
                                 convId = sshConvId,
+                                activeHost = currentActive,
+                                hosts = hosts,
                                 viewModel = viewModel,
                                 streaming = streamingMap[sshConvId],
                                 pendingApproval = pendingApprovalsMap.values.firstOrNull { it.conversationId == sshConvId },
-                                metricsSummary = metricsSummaryText,
-                                recentManualLogs = recentManualSummary,
+                                pendingQuestion = pendingQuestionsMap.values.firstOrNull { it.conversationId == sshConvId },
+                                turnContextNote = singleTurnNote,
+                                onSendPrompt = { txt ->
+                                    viewModel.sendSshAgentMessage(
+                                        host = currentActive,
+                                        userText = txt,
+                                        metricsSummary = metricsSummaryText,
+                                        recentManualLogs = recentManualSummary,
+                                        onFeedback = showLocalNotice
+                                    )
+                                },
+                                onFillCommandToTerminal = { cmd ->
+                                    commandInput = cmd
+                                    hostWorkspaceMode = 1
+                                    showLocalNotice("已将命令填入手动终端输入框。")
+                                },
+                                onRunCommandInTerminal = { cmd ->
+                                    hostWorkspaceMode = 1
+                                    val (risk, _) = SshClientEngine.classifyCommand(cmd)
+                                    if (risk == SshCommandRisk.CRITICAL) {
+                                        pendingCriticalCmd = cmd
+                                    } else {
+                                        executeCommandNow(currentActive, cmd)
+                                    }
+                                },
+                                onNotifyLocal = showLocalNotice,
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxWidth()
@@ -712,7 +847,13 @@ fun SshOpsDialog(
                                         if (rec.stderrSnippet.isNotBlank()) append("[stderr]\n").append(rec.stderrSnippet).append('\n')
                                         append("```")
                                     }
-                                    viewModel.sendSshAgentMessage(currentActive, q, metricsSummaryText, recentManualSummary)
+                                    viewModel.sendSshAgentMessage(
+                                        host = currentActive,
+                                        userText = q,
+                                        metricsSummary = metricsSummaryText,
+                                        recentManualLogs = recentManualSummary,
+                                        onFeedback = showLocalNotice
+                                    )
                                 },
                                 onDelete = { id -> viewModel.deleteSshCommandRecord(id) },
                                 onClearNonPinned = { viewModel.clearSshHistoryForHost(currentActive.id) },
@@ -860,7 +1001,7 @@ fun SshOpsDialog(
                                                 }.trim()
                                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                                 cm?.setPrimaryClip(ClipData.newPlainText("SSH输出", combined))
-                                                viewModel.notify("已复制终端输出。")
+                                                showLocalNotice("已复制终端输出。")
                                             },
                                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                                         ) {
@@ -868,25 +1009,40 @@ fun SshOpsDialog(
                                             Spacer(Modifier.width(4.dp))
                                             Text("复制", fontSize = 11.sp, color = TermMuted)
                                         }
+                                        val isErrorOutput = entry.exitCode != 0
                                         TextButton(
                                             onClick = {
                                                 val snippet = buildString {
-                                                    append("请帮我分析服务器「${currentActive.alias}」上这条 SSH 命令的输出")
-                                                    if (entry.exitCode != 0) append("（报错 exitCode=${entry.exitCode}）")
+                                                    append("请帮我分析刚在这台主机执行的这条 SSH 命令输出")
+                                                    if (isErrorOutput) append("（报错 exitCode=${entry.exitCode}，请定位根因并给出修复命令）")
                                                     append("：\n```\n$ ${entry.command}\n")
                                                     if (entry.stdout.isNotBlank()) append(entry.stdout.take(2000)).append('\n')
                                                     if (entry.stderr.isNotBlank()) append("[stderr]\n").append(entry.stderr.take(1200)).append('\n')
                                                     append("```")
                                                 }
-                                                viewModel.updateDraftText(snippet)
-                                                viewModel.notify("已填入对话输入框，切回对话即可让栖忆分析。")
-                                                onDismiss()
+                                                hostWorkspaceMode = 0
+                                                viewModel.sendSshAgentMessage(
+                                                    host = currentActive,
+                                                    userText = snippet,
+                                                    metricsSummary = metricsSummaryText,
+                                                    recentManualLogs = recentManualSummary,
+                                                    onFeedback = showLocalNotice
+                                                )
                                             },
                                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                                         ) {
-                                            Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = TermGold, modifier = Modifier.size(13.dp))
+                                            Icon(
+                                                Icons.Default.AutoAwesome,
+                                                contentDescription = null,
+                                                tint = if (isErrorOutput) TermCoral else TermGold,
+                                                modifier = Modifier.size(13.dp)
+                                            )
                                             Spacer(Modifier.width(4.dp))
-                                            Text("发给栖忆分析", fontSize = 11.sp, color = TermGold)
+                                            Text(
+                                                text = if (isErrorOutput) "AI 诊断报错" else "就地问 AI",
+                                                fontSize = 11.sp,
+                                                color = if (isErrorOutput) TermCoral else TermGold
+                                            )
                                         }
                                     }
                                 }
@@ -953,6 +1109,13 @@ fun SshOpsDialog(
                     }
                 }
             }
+        }
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = 14.dp, vertical = 68.dp)
+        )
         }
     }
 
@@ -1062,274 +1225,6 @@ fun SshOpsDialog(
                 ) { showEditor = false }
             }
         )
-    }
-}
-
-@Composable
-private fun SshAiOpsPane(
-    host: SshHostProfile,
-    convId: String,
-    viewModel: QiYiViewModel,
-    streaming: StreamingState?,
-    pendingApproval: ApprovalTicket?,
-    metricsSummary: String,
-    recentManualLogs: String,
-    modifier: Modifier = Modifier
-) {
-    val messages by remember(host.id) { viewModel.observeSshOpsMessages(host.id) }
-        .collectAsStateWithLifecycle(initialValue = emptyList())
-    var promptInput by remember { mutableStateOf("") }
-    val listState = rememberLazyListState()
-    val isBusy = streaming?.isStreaming == true
-
-    LaunchedEffect(messages.size, streaming?.content?.length) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem((messages.size - 1).coerceAtLeast(0))
-        }
-    }
-
-    Column(modifier = modifier) {
-        // Quick AI Ops prompt chips
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(TermCard)
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            listOf(
-                "全面巡检 CPU、内存和磁盘占用" to "全面巡检",
-                "检查最近系统或服务报错日志" to "查报错日志",
-                "列出运行中的 Docker 容器并检查异常" to "查 Docker",
-                "排查根目录下占用空间最大的前 10 个目录" to "查磁盘大户"
-            ).forEach { (prompt, label) ->
-                QuickTermChip(label = "✦ $label", accent = TermJade) {
-                    if (!isBusy) {
-                        viewModel.sendSshAgentMessage(host, prompt, metricsSummary, recentManualLogs)
-                    }
-                }
-            }
-        }
-        HorizontalDivider(color = TermBorder, thickness = 0.6.dp)
-
-        // Messages + live stream + in-place approval card
-        LazyColumn(
-            state = listState,
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp),
-            contentPadding = PaddingValues(vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            if (messages.isEmpty() && !isBusy) {
-                item(key = "ssh_ai_welcome") {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = TermCard,
-                        border = BorderStroke(0.7.dp, TermBorder),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(
-                                text = "✦ AI 运维副驾已锁定「${host.alias}」",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = TermGold
-                            )
-                            Text(
-                                text = "直接用自然语言告诉我你想查什么或改什么。只读巡检会自动执行并汇总；涉及重启、写文件或高危命令会在此弹出审批卡片由你确认。",
-                                fontSize = 12.sp,
-                                color = TermMuted
-                            )
-                        }
-                    }
-                }
-            }
-
-            items(messages, key = { it.id }) { msg: MessageEntity ->
-                val isUser = msg.role == "user"
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = if (isUser) Color(0xFF1D3152) else TermCard,
-                    border = BorderStroke(0.7.dp, if (isUser) TermGold.copy(alpha = 0.5f) else TermBorder),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Text(
-                            text = if (isUser) "你" else "栖忆 · AI 运维",
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = if (isUser) TermGold else TermJade
-                        )
-                        if (!isUser && msg.reasoning.isNotBlank()) {
-                            Text(
-                                text = msg.reasoning.take(360) + if (msg.reasoning.length > 360) "…" else "",
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 10.5.sp,
-                                color = TermMuted
-                            )
-                        }
-                        Text(
-                            text = msg.content.trim(),
-                            fontSize = 12.5.sp,
-                            lineHeight = 18.sp,
-                            color = TermText
-                        )
-                    }
-                }
-            }
-
-            if (isBusy && streaming != null) {
-                item(key = "ssh_ai_streaming") {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = TermCard,
-                        border = BorderStroke(0.8.dp, TermJade.copy(alpha = 0.6f)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 1.6.dp, color = TermJade)
-                                Text(
-                                    text = streaming.toolTrace.lines().lastOrNull { it.isNotBlank() }?.take(60)
-                                        ?: "AI 正在分析并调用 SSH 工具…",
-                                    fontSize = 11.sp,
-                                    color = TermJade
-                                )
-                            }
-                            if (streaming.reasoning.isNotBlank()) {
-                                Text(
-                                    text = streaming.reasoning.takeLast(320),
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 10.5.sp,
-                                    color = TermMuted
-                                )
-                            }
-                            if (streaming.content.isNotBlank()) {
-                                Text(
-                                    text = streaming.content,
-                                    fontSize = 12.5.sp,
-                                    lineHeight = 18.sp,
-                                    color = TermText
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // In-place Approval Ticket Card
-            if (pendingApproval != null) {
-                item(key = "ssh_ai_approval_${pendingApproval.ticketId}") {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = Color(0xFF2A1D1B),
-                        border = BorderStroke(1.2.dp, TermGold),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = pendingApproval.title,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = TermGold
-                            )
-                            Text(
-                                text = pendingApproval.summary,
-                                fontSize = 11.5.sp,
-                                color = TermText
-                            )
-                            if (pendingApproval.diffPreview.isNotBlank()) {
-                                Surface(
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = TermBg,
-                                    border = BorderStroke(0.6.dp, TermBorder),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text(
-                                        text = pendingApproval.diffPreview,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 11.5.sp,
-                                        color = TermJade,
-                                        modifier = Modifier.padding(8.dp)
-                                    )
-                                }
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Button(
-                                    onClick = { viewModel.resolveApproval(pendingApproval.ticketId, approved = true) },
-                                    modifier = Modifier.weight(1f)
-                                ) { Text("允许执行") }
-                                OutlinedButton(
-                                    onClick = { viewModel.resolveApproval(pendingApproval.ticketId, approved = false) },
-                                    modifier = Modifier.weight(1f)
-                                ) { Text("拒绝", color = TermCoral) }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Bottom AI Ops input bar
-        HorizontalDivider(color = TermBorder, thickness = 0.7.dp)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(TermCard)
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            OutlinedTextField(
-                value = promptInput,
-                onValueChange = { promptInput = it },
-                placeholder = { Text("告诉栖忆你想在这台机器上做什么…", fontSize = 12.5.sp, color = TermMuted) },
-                maxLines = 3,
-                textStyle = MaterialTheme.typography.bodySmall.copy(color = TermText),
-                modifier = Modifier.weight(1f)
-            )
-            if (isBusy) {
-                IconButton(
-                    onClick = { viewModel.stopGenerationFor(convId) },
-                    modifier = Modifier.size(38.dp)
-                ) {
-                    Icon(Icons.Default.Stop, contentDescription = "停止", tint = TermCoral)
-                }
-            } else {
-                IconButton(
-                    enabled = promptInput.isNotBlank(),
-                    onClick = {
-                        val txt = promptInput.trim()
-                        promptInput = ""
-                        viewModel.sendSshAgentMessage(host, txt, metricsSummary, recentManualLogs)
-                    },
-                    modifier = Modifier.size(38.dp)
-                ) {
-                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "发送", tint = TermGold)
-                }
-            }
-        }
     }
 }
 

@@ -1152,7 +1152,8 @@ class QiYiRepository(
         isGroupChat: Boolean = false,
         latestImageDataUris: List<String> = emptyList(),
         turnMusicNote: String = "",
-        excludeMessageId: Long? = null
+        excludeMessageId: Long? = null,
+        turnContextNote: String = ""
     ): BuiltPromptContext {
         val conv = db.conversationDao().getById(conversationId)
         val hasCompaction = conv != null && conv.compactedUpToMessageId > 0L && conv.contextSummary.isNotBlank()
@@ -1262,7 +1263,7 @@ class QiYiRepository(
 
         // 2. DYNAMIC PER-TURN TAIL (attached ONLY to the latest user message, never mutating prefix!)
         val dynamicTail = buildString {
-            if (conv != null || turnMusicNote.isNotBlank() || musicPlayer?.state?.value?.currentTrack != null) {
+            if (conv != null || turnMusicNote.isNotBlank() || turnContextNote.isNotBlank() || musicPlayer?.state?.value?.currentTrack != null) {
                 val stateLines = buildList {
                     if (conv != null) {
                         if (conv.userMood.isNotBlank()) add("用户当前状态：${conv.userMood}")
@@ -1271,6 +1272,7 @@ class QiYiRepository(
                             add("当前关系阶段：${conv.relationshipStage}")
                         }
                     }
+                    if (turnContextNote.isNotBlank()) add(turnContextNote.trim())
                     if (turnMusicNote.isNotBlank()) add("音乐播控同步：$turnMusicNote")
                     val mState = musicPlayer?.state?.value
                     val mCur = mState?.currentTrack
@@ -2251,7 +2253,7 @@ class QiYiRepository(
      * Ensures a dedicated persistent AI Ops conversation (`ssh_ops_<hostId>`) exists for the given SSH host.
      */
     suspend fun ensureSshOpsConversation(host: SshHostProfile, personaId: String): String = withContext(Dispatchers.IO) {
-        val convId = "ssh_ops_${host.id}"
+        val convId = com.qiyi.companion.data.ssh.SshContextPrompt.hostConvId(host.id)
         val existing = db.conversationDao().getById(convId)
         val now = System.currentTimeMillis()
         if (existing == null) {
@@ -2268,6 +2270,40 @@ class QiYiRepository(
             db.conversationDao().updateTitleAndTime(convId, "SSH · ${host.alias}", now)
         }
         convId
+    }
+
+    suspend fun ensureSshMultiHostConversation(personaId: String): String = withContext(Dispatchers.IO) {
+        val convId = com.qiyi.companion.data.ssh.SshContextPrompt.MULTI_HOST_CONV_ID
+        val existing = db.conversationDao().getById(convId)
+        val now = System.currentTimeMillis()
+        if (existing == null) {
+            db.conversationDao().upsert(
+                ConversationEntity(
+                    id = convId,
+                    personaId = personaId,
+                    title = "SSH · 跨主机 AI 运维",
+                    createdAt = now,
+                    updatedAt = now
+                )
+            )
+        }
+        convId
+    }
+
+    suspend fun clearConversationMessages(conversationId: String) = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        db.withTransaction {
+            db.messageFtsDao().deleteByConversation(conversationId)
+            db.messageVersionDao().deleteByConversation(conversationId)
+            db.messageDao().deleteByConversation(conversationId)
+            db.conversationDao().updateCompaction(
+                id = conversationId,
+                contextSummary = "",
+                compactedUpToMessageId = 0L,
+                compactedAt = 0L,
+                updatedAt = now
+            )
+        }
     }
 
     /**

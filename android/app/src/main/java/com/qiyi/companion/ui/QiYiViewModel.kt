@@ -2162,35 +2162,146 @@ class QiYiViewModel(
         repository.sshCommandHistoryStore?.records ?: MutableStateFlow(emptyList())
 
     fun observeSshOpsMessages(hostId: String): kotlinx.coroutines.flow.Flow<List<MessageEntity>> =
-        repository.observeMessages("ssh_ops_$hostId")
+        repository.observeMessages(com.qiyi.companion.data.ssh.SshContextPrompt.hostConvId(hostId))
+
+    fun observeSshConversationMessages(convId: String): kotlinx.coroutines.flow.Flow<List<MessageEntity>> =
+        repository.observeMessages(convId)
+
+    fun observeConversationVersionSummaries(convId: String): kotlinx.coroutines.flow.Flow<Map<Long, MessageVersionSummary>> =
+        repository.observeMessageVersionSummaries(convId)
 
     fun sendSshAgentMessage(
         host: com.qiyi.companion.data.ssh.SshHostProfile,
         userText: String,
         metricsSummary: String = "",
-        recentManualLogs: String = ""
+        recentManualLogs: String = "",
+        onFeedback: ((String) -> Unit)? = null
     ) {
         val clean = userText.trim()
         if (clean.isEmpty()) return
+        val emitMsg: (String) -> Unit = { m ->
+            onFeedback?.invoke(m)
+            notify(m)
+        }
         viewModelScope.launch {
             runCatching {
                 val persona = repository.getActiveOrDefaultPersona()
+                val model = repository.effectiveModelFor(persona)
+                require(model.isNotBlank()) { "请先在「设置」中配置默认模型 ID 与 API Key。" }
                 val convId = repository.ensureSshOpsConversation(host, persona.id)
-                val contextHeader = buildString {
-                    append("[当前 SSH 焦点主机：别名「${host.alias}」(${host.username}@${host.host}:${host.port})，请直接调用 ssh_exec / ssh_host_health / ssh_read_file / ssh_write_file 在该主机上排查或执行。")
-                    if (metricsSummary.isNotBlank()) append(" 实时状态：$metricsSummary。")
-                    if (recentManualLogs.isNotBlank()) append("\n近期手动终端记录：\n$recentManualLogs")
-                    append("]\n\n")
+                if (generationManager.isGenerating(convId)) {
+                    emitMsg("当前主机 AI 正在回复中，请稍候或先停止生成。")
+                    return@launch
                 }
+                val turnNote = com.qiyi.companion.data.ssh.SshContextPrompt.buildSingleHostTurnContext(
+                    host = host,
+                    metricsSummary = metricsSummary,
+                    recentManualLogs = recentManualLogs
+                )
                 repository.saveUserMessage(convId, clean)
-                generationManager.startResponderQueue(
+                val started = generationManager.startResponderQueue(
                     convId = convId,
                     responderIds = listOf(persona.id),
-                    latestQuery = contextHeader + clean,
-                    isGroupChat = false
+                    latestQuery = clean,
+                    isGroupChat = false,
+                    turnContextNote = turnNote
                 )
+                if (!started) emitMsg("当前主机 AI 忙碌，未开始新回复。")
             }.onFailure {
-                notify(it.message ?: "启动 SSH AI 运维失败。")
+                emitMsg(it.message ?: "启动 SSH AI 运维失败。")
+            }
+        }
+    }
+
+    fun sendSshMultiHostAgentMessage(
+        hosts: List<com.qiyi.companion.data.ssh.SshHostProfile>,
+        userText: String,
+        metricsSummaryByHost: Map<String, String> = emptyMap(),
+        onFeedback: ((String) -> Unit)? = null
+    ) {
+        val clean = userText.trim()
+        if (clean.isEmpty()) return
+        val emitMsg: (String) -> Unit = { m ->
+            onFeedback?.invoke(m)
+            notify(m)
+        }
+        viewModelScope.launch {
+            runCatching {
+                val persona = repository.getActiveOrDefaultPersona()
+                val model = repository.effectiveModelFor(persona)
+                require(model.isNotBlank()) { "请先在「设置」中配置默认模型 ID 与 API Key。" }
+                val convId = repository.ensureSshMultiHostConversation(persona.id)
+                if (generationManager.isGenerating(convId)) {
+                    emitMsg("跨主机 AI 运维正在回复中，请稍候或先停止生成。")
+                    return@launch
+                }
+                val turnNote = com.qiyi.companion.data.ssh.SshContextPrompt.buildMultiHostTurnContext(
+                    hosts = hosts,
+                    metricsSummaryByHost = metricsSummaryByHost
+                )
+                repository.saveUserMessage(convId, clean)
+                val started = generationManager.startResponderQueue(
+                    convId = convId,
+                    responderIds = listOf(persona.id),
+                    latestQuery = clean,
+                    isGroupChat = false,
+                    turnContextNote = turnNote
+                )
+                if (!started) emitMsg("跨主机 AI 忙碌，未开始新回复。")
+            }.onFailure {
+                emitMsg(it.message ?: "启动跨主机 AI 运维失败。")
+            }
+        }
+    }
+
+    fun clearSshOpsConversation(convId: String, onFeedback: ((String) -> Unit)? = null) {
+        if (generationManager.isGenerating(convId)) {
+            generationManager.stopGeneration(convId)
+        }
+        viewModelScope.launch {
+            runCatching { repository.clearConversationMessages(convId) }
+                .onSuccess {
+                    onFeedback?.invoke("已清空当前 AI 运维对话。")
+                    notify("已清空当前 AI 运维对话。")
+                }
+                .onFailure {
+                    val m = it.message ?: "清空对话失败。"
+                    onFeedback?.invoke(m)
+                    notify(m)
+                }
+        }
+    }
+
+    fun regenerateSshOpsReply(
+        convId: String,
+        message: MessageEntity,
+        turnContextNote: String,
+        onFeedback: ((String) -> Unit)? = null
+    ) {
+        if (generationManager.isGenerating(convId)) {
+            onFeedback?.invoke("正在生成回复，请稍候。")
+            return
+        }
+        viewModelScope.launch {
+            runCatching {
+                val persona = repository.getActiveOrDefaultPersona()
+                require(repository.effectiveModelFor(persona).isNotBlank()) { "请先配置模型 ID 与 API Key。" }
+                val question = repository.questionBefore(message)
+                    ?: throw IllegalStateException("未找到对应提问，无法重新生成。")
+                val isLatest = repository.isLatest(message)
+                val started = generationManager.startResponderQueue(
+                    convId = convId,
+                    responderIds = listOf(message.senderPersonaId ?: persona.id),
+                    latestQuery = QiYiRepository.stripAttachmentBlocks(question.content),
+                    isGroupChat = false,
+                    replaceMessageId = if (isLatest) message.id else null,
+                    turnContextNote = turnContextNote
+                )
+                if (!started) onFeedback?.invoke("当前对话忙碌，请稍候重试。")
+            }.onFailure {
+                val m = it.message ?: "重新生成失败。"
+                onFeedback?.invoke(m)
+                notify(m)
             }
         }
     }
