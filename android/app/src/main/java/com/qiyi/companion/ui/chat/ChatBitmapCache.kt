@@ -56,6 +56,30 @@ object ChatBitmapCache {
         return cache.get(key)?.image
     }
 
+    fun getCachedByKey(cacheKey: String): ImageBitmap? =
+        if (cacheKey.isBlank()) null else cache.get(cacheKey)?.image
+
+    suspend fun loadBytes(cacheKey: String, bytes: ByteArray, maxDimPx: Int): ImageBitmap? {
+        if (cacheKey.isBlank() || bytes.isEmpty()) return null
+        cache.get(cacheKey)?.let { return it.image }
+        return withContext(Dispatchers.IO) {
+            cache.get(cacheKey)?.let { return@withContext it.image }
+            val decoded = decodeSampledBytes(bytes, maxDimPx) ?: return@withContext null
+            val sizeKb = (decoded.allocationByteCount / 1024).coerceAtLeast(1)
+            val image = decoded.asImageBitmap()
+            cache.put(cacheKey, CachedEntry(image, sizeKb))
+            image
+        }
+    }
+
+    fun evictPrefix(prefix: String) {
+        if (prefix.isBlank()) return
+        val keys = cache.snapshot().keys
+        for (k in keys) {
+            if (k.startsWith(prefix)) cache.remove(k)
+        }
+    }
+
     suspend fun load(path: String, maxDimPx: Int): ImageBitmap? {
         val clean = path.trim()
         if (clean.isEmpty()) return null
@@ -94,6 +118,22 @@ object ChatBitmapCache {
                 opts.inPreferredConfig = Bitmap.Config.ARGB_8888
             }
             BitmapFactory.decodeFile(path, opts)
+        }.getOrNull()
+    }
+
+    private fun decodeSampledBytes(bytes: ByteArray, reqMaxDim: Int): Bitmap? {
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            val rawW = bounds.outWidth
+            val rawH = bounds.outHeight
+            if (rawW <= 0 || rawH <= 0) return null
+            val sample = computeInSampleSize(rawW, rawH, reqMaxDim)
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
         }.getOrNull()
     }
 

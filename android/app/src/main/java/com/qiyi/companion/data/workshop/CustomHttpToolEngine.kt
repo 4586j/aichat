@@ -18,7 +18,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
+import com.qiyi.companion.data.QiYiJson
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -30,6 +30,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
+import com.qiyi.companion.data.network.QiYiHttp
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -50,7 +51,7 @@ class CustomHttpToolEngine(
     private val prefs: SecurePreferences,
     private val secretVault: SecretVaultManager,
     private val revisionManager: ExtensionRevisionManager,
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+    private val httpClient: OkHttpClient = QiYiHttp.newBuilder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
@@ -278,7 +279,7 @@ class CustomHttpToolEngine(
     }
 
     companion object {
-        private val json = Json { ignoreUnknownKeys = true; prettyPrint = false }
+        private val json = QiYiJson.Loose
         private val ARG_PLACEHOLDER_REGEX = Regex("""\{\{\s*arg\.([a-zA-Z0-9_-]+)\s*\}\}""")
 
         fun buildExposedToolName(slug: String): String {

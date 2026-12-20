@@ -215,7 +215,7 @@ class ExtensionRevisionManager(
         const val TYPE_PERSONA = "persona"
         private const val MAX_REVISIONS_PER_ASSET = 20
 
-        private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        private val json = com.qiyi.companion.data.QiYiJson.WithDefaults
 
         fun assetKey(assetType: String, assetId: String): String = "$assetType:$assetId"
 

@@ -1,7 +1,7 @@
 ﻿import http from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { resolve, join } from 'node:path';
+import { dirname, resolve, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createStore } from './lib/store.mjs';
@@ -13,6 +13,7 @@ import { petClipSprite, PET_CLIPS } from './public/pet-clips.js';
 import { SSE_EVENTS, SSE_PHASES } from './public/sse-protocol.js';
 import { loadLocalEnvironment, readTunnelConfig, createTunnelManager } from './lib/startup.mjs';
 import { createLocalModelKey } from './lib/local-model-key.mjs';
+import { createVaultManager, parseCookieHeader, VAULT_COOKIE_NAME } from './lib/hidden-vault.mjs';
 import { once } from 'node:events';
 
 const ROOT = fileURLToPath(new URL('.', import.meta.url));
@@ -233,9 +234,231 @@ async function route(api, method, pathname, input, query) {
   throw new AppError('接口不存在。', 404);
 }
 
-export async function startServer({ port = 4317, dbPath = join(ROOT, 'data', 'agent.sqlite'), scheduler = true, modelOptions = {} } = {}) {
+async function routeWithVault(api, vault, vaultToken, method, pathname, input, query, setCookie) {
+  if (method === 'GET' && pathname === '/api/vault/status') {
+    return { vault: vault.statusFor(vaultToken) };
+  }
+  if (method === 'POST' && pathname === '/api/vault/unlock') {
+    const res = vault.unlockVault(vaultToken, input);
+    if (res.cookie) setCookie(res.cookie);
+    const { cookie, ...body } = res;
+    return body;
+  }
+  if (method === 'POST' && pathname === '/api/vault/seal-staged') {
+    const res = vault.sealStagedVault(vaultToken, input);
+    if (res.cookie) setCookie(res.cookie);
+    const { cookie, ...body } = res;
+    return body;
+  }
+  if (method === 'POST' && pathname === '/api/vault/lock') {
+    const res = vault.lockVault(vaultToken, input);
+    if (res.cookie) setCookie(res.cookie);
+    const { cookie, ...body } = res;
+    return body;
+  }
+  if (method === 'POST' && pathname === '/api/vault/change-password') {
+    return vault.changePassword(vaultToken, input);
+  }
+  if (method === 'GET' && pathname === '/api/bootstrap') {
+    return vault.decorateBootstrap(api.bootstrap(), vaultToken);
+  }
+
+  // Vault-isolated knowledge base upload & search
+  if (method === 'POST' && pathname === '/api/documents' && input?.vaultSlotId) {
+    const rt = vault.getRuntimeBySlot(vaultToken, String(input.vaultSlotId));
+    if (!rt) throw new AppError('该隐藏知识库未解锁或不存在。', 403);
+    const res = await rt.api.importDocument(input);
+    rt.persist();
+    const vp = rt.persona();
+    return { document: { ...res.document, isVault: true, vaultSlotId: rt.slotId, personaId: vp?.id || null } };
+  }
+  if (method === 'POST' && pathname === '/api/knowledge/search' && input?.vaultSlotId) {
+    const rt = vault.getRuntimeBySlot(vaultToken, String(input.vaultSlotId));
+    if (!rt) throw new AppError('该隐藏知识库未解锁或不存在。', 403);
+    return rt.api.searchKnowledge(input);
+  }
+
+  // Vault-isolated conversations creation
+  if (method === 'POST' && pathname === '/api/conversations') {
+    if (input?.kind === 'group' && Array.isArray(input.personaIds)) {
+      for (const pid of input.personaIds) {
+        if (vault.findRuntimeByPersona(vaultToken, pid)) {
+          throw new AppError('加密隐藏角色需在独立密室中单独对话，不可混入公共群聊以防数据泄露。', 400);
+        }
+      }
+    } else if (input?.personaId) {
+      const rt = vault.findRuntimeByPersona(vaultToken, input.personaId);
+      if (rt) {
+        const res = rt.api.createConversation(input);
+        rt.persist();
+        return { conversation: { ...res.conversation, isVault: true, vaultSlotId: rt.slotId } };
+      }
+    }
+  }
+
+  // Vault-isolated chat-state, graph, memories, bookmarks, message search
+  if (pathname === '/api/chat-state') {
+    const pid = method === 'GET' ? query.get('personaId') : input?.personaId;
+    const cid = method === 'GET' ? query.get('conversationId') : input?.conversationId;
+    const rt = vault.findRuntimeByPersona(vaultToken, pid) || vault.findRuntimeByConversation(vaultToken, cid);
+    if (rt) {
+      if (method === 'GET') return rt.api.getChatState({ personaId: pid, conversationId: cid || null });
+      const res = rt.api.updateChatState(input);
+      rt.persist();
+      return res;
+    }
+  }
+  if (method === 'GET' && pathname === '/api/graph') {
+    const rt = vault.findRuntimeByPersona(vaultToken, query.get('personaId'));
+    if (rt) {
+      const archived = query.get('includeArchived') ?? 'false';
+      if (!['true', 'false'].includes(archived)) throw new AppError('归档筛选必须为 true 或 false。');
+      return rt.api.getGraph({ personaId: query.get('personaId'), includeArchived: archived === 'true' });
+    }
+  }
+  if (method === 'POST' && pathname === '/api/graph/extract') {
+    const rt = vault.findRuntimeByPersona(vaultToken, input?.personaId);
+    if (rt) {
+      const res = await rt.api.extractGraph(input);
+      rt.persist();
+      return res;
+    }
+  }
+  if (method === 'POST' && pathname === '/api/memories/summarize') {
+    const rt = vault.findRuntimeByPersona(vaultToken, input?.personaId);
+    if (rt) {
+      const res = await rt.api.summarize(input);
+      rt.persist();
+      return res;
+    }
+  }
+  if (method === 'POST' && pathname === '/api/memories') {
+    const rt = vault.findRuntimeByPersona(vaultToken, input?.personaId);
+    if (rt) {
+      const res = rt.api.saveMemory(input);
+      rt.persist();
+      return { memory: { ...res.memory, isVault: true, vaultSlotId: rt.slotId } };
+    }
+  }
+  if (method === 'POST' && pathname === '/api/bookmarks') {
+    const rt = vault.findRuntimeByMessage(vaultToken, input?.messageId);
+    if (rt) {
+      const res = rt.api.toggleBookmark(input);
+      rt.persist();
+      return res;
+    }
+  }
+  if (method === 'GET' && pathname === '/api/messages/search') {
+    const q = query.get('q') || '';
+    const kind = query.get('kind') || 'all';
+    const personaId = query.get('personaId') || '';
+    const limit = Number(query.get('limit')) || 30;
+    if (personaId) {
+      const rt = vault.findRuntimeByPersona(vaultToken, personaId);
+      if (rt) return rt.api.searchMessages({ q, kind, personaId, limit });
+    } else {
+      const unlocked = vault.getUnlockedRuntimes(vaultToken);
+      if (unlocked.length) {
+        const combined = [...(api.searchMessages({ q, kind, personaId: '', limit }).results || [])];
+        for (const rt of unlocked) {
+          for (const row of (rt.api.searchMessages({ q, kind, personaId: '', limit }).results || [])) {
+            combined.push({ ...row, isVault: true, vaultSlotId: rt.slotId });
+          }
+        }
+        combined.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+        return { results: combined.slice(0, Math.max(1, Math.min(80, limit))) };
+      }
+    }
+  }
+
+  // Resource routes for vault entities
+  const parts = pathname.split('/').filter(Boolean).map(decodeURIComponent);
+  if (parts.length >= 3 && parts[0] === 'api') {
+    const [, resource, itemId, action] = parts;
+    if (resource === 'conversations' && itemId) {
+      const rt = vault.findRuntimeByConversation(vaultToken, itemId);
+      if (rt) {
+        if (method === 'GET' && !action) return rt.api.getConversation(itemId);
+        if (method === 'PUT' && !action) { const res = rt.api.updateConversation(itemId, input); rt.persist(); return res; }
+        if (method === 'POST' && action === 'branch') { const res = rt.api.branchConversation(itemId, input); rt.persist(); return res; }
+        if (method === 'POST' && action === 'messages') { const res = await rt.api.sendMessage(itemId, input); rt.persist(); return res; }
+        if (method === 'POST' && action === 'music-feedback') { const res = rt.api.musicFeedback(itemId, input); rt.persist(); return res; }
+      }
+    }
+    if (resource === 'personas' && itemId) {
+      const rt = vault.findRuntimeByPersona(vaultToken, itemId);
+      if (rt) {
+        if (method === 'PUT' && !action) {
+          const res = rt.api.savePersona(input, itemId);
+          rt.persist();
+          return { persona: { ...res.persona, isVault: true, vaultSlotId: rt.slotId } };
+        }
+        if (method === 'GET' && action === 'card') {
+          return rt.api.exportPersonaCard(itemId, { includeMemories: query.get('includeMemories') === 'true' });
+        }
+      }
+    }
+    if (resource === 'documents' && method === 'DELETE' && itemId && !action) {
+      const rt = vault.findRuntimeByDocument(vaultToken, itemId);
+      if (rt) { const res = rt.api.deleteDocument(itemId); rt.persist(); return res; }
+    }
+    if (resource === 'memories' && itemId && !action) {
+      const rt = vault.findRuntimeByMemory(vaultToken, itemId);
+      if (rt) {
+        if (method === 'PUT') { const res = rt.api.saveMemory(input, itemId); rt.persist(); return res; }
+        if (method === 'DELETE') { const res = rt.api.deleteMemory(itemId); rt.persist(); return res; }
+      }
+    }
+    if (resource === 'bookmarks' && itemId && !action) {
+      const rt = vault.findRuntimeByBookmark(vaultToken, itemId);
+      if (rt) {
+        if (method === 'PUT') { const res = rt.api.updateBookmark(itemId, input); rt.persist(); return res; }
+        if (method === 'DELETE') { const res = rt.api.deleteBookmark(itemId); rt.persist(); return res; }
+      }
+    }
+    if (resource === 'media' && itemId === 'stickers') {
+      if (method === 'POST' && !action && input?.vaultSlotId) {
+        const rt = vault.getRuntimeBySlot(vaultToken, String(input.vaultSlotId));
+        if (!rt) throw new AppError('该隐藏空间未解锁或不存在。', 403);
+        const res = rt.api.media.upload(input);
+        rt.persist();
+        return res;
+      }
+      if ((method === 'PUT' || method === 'DELETE') && action) {
+        const rt = vault.findRuntimeBySticker(vaultToken, action);
+        if (rt) {
+          const res = method === 'PUT' ? rt.api.media.edit(action, input) : rt.api.media.remove(action);
+          rt.persist();
+          return res;
+        }
+      }
+    }
+  }
+
+  return route(api, method, pathname, input, query);
+}
+
+export async function startServer({ port = 4317, dbPath = join(ROOT, 'data', 'agent.sqlite'), scheduler = true, modelOptions = {}, vaultOptions = null } = {}) {
   const store = createStore(dbPath);
-  const api = createService(store, modelOptions);
+  const effectiveModelOptions = {
+    ...modelOptions,
+    ...(dbPath !== ':memory:' && !('ttsKeyStore' in modelOptions)
+      ? { ttsKeyStore: createLocalModelKey(join(dirname(dbPath), 'tts-key.local')) }
+      : {}),
+  };
+  const api = createService(store, effectiveModelOptions);
+  const resolvedVaultDir = vaultOptions && 'vaultDir' in vaultOptions
+    ? vaultOptions.vaultDir
+    : (dbPath !== ':memory:' ? join(dirname(dbPath), 'vaults') : null);
+  const resolvedStagingDir = vaultOptions && 'stagingDir' in vaultOptions
+    ? vaultOptions.stagingDir
+    : (dbPath !== ':memory:' ? (process.env.AGENT_VAULT_STAGING_DIR || 'D:\\AGY_Work\\wechat-export\\staged-vaults') : null);
+  const vault = createVaultManager({
+    vaultDir: resolvedVaultDir,
+    stagingDir: resolvedStagingDir,
+    mainApi: api,
+    modelOptions: effectiveModelOptions,
+  });
   let currentPort;
   const sseClients = new Set();
   const server = http.createServer(async (request, response) => {
@@ -271,14 +494,73 @@ export async function startServer({ port = 4317, dbPath = join(ROOT, 'data', 'ag
         if (origin && origin !== `http://${host}`) throw new AppError('拒绝跨站访问。', 403);
         if (request.headers['sec-fetch-site'] === 'cross-site') throw new AppError('拒绝跨站访问。', 403);
       }
+      const vaultToken = parseCookieHeader(request.headers.cookie)[VAULT_COOKIE_NAME] || null;
+      if (request.method === 'GET' && url.pathname === '/api/vault/export') {
+        const exported = vault.exportEncryptedFile(vaultToken, url.searchParams.get('slotId') || '');
+        response.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Disposition': `attachment; filename="${exported.fileName}"`,
+          'Content-Length': exported.data.length,
+        });
+        return response.end(exported.data);
+      }
       if (['GET', 'HEAD'].includes(request.method) && /^\/guides\/[a-z]+\.md$/.test(url.pathname)) {
         const doc = api.guides.get(url.pathname.slice(8, -3));
         const content = Buffer.from(doc.content + '\n');
         response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': content.length });
         return response.end(request.method === 'HEAD' ? undefined : content);
       }
+      if (request.method === 'GET' && url.pathname === '/api/tts/settings') {
+        return json(200, { tts: api.tts.settings() });
+      }
+      if (request.method === 'PUT' && url.pathname === '/api/tts/settings') {
+        const input = await readJson(request);
+        return json(200, { tts: api.tts.updateSettings(input) });
+      }
+      if (request.method === 'POST' && url.pathname === '/api/tts/synthesize') {
+        const input = await readJson(request);
+        const controller = new AbortController();
+        const abort = () => controller.abort();
+        request.on('close', abort);
+        response.on('close', abort);
+        try {
+          let resolvedVoice = typeof input.voiceId === 'string' ? input.voiceId.trim() : '';
+          if (!resolvedVoice && typeof input.personaId === 'string' && input.personaId.trim()) {
+            const pid = input.personaId.trim();
+            const vaultRt = vault.findRuntimeByPersona(vaultToken, pid);
+            if (vaultRt) {
+              resolvedVoice = vaultRt.persona()?.voiceId || '';
+            } else if (!pid.startsWith('vault-persona-')) {
+              resolvedVoice = store.get('SELECT voiceId FROM personas WHERE id=?', pid)?.voiceId || '';
+            } else {
+              throw new AppError('该隐藏空间尚未解锁。', 403);
+            }
+          }
+          const audio = await api.tts.synthesize({
+            text: input.text,
+            voiceId: resolvedVoice,
+            signal: controller.signal,
+          });
+          if (!response.destroyed) {
+            response.writeHead(200, {
+              'Content-Type': audio.mime,
+              'Content-Length': audio.data.length,
+              'Cache-Control': 'no-store',
+            });
+            response.end(audio.data);
+          }
+        } finally {
+          request.off('close', abort);
+          response.off('close', abort);
+        }
+        return;
+      }
       if (['GET','HEAD'].includes(request.method) && url.pathname === '/api/media/sticker-image') {
-        const image = await api.media.image(url.searchParams.get('id'),request.method);
+        const stickerId = url.searchParams.get('id');
+        const vaultRt = vault.findRuntimeBySticker(vaultToken, stickerId);
+        const image = vaultRt
+          ? await vaultRt.api.media.image(stickerId, request.method)
+          : await api.media.image(stickerId, request.method);
         response.writeHead(200,{'Content-Type':image.mime,'Content-Length':image.size});
         return response.end(request.method==='HEAD'?undefined:image.data);
       }
@@ -329,7 +611,11 @@ export async function startServer({ port = 4317, dbPath = join(ROOT, 'data', 'ag
           const heartbeat=setInterval(()=>{if(!response.destroyed&&!response.writableNeedDrain)response.write(': keepalive\n\n');},15000);
           try{
             await emit({type:SSE_EVENTS.STATUS,phase:SSE_PHASES.THINKING});
-            const result=await api.sendMessage(conversationId,input,{onEvent:emit,signal:controller.signal});
+            const vaultRt = vault.findRuntimeByConversation(vaultToken, conversationId);
+            const result = vaultRt
+              ? await vaultRt.api.sendMessage(conversationId, input, { onEvent: emit, signal: controller.signal })
+              : await api.sendMessage(conversationId, input, { onEvent: emit, signal: controller.signal });
+            if (vaultRt) vaultRt.persist();
             await emit({type:SSE_EVENTS.DONE,...result});
           }catch(error){
             if(!controller.signal.aborted)await emit({type:SSE_EVENTS.ERROR,message:error instanceof AppError?error.message:'回复生成失败，请稍后重试。',status:error instanceof AppError?error.status:500});
@@ -359,7 +645,8 @@ export async function startServer({ port = 4317, dbPath = join(ROOT, 'data', 'ag
           }
           return;
         }
-        return json(200, await route(api, method, url.pathname, input, url.searchParams));
+        const setCookie = cookieHeader => { if (cookieHeader) response.setHeader('Set-Cookie', cookieHeader); };
+        return json(200, await routeWithVault(api, vault, vaultToken, method, url.pathname, input, url.searchParams, setCookie));
       }
       const asset = STATIC.get(url.pathname);
       if (!asset || !['GET', 'HEAD'].includes(request.method)) throw new AppError('页面不存在。', 404);
@@ -398,11 +685,12 @@ export async function startServer({ port = 4317, dbPath = join(ROOT, 'data', 'ag
   currentPort = server.address().port;
   if (scheduler) api.scheduler.start();
   return {
-    server, store, api, url: `http://127.0.0.1:${currentPort}`,
+    server, store, api, vault, url: `http://127.0.0.1:${currentPort}`,
     async close() {
       for (const client of sseClients) client.destroy();
       await new Promise((resolveClose, reject) => server.close(error => error ? reject(error) : resolveClose()));
       await api.scheduler.stop();
+      vault.close();
       store.close();
     },
   };

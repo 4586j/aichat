@@ -36,7 +36,7 @@ object KnowledgeEngine {
     private val HEADING_REGEX = Regex("^ {0,3}(#{1,6})\\s+(.+?)\\s*#*$")
     private val FENCE_OPEN_REGEX = Regex("^ {0,3}(`{3,}|~{3,})(.*)$")
     private val TABLE_SEP_REGEX = Regex("^\\s*\\|?\\s*:?-{3,}:?\\s*(\\|\\s*:?-{3,}:?\\s*)*\\|?\\s*$")
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = com.qiyi.companion.data.QiYiJson.Loose
 
     private class ChunkSearchIndex(
         val fingerprint: Long,
@@ -192,11 +192,26 @@ object KnowledgeEngine {
         return h
     }
 
+    @Volatile
+    private var lastImmutableChunksRef: List<KnowledgeChunkEntity>? = null
+    @Volatile
+    private var lastImmutableIndex: ChunkSearchIndex? = null
+
     private fun getOrBuildIndex(chunks: List<KnowledgeChunkEntity>): ChunkSearchIndex {
+        // O(1) identity fast-path for guaranteed-unmodifiable snapshots (skips full fingerprint loop)
+        if (chunks === lastImmutableChunksRef) {
+            lastImmutableIndex?.let { if (it.size == chunks.size) return it }
+        }
         val fp = computeChunksFingerprint(chunks)
         synchronized(indexLock) {
             val cached = indexCache[fp]
-            if (cached != null && cached.size == chunks.size) return cached
+            if (cached != null && cached.size == chunks.size) {
+                if (chunks.javaClass.name.contains("Unmodifiable")) {
+                    lastImmutableChunksRef = chunks
+                    lastImmutableIndex = cached
+                }
+                return cached
+            }
         }
 
         val n = chunks.size
@@ -247,6 +262,10 @@ object KnowledgeEngine {
         )
         synchronized(indexLock) {
             indexCache[fp] = built
+        }
+        if (chunks.javaClass.name.contains("Unmodifiable")) {
+            lastImmutableChunksRef = chunks
+            lastImmutableIndex = built
         }
         return built
     }

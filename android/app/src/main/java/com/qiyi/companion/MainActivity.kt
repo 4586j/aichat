@@ -26,9 +26,11 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -48,6 +50,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddComment
 import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.FileDownload
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MailOutline
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MusicNote
@@ -82,7 +85,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -96,6 +101,7 @@ import com.qiyi.companion.ui.QiYiViewModel
 import com.qiyi.companion.ui.onboarding.OnboardingWizardDialog
 import com.qiyi.companion.ui.screens.ChatScreen
 import com.qiyi.companion.ui.screens.CreateGroupChatDialog
+import com.qiyi.companion.ui.screens.HiddenVaultDialog
 import com.qiyi.companion.ui.screens.HistoryDrawerContent
 import com.qiyi.companion.ui.screens.LibraryScreen
 import com.qiyi.companion.ui.screens.MailDraftSheet
@@ -251,6 +257,7 @@ private fun QiYiAppRoot(
     val activeCustomTheme by viewModel.activeCustomTheme.collectAsStateWithLifecycle()
     val miniApps by viewModel.miniApps.collectAsStateWithLifecycle()
     val personas by viewModel.personas.collectAsStateWithLifecycle()
+    val unlockedVaults by viewModel.unlockedVaults.collectAsStateWithLifecycle()
     val musicState by viewModel.musicState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
@@ -262,6 +269,7 @@ private fun QiYiAppRoot(
     var showUsageSheet by remember { mutableStateOf(false) }
     var showMailSheet by remember { mutableStateOf(false) }
     var showGroupDialog by remember { mutableStateOf(false) }
+    var showHiddenVaultDialog by remember { mutableStateOf(false) }
     var showSshFromDrawer by remember { mutableStateOf(false) }
     var drawerSshHostId by remember { mutableStateOf<String?>(null) }
     var mailInitialBody by remember { mutableStateOf("") }
@@ -447,7 +455,9 @@ private fun QiYiAppRoot(
                         onNewChat = {
                             selectedTab = 0
                             viewModel.startNewConversation()
-                        }
+                        },
+                        unlockedVaultCount = unlockedVaults.size,
+                        onOpenHiddenVault = { showHiddenVaultDialog = true }
                     )
                 }
             ) { innerPadding ->
@@ -583,12 +593,29 @@ private fun QiYiAppRoot(
 
         if (showGroupDialog) {
             CreateGroupChatDialog(
-                personas = personas,
+                personas = personas.filterNot { viewModel.isVaultPersona(it.id) },
                 onDismiss = { showGroupDialog = false },
                 onCreate = { selectedIds, title ->
                     showGroupDialog = false
                     selectedTab = 0
                     viewModel.createGroupConversation(selectedIds, title)
+                }
+            )
+        }
+
+        if (showHiddenVaultDialog) {
+            HiddenVaultDialog(
+                viewModel = viewModel,
+                onDismiss = { showHiddenVaultDialog = false },
+                onEnterPersonaChat = { personaId ->
+                    showHiddenVaultDialog = false
+                    viewModel.selectPersona(personaId)
+                    selectedTab = 0
+                },
+                onOpenVaultKnowledge = { slotId ->
+                    showHiddenVaultDialog = false
+                    viewModel.setKnowledgeVaultScope(slotId)
+                    selectedTab = 2
                 }
             )
         }
@@ -815,6 +842,7 @@ private fun QiYiAppRoot(
  * - Right: 5 classical window tabs (对话 / 人设 / 书阁 / 任务 / 设置)
  * - Row 2 (Utility Strip): compact status/music ticker + 导出 / 新建 (on Chat tab) + 用量 / 邮件 / 音乐
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun GardenTopNavBar(
     tabs: List<String>,
@@ -827,9 +855,12 @@ private fun GardenTopNavBar(
     onOpenUsage: () -> Unit,
     onOpenMail: () -> Unit,
     onExportChat: () -> Unit,
-    onNewChat: () -> Unit
+    onNewChat: () -> Unit,
+    unlockedVaultCount: Int = 0,
+    onOpenHiddenVault: () -> Unit = {}
 ) {
     val garden = LocalGardenColors.current
+    val haptic = LocalHapticFeedback.current
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -901,7 +932,19 @@ private fun GardenTopNavBar(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .combinedClickable(
+                        onClick = {
+                            if (musicState.currentTrack != null) onOpenMusicSheet()
+                        },
+                        onLongClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onOpenHiddenVault()
+                        }
+                    )
+                    .padding(vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
@@ -909,7 +952,13 @@ private fun GardenTopNavBar(
                     Surface(
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
-                            .clickable(onClick = onOpenMusicSheet),
+                            .combinedClickable(
+                                onClick = onOpenMusicSheet,
+                                onLongClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onOpenHiddenVault()
+                                }
+                            ),
                         shape = RoundedCornerShape(999.dp),
                         color = garden.bambooSoft,
                         border = BorderStroke(0.7.dp, garden.lineStrong)
@@ -969,6 +1018,14 @@ private fun GardenTopNavBar(
                         icon = Icons.Default.AddComment,
                         primary = true,
                         onClick = onNewChat
+                    )
+                }
+                if (unlockedVaultCount > 0) {
+                    UtilityIconButton(
+                        icon = Icons.Default.LockOpen,
+                        contentDescription = "隐藏空间（已解锁 $unlockedVaultCount）",
+                        active = true,
+                        onClick = onOpenHiddenVault
                     )
                 }
                 UtilityIconButton(Icons.Default.BarChart, "用量", onOpenUsage)

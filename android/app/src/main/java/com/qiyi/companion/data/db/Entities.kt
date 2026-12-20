@@ -17,7 +17,8 @@ data class PersonaEntity(
     val greeting: String = "",
     val avatar: String = "",
     val model: String = "",
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val voiceId: String = ""
 )
 
 @Entity(
@@ -47,7 +48,8 @@ data class ConversationEntity(
     val compactedUpToMessageId: Long = 0L,
     val compactedAt: Long = 0L,
     val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val mode: String = "agent" // "chat" | "agent"
 )
 
 @Entity(

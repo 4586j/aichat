@@ -71,6 +71,7 @@ import com.qiyi.companion.data.knowledge.StarGraphEngine
 import com.qiyi.companion.data.knowledge.StarNodeKind
 import com.qiyi.companion.data.media.AvatarImageHelper
 import com.qiyi.companion.ui.QiYiViewModel
+import com.qiyi.companion.ui.theme.GardenFormField
 import com.qiyi.companion.ui.theme.GardenTagPill
 import com.qiyi.companion.ui.theme.GardenWindowButton
 import com.qiyi.companion.ui.theme.LocalGardenColors
@@ -143,7 +144,9 @@ fun LibraryScreen(
 private fun KnowledgeTabContent(viewModel: QiYiViewModel) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
-    val documents by viewModel.knowledgeDocuments.collectAsStateWithLifecycle()
+    val unlockedVaults by viewModel.unlockedVaults.collectAsStateWithLifecycle()
+    val knowledgeVaultScope by viewModel.knowledgeVaultScope.collectAsStateWithLifecycle()
+    val documents by viewModel.activeKnowledgeDocuments.collectAsStateWithLifecycle()
     val searchResults by viewModel.knowledgeSearchResults.collectAsStateWithLifecycle()
     val isClippingWeb by viewModel.isClippingWeb.collectAsStateWithLifecycle()
     val tagsVersion by viewModel.knowledgeTagsVersion.collectAsStateWithLifecycle()
@@ -206,6 +209,31 @@ private fun KnowledgeTabContent(viewModel: QiYiViewModel) {
         contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        if (unlockedVaults.isNotEmpty()) {
+            item(key = "vault_scope_bar") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilterChip(
+                        selected = knowledgeVaultScope == null,
+                        onClick = { viewModel.setKnowledgeVaultScope(null) },
+                        label = { Text("公共书阁") }
+                    )
+                    unlockedVaults.forEach { vault ->
+                        FilterChip(
+                            selected = knowledgeVaultScope == vault.slotId,
+                            onClick = { viewModel.setKnowledgeVaultScope(vault.slotId) },
+                            label = { Text("${vault.personaName} · 独立加密库 (${vault.docCount})") }
+                        )
+                    }
+                }
+            }
+        }
+
         item(key = "actions") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
@@ -229,13 +257,15 @@ private fun KnowledgeTabContent(viewModel: QiYiViewModel) {
                         modifier = Modifier.weight(1f)
                     )
                 }
-                GardenWindowButton(
-                    text = if (dueFlashcardCount > 0) "✦ 闪卡复习（待复习 $dueFlashcardCount / 共 ${flashcards.size} 张）"
-                    else "✦ 闪卡复习 · 从书阁文档自动出题（共 ${flashcards.size} 张）",
-                    primary = false,
-                    onClick = { showFlashcardDialog = true },
-                    modifier = Modifier.fillMaxWidth()
-                )
+                if (knowledgeVaultScope == null) {
+                    GardenWindowButton(
+                        text = if (dueFlashcardCount > 0) "✦ 闪卡复习（待复习 $dueFlashcardCount / 共 ${flashcards.size} 张）"
+                        else "✦ 闪卡复习 · 从书阁文档自动出题（共 ${flashcards.size} 张）",
+                        primary = false,
+                        onClick = { showFlashcardDialog = true },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
         }
 
@@ -315,7 +345,7 @@ private fun KnowledgeTabContent(viewModel: QiYiViewModel) {
             }
         }
 
-        if (allTags.isNotEmpty()) {
+        if (knowledgeVaultScope == null && allTags.isNotEmpty()) {
             item(key = "tag_filter_bar") {
                 Row(
                     modifier = Modifier
@@ -613,21 +643,8 @@ private fun KnowledgeTabContent(viewModel: QiYiViewModel) {
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    OutlinedTextField(
-                        value = title,
-                        onValueChange = { title = it },
-                        label = { Text("文档标题") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = body,
-                        onValueChange = { body = it },
-                        label = { Text("正文内容（支持 Markdown）") },
-                        minLines = 5,
-                        maxLines = 10,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    GardenFormField(value = title, onValueChange = { title = it }, label = "文档标题")
+                    GardenFormField(value = body, onValueChange = { body = it }, label = "正文内容（支持 Markdown）", singleLine = false, minLines = 5, maxLines = 10)
                 }
             },
             confirmButton = {
@@ -990,9 +1007,9 @@ private fun MemoryGraphTabContent(viewModel: QiYiViewModel) {
             title = { Text("新增关系图谱三元组") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = subject, onValueChange = { subject = it }, label = { Text("主体（如：我）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = predicate, onValueChange = { predicate = it }, label = { Text("关系（如：擅长 / 居住在 / 喜欢）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = obj, onValueChange = { obj = it }, label = { Text("客体（如：Kotlin / 杭州 / 龙井）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    GardenFormField(value = subject, onValueChange = { subject = it }, label = "主体（如：我）")
+                    GardenFormField(value = predicate, onValueChange = { predicate = it }, label = "关系（如：擅长 / 居住在 / 喜欢）")
+                    GardenFormField(value = obj, onValueChange = { obj = it }, label = "客体（如：Kotlin / 杭州 / 龙井）")
                 }
             },
             confirmButton = {

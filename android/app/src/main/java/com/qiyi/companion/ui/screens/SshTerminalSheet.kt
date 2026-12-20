@@ -92,6 +92,8 @@ import com.qiyi.companion.data.ssh.SshHostProfile
 import com.qiyi.companion.data.ssh.SshHostStore
 import com.qiyi.companion.ui.QiYiViewModel
 import com.qiyi.companion.ui.ssh.SshAiChatPane
+import com.qiyi.companion.ui.theme.GardenConfirmDialog
+import com.qiyi.companion.ui.theme.GardenFormField
 import com.qiyi.companion.ui.theme.GardenTagPill
 import com.qiyi.companion.ui.theme.GardenWindowButton
 import com.qiyi.companion.ui.theme.LocalGardenColors
@@ -1122,21 +1124,15 @@ fun SshOpsDialog(
     // Critical command confirmation inside terminal
     pendingCriticalCmd?.let { critCmd ->
         val host = currentActive
-        AlertDialog(
-            onDismissRequest = { pendingCriticalCmd = null },
-            title = { Text("⚠️ 高危命令二次确认") },
-            text = {
-                Text("命令「$critCmd」命中高危破坏规则，可能导致数据丢失或服务器宕机。确定要在「${host?.alias.orEmpty()}」上执行吗？")
+        GardenConfirmDialog(
+            title = "⚠️ 高危命令二次确认",
+            message = "命令「$critCmd」命中高危破坏规则，可能导致数据丢失或服务器宕机。确定要在「${host?.alias.orEmpty()}」上执行吗？",
+            confirmText = "确认执行",
+            onConfirm = {
+                pendingCriticalCmd = null
+                if (host != null) executeCommandNow(host, critCmd)
             },
-            confirmButton = {
-                Button(onClick = {
-                    pendingCriticalCmd = null
-                    if (host != null) executeCommandNow(host, critCmd)
-                }) { Text("确认执行") }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingCriticalCmd = null }) { Text("取消") }
-            }
+            onDismiss = { pendingCriticalCmd = null }
         )
     }
 
@@ -1147,13 +1143,7 @@ fun SshOpsDialog(
             onDismissRequest = { showSftpReadDialog = false },
             title = { Text("SFTP 读取远程文件") },
             text = {
-                OutlinedTextField(
-                    value = pathInput,
-                    onValueChange = { pathInput = it },
-                    label = { Text("远程绝对路径") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                GardenFormField(value = pathInput, onValueChange = { pathInput = it }, label = "远程绝对路径")
             },
             confirmButton = {
                 Button(

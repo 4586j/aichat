@@ -37,7 +37,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CustomThemeEntity::class,
         ExtensionRevisionEntity::class
     ],
-    version = 15,
+    version = 17,
     exportSchema = true
 )
 abstract class QiYiDatabase : RoomDatabase() {
@@ -527,6 +527,18 @@ abstract class QiYiDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_15_16 = object : Migration(15, 16) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `personas` ADD COLUMN `voiceId` TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
+        val MIGRATION_16_17 = object : Migration(16, 17) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `conversations` ADD COLUMN `mode` TEXT NOT NULL DEFAULT 'agent'")
+            }
+        }
+
         fun getInstance(context: Context): QiYiDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -548,7 +560,9 @@ abstract class QiYiDatabase : RoomDatabase() {
                         MIGRATION_11_12,
                         MIGRATION_12_13,
                         MIGRATION_13_14,
-                        MIGRATION_14_15
+                        MIGRATION_14_15,
+                        MIGRATION_15_16,
+                        MIGRATION_16_17
                     )
                     .build()
                     .also { instance = it }

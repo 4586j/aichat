@@ -65,7 +65,8 @@ const ICON_PATHS = {
   share: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>',
   quote: '<path d="M3 21c3 0 7-1 7-8V5c0-1.1-.9-2-2-2H4c-1.1 0-2 .9-2 2v6c0 1.1.9 2 2 2h4c0 3.5-1 5.5-5 6v2Zm11 0c3 0 7-1 7-8V5c0-1.1-.9-2-2-2h-4c-1.1 0-2 .9-2 2v6c0 1.1.9 2 2 2h4c0 3.5-1 5.5-5 6v2Z"/>',
   branch: '<circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="8" r="2.5"/><path d="M6 8.5v7M6 12c0-2 3-4 9.5-4"/>',
-  star: '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>'
+  star: '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>',
+  volume: '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>'
 };
 function icon(name) {
   return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON_PATHS[name] || ICON_PATHS.leaf}</svg>`;
@@ -131,12 +132,15 @@ const state = {
   data: null, page: Object.hasOwn(PAGES, location.hash.slice(1)) ? location.hash.slice(1) : 'chat',
   connection: 'loading', lastSync: null, bootstrapError: '', refreshing: false, dataVersion: 0,
   personaId: '', conversationId: null, personaConversations: new Map(),
+  chatMode: (() => {
+    try { return localStorage.getItem('qiyi-chat-mode') === 'agent' ? 'agent' : 'chat'; } catch { return 'chat'; }
+  })(),
   messages: new Map(), loadingConversations: new Set(), loadErrors: new Map(),
   drafts: new Map(), draftVersions: new Map(), chatErrors: new Map(), streamFailures: new Map(), sending: null, newConversationBusy: false,
   setupPrompts: new Set(),
   attachments: new Map(),
   analysis: { text: '', target: '', fileName: '', result: null, resultTarget: '', busy: false, error: '' },
-  knowledge: { query: '', result: null, resultQuery: '', busy: false, uploading: false, error: '', uploadError: '' },
+  knowledge: { scope: 'public', query: '', result: null, resultQuery: '', busy: false, uploading: false, error: '', uploadError: '' },
   memoryRole: 'all', memoryStatus: 'active', memoryView: 'list', busy: new Set(),
   graph: { personaId: '', includeArchived: false, data: null, loading: false, error: '', sequence: 0 },
   settingsDraft: null, settingsDirty: false, settingsSaving: false, settingsError: '',
@@ -168,6 +172,255 @@ let dialogSaving = false;
 let refreshSequence = 0;
 let lastBootstrapFingerprint = '';
 const seenMessageKeys = new Set();
+const TTS_PRESET_FALLBACK = {
+  siliconflow: { id: 'siliconflow', label: '硅基流动 SiliconFlow (CosyVoice2)', baseUrl: 'https://api.siliconflow.cn/v1/audio/speech', model: 'FunAudioLLM/CosyVoice2-0.5B', defaultVoice: 'FunAudioLLM/CosyVoice2-0.5B:bella' },
+  minimax: { id: 'minimax', label: 'MiniMax 海螺语音 (t2a_v2)', baseUrl: 'https://api.minimaxi.com/v1/t2a_v2', model: 'speech-02-hd', defaultVoice: '' },
+  fish: { id: 'fish', label: 'Fish Audio (v1/tts)', baseUrl: 'https://api.fish.audio/v1/tts', model: 's3-pro', defaultVoice: '' },
+  openai: { id: 'openai', label: '通用 OpenAI 兼容 (/v1/audio/speech)', baseUrl: 'https://api.openai.com/v1/audio/speech', model: 'tts-1', defaultVoice: 'alloy' }
+};
+const ttsState = {
+  audio: null,
+  playingKey: '',
+  loadingKey: '',
+  abort: null,
+  cache: new Map(),
+  revealedKeys: new Set(),
+  saving: false,
+  testing: false,
+  testResult: null
+};
+function ttsConfig() {
+  const server = state.data?.tts;
+  const provider = server?.provider && TTS_PRESET_FALLBACK[server.provider] ? server.provider : 'siliconflow';
+  const preset = server?.presets?.[provider] || TTS_PRESET_FALLBACK[provider];
+  return {
+    provider,
+    baseUrl: server?.baseUrl || preset.baseUrl,
+    model: server?.model || preset.model,
+    defaultVoice: server?.defaultVoice || '',
+    speed: Number.isFinite(Number(server?.speed)) ? Number(server.speed) : 1,
+    voiceMode: server?.voiceMode === 'voice_only' ? 'voice_only' : 'normal',
+    autoPlay: Boolean(server?.autoPlay),
+    hasApiKey: Boolean(server?.hasApiKey),
+    presets: server?.presets || TTS_PRESET_FALLBACK
+  };
+}
+function sanitizeClientVoiceText(raw) {
+  return String(raw || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1')
+    .replace(/https?:\/\/\S+/g, ' ')
+    .replace(/\[表情:[^\]\n]{1,24}\]/g, '')
+    .replace(/\[\d{1,2}\]/g, '')
+    .replace(/\s*\|\|\|\s*/g, '，')
+    .replace(/[*#_>~]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+function estimateVoiceSeconds(raw) {
+  const len = sanitizeClientVoiceText(raw).length;
+  if (!len) return 1;
+  return Math.max(1, Math.min(60, Math.round(len / 4.2)));
+}
+function voiceBarWidthPx(sec) {
+  return Math.round(Math.min(240, 88 + Math.min(Math.max(sec, 1), 30) * 5.2));
+}
+function syncTtsDomState() {
+  $$('[data-action="play-tts"]').forEach(el => {
+    const key = el.dataset.ttsKey || '';
+    const isPlaying = Boolean(key && key === ttsState.playingKey);
+    const isLoading = Boolean(key && key === ttsState.loadingKey);
+    el.classList.toggle('is-playing', isPlaying);
+    el.classList.toggle('is-loading', isLoading);
+    el.setAttribute('aria-pressed', String(isPlaying));
+    const label = el.querySelector('.tts-play-label');
+    if (label) label.textContent = isLoading ? '合成中…' : isPlaying ? '停止播放' : '听语音';
+    const secEl = el.querySelector('.wechat-voice-sec');
+    if (secEl) {
+      const baseSec = el.dataset.ttsSec || '1';
+      secEl.textContent = isLoading ? '合成中…' : `${baseSec}″`;
+    }
+  });
+}
+function stopTtsPlayback({ sync = true } = {}) {
+  if (ttsState.abort) {
+    try { ttsState.abort.abort(); } catch {}
+    ttsState.abort = null;
+  }
+  if (ttsState.audio) {
+    try { ttsState.audio.pause(); ttsState.audio.src = ''; } catch {}
+    ttsState.audio = null;
+  }
+  ttsState.playingKey = '';
+  ttsState.loadingKey = '';
+  if (sync) syncTtsDomState();
+}
+function purgeTtsCache() {
+  stopTtsPlayback({ sync: false });
+  for (const blobUrl of ttsState.cache.values()) {
+    try { URL.revokeObjectURL(blobUrl); } catch {}
+  }
+  ttsState.cache.clear();
+  ttsState.revealedKeys.clear();
+}
+async function playTtsSegment({ key, text: rawText, personaId = '', voiceId = '' }) {
+  const cleanText = sanitizeClientVoiceText(rawText);
+  if (!cleanText) {
+    toast('这条消息没有可朗读的文字内容。', 'info');
+    return;
+  }
+  if ((ttsState.playingKey && ttsState.playingKey === key) || (ttsState.loadingKey && ttsState.loadingKey === key)) {
+    stopTtsPlayback();
+    return;
+  }
+  stopTtsPlayback({ sync: false });
+  const cfg = ttsConfig();
+  const cacheKey = `${personaId}|${voiceId}|${cfg.provider}|${cfg.model}|${cfg.speed}|${cleanText}`;
+  let blobUrl = ttsState.cache.get(cacheKey) || '';
+  if (!blobUrl) {
+    const controller = new AbortController();
+    ttsState.abort = controller;
+    ttsState.loadingKey = key;
+    syncTtsDomState();
+    try {
+      const response = await fetch('/api/tts/synthesize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: cleanText, personaId, voiceId }),
+        signal: controller.signal
+      });
+      if (!response.ok) {
+        let errMsg = `语音合成失败（HTTP ${response.status}）`;
+        try {
+          const errBody = await response.json();
+          if (errBody?.error) errMsg = errBody.error;
+        } catch {}
+        throw new Error(errMsg);
+      }
+      const blob = await response.blob();
+      blobUrl = URL.createObjectURL(blob);
+      if (ttsState.cache.size >= 40) {
+        const oldestKey = ttsState.cache.keys().next().value;
+        const oldestUrl = ttsState.cache.get(oldestKey);
+        if (oldestUrl) { try { URL.revokeObjectURL(oldestUrl); } catch {} }
+        ttsState.cache.delete(oldestKey);
+      }
+      ttsState.cache.set(cacheKey, blobUrl);
+    } catch (error) {
+      if (controller.signal.aborted || error?.name === 'AbortError') return;
+      ttsState.loadingKey = '';
+      ttsState.abort = null;
+      syncTtsDomState();
+      toast(error.message || '云端语音合成失败，请检查设置页中的 TTS 配置。', 'error');
+      return;
+    } finally {
+      if (ttsState.abort === controller) ttsState.abort = null;
+    }
+  }
+  if (ttsState.loadingKey && ttsState.loadingKey !== key) return;
+  const audio = new Audio(blobUrl);
+  ttsState.audio = audio;
+  ttsState.loadingKey = '';
+  ttsState.playingKey = key;
+  syncTtsDomState();
+  audio.onended = () => {
+    if (ttsState.audio === audio) {
+      ttsState.audio = null;
+      ttsState.playingKey = '';
+      syncTtsDomState();
+    }
+  };
+  audio.onerror = () => {
+    if (ttsState.audio === audio) {
+      ttsState.audio = null;
+      ttsState.playingKey = '';
+      syncTtsDomState();
+      toast('音频播放失败，请重试。', 'error');
+    }
+  };
+  try {
+    await audio.play();
+  } catch (error) {
+    if (ttsState.audio === audio) {
+      ttsState.audio = null;
+      ttsState.playingKey = '';
+      syncTtsDomState();
+    }
+    toast(error?.name === 'NotAllowedError' ? '浏览器拦截了自动发声，请手动点击语音条播放。' : (error?.message || '无法播放语音。'), 'info');
+  }
+}
+async function toggleVoiceMode() {
+  const next = ttsConfig().voiceMode === 'voice_only' ? 'normal' : 'voice_only';
+  stopTtsPlayback({ sync: false });
+  const res = await api('/tts/settings', 'PUT', { voiceMode: next });
+  if (state.data && res?.tts) state.data.tts = res.tts;
+  renderPage();
+  toast(next === 'voice_only' ? '已切换为「纯语音模式」（微信绿色语音条，可点按转文字）。' : '已切换为「普通模式」（文字气泡 + 🔊 点播语音）。');
+}
+function collectTtsFormPayload() {
+  const form = $('#tts-settings-form');
+  if (!form) return null;
+  const data = new FormData(form);
+  const clearApiKey = Boolean($('#tts-clearApiKey', form)?.checked);
+  return {
+    provider: String(data.get('provider') || 'siliconflow').trim(),
+    baseUrl: String(data.get('baseUrl') || '').trim(),
+    model: String(data.get('model') || '').trim(),
+    defaultVoice: String(data.get('defaultVoice') || '').trim(),
+    speed: Number(data.get('speed') || 1),
+    voiceMode: String(data.get('voiceMode') || 'normal').trim(),
+    autoPlay: Boolean($('#tts-autoPlay', form)?.checked),
+    clearApiKey,
+    apiKey: clearApiKey ? '' : String(data.get('apiKey') || '')
+  };
+}
+async function saveTtsSettings({ notify = true } = {}) {
+  if (ttsState.saving) return false;
+  const payload = collectTtsFormPayload();
+  if (!payload) return false;
+  ttsState.saving = true;
+  ttsState.testResult = null;
+  renderPage();
+  try {
+    const res = await api('/tts/settings', 'PUT', payload);
+    if (state.data && res?.tts) state.data.tts = res.tts;
+    purgeTtsCache();
+    if (notify) toast('云端语音复刻配置已保存（密钥仅存本机，绝不入库）。');
+    return true;
+  } catch (error) {
+    ttsState.testResult = { ok: false, message: error.message || '保存失败。' };
+    if (notify) toast(error.message || '保存语音配置失败。', 'error');
+    return false;
+  } finally {
+    ttsState.saving = false;
+    renderPage();
+  }
+}
+async function testTtsSettings() {
+  if (ttsState.testing || ttsState.saving) return;
+  const saved = await saveTtsSettings({ notify: false });
+  if (!saved) return;
+  ttsState.testing = true;
+  ttsState.testResult = null;
+  renderPage();
+  try {
+    const cfg = ttsConfig();
+    if (!cfg.hasApiKey) throw new Error('请先填写 TTS API Key 再测试发声。');
+    await playTtsSegment({
+      key: 'tts-settings-test',
+      text: '你好呀，现在听到的是云端复刻声音的测试播报。',
+      personaId: '',
+      voiceId: cfg.defaultVoice || ''
+    });
+    ttsState.testResult = { ok: true, message: '合成请求已返回并开始试听。' };
+  } catch (error) {
+    ttsState.testResult = { ok: false, message: error.message || '测试发声失败。' };
+  } finally {
+    ttsState.testing = false;
+    renderPage();
+  }
+}
 function bootstrapFingerprint(data) {
   try { return JSON.stringify(data); } catch { return ''; }
 }
@@ -281,6 +534,26 @@ function toast(message, kind = 'success') {
 }
 function currentPersona() { return state.data?.personas.find(p => p.id === state.personaId); }
 function personaById(id) { return state.data?.personas.find(p => p.id === id) || null; }
+function isVaultPersona(id) { return Boolean(personaById(id)?.isVault); }
+function isVaultConversation(convOrId) {
+  const conv = typeof convOrId === 'string' ? state.data?.conversations?.find(c => c.id === convOrId) : convOrId;
+  return Boolean(conv?.isVault || (conv?.personaId && isVaultPersona(conv.personaId)));
+}
+function conversationModeOf(conv) {
+  if (!conv) return state.chatMode;
+  if (conv.isVault || isVaultPersona(conv.personaId)) return 'chat';
+  return conv.mode === 'chat' ? 'chat' : 'agent';
+}
+function isCompanionChat(conv = currentConversation(), persona = currentPersona()) {
+  if (isGroupConversation(conv)) return false;
+  if (persona && isVaultPersona(persona.id)) return true;
+  if (conv) return conversationModeOf(conv) === 'chat';
+  return state.chatMode === 'chat';
+}
+function personaModeKey(personaId, mode = state.chatMode) {
+  return `${mode === 'agent' ? 'agent' : 'chat'}:${personaId}`;
+}
+function unlockedVaults() { return state.data?.vault?.unlocked || []; }
 function currentConversation() { return state.data?.conversations?.find(c => c.id === state.conversationId) || null; }
 function isGroupConversation(conv = currentConversation()) { return Boolean(conv && conv.kind === 'group'); }
 function groupMembers(conv = currentConversation()) {
@@ -291,7 +564,7 @@ function messagePersona(message, fallback) {
   return (message?.speakerPersonaId && personaById(message.speakerPersonaId)) || fallback || null;
 }
 function personaName(id) { return state.data?.personas.find(p => p.id === id)?.name || '未关联角色'; }
-function currentDraftKey() { return state.conversationId || `new:${state.personaId}`; }
+function currentDraftKey() { return state.conversationId || `new:${state.chatMode}:${state.personaId}`; }
 
 function currentAttachments(key = currentDraftKey()) {
   return state.attachments.get(key) || [];
@@ -522,6 +795,17 @@ function updateShell() {
       topbarUserAvatar.innerHTML = renderUserAvatar('mini', avatarKey);
     }
   }
+  const vaultUnlocked = unlockedVaults();
+  const vaultEntryBtn = $('#vault-entry-btn');
+  const vaultEntryLabel = $('#vault-entry-label');
+  const vaultQuickLock = $('#vault-quick-lock-btn');
+  if (vaultEntryBtn && vaultEntryLabel) {
+    vaultEntryBtn.classList.toggle('is-unlocked', vaultUnlocked.length > 0);
+    vaultEntryLabel.textContent = vaultUnlocked.length > 0 ? `密室已启 (${vaultUnlocked.length})` : '本地存储';
+  }
+  if (vaultQuickLock) {
+    vaultQuickLock.hidden = vaultUnlocked.length === 0;
+  }
 }
 function initializeSettingsDraft() {
   if (state.settingsDraft) return;
@@ -573,8 +857,13 @@ async function refreshData({ silent = false, draw = true, background = false } =
     if (background && !dataChanged && !hadBootstrapError) draw = false;
     state.data = data;
     for (const conversation of data.conversations) {
+      if (conversation.isVault) continue;
       const recovered = localStorage.getItem('active_flight:' + conversation.id);
       if (recovered !== null && !state.drafts.has(conversation.id)) state.drafts.set(conversation.id, recovered);
+    }
+    if (state.knowledge.scope !== 'public' && !(data.vault?.unlocked || []).some(v => v.slotId === state.knowledge.scope)) {
+      state.knowledge.scope = 'public';
+      state.knowledge.result = null;
     }
     mediaUI.sync(data.media);
     mailUI.sync(data.mail);
@@ -594,8 +883,11 @@ async function refreshData({ silent = false, draw = true, background = false } =
         state.personaId = (data.personas.find(p => p.name === '望舒') || data.personas[0])?.id || '';
       }
     }
+    if (isVaultPersona(state.personaId)) state.chatMode = 'chat';
+    const activeMode = state.chatMode;
     let candidate = state.conversationId;
-    if (!candidate || !data.conversations.some(c => c.id === candidate && (c.kind === 'group' || c.personaId === state.personaId))) {
+    const matchesDirectMode = c => c.kind !== 'group' && c.personaId === state.personaId && conversationModeOf(c) === activeMode;
+    if (!candidate || !data.conversations.some(c => c.id === candidate && (c.kind === 'group' || matchesDirectMode(c)))) {
       let savedActive = null;
       let savedConv = null;
       try {
@@ -603,31 +895,36 @@ async function refreshData({ silent = false, draw = true, background = false } =
         const activeGroup = savedActive ? data.conversations.find(c => c.id === savedActive && c.kind === 'group') : null;
         if (activeGroup) savedConv = activeGroup.id;
         else {
-          savedConv = localStorage.getItem('qiyi-persona-conversation:' + state.personaId) ||
-            (data.conversations.some(c => c.id === savedActive && c.kind !== 'group' && c.personaId === state.personaId) ? savedActive : null);
+          const modeSaved = localStorage.getItem('qiyi-persona-conversation:' + personaModeKey(state.personaId, activeMode));
+          const legacySaved = localStorage.getItem('qiyi-persona-conversation:' + state.personaId);
+          savedConv = (modeSaved && data.conversations.some(c => c.id === modeSaved && matchesDirectMode(c)) ? modeSaved : null)
+            || (legacySaved && data.conversations.some(c => c.id === legacySaved && matchesDirectMode(c)) ? legacySaved : null)
+            || (data.conversations.some(c => c.id === savedActive && matchesDirectMode(c)) ? savedActive : null);
         }
       } catch {}
-      if (!savedConv) savedConv = state.personaConversations.get(state.personaId);
-      if (savedConv && data.conversations.some(c => c.id === savedConv && (c.kind === 'group' || c.personaId === state.personaId))) {
+      if (!savedConv) savedConv = state.personaConversations.get(personaModeKey(state.personaId, activeMode));
+      if (savedConv && data.conversations.some(c => c.id === savedConv && (c.kind === 'group' || matchesDirectMode(c)))) {
         candidate = savedConv;
       } else {
-        const history = data.conversations.filter(c => c.kind !== 'group' && c.personaId === state.personaId);
+        const history = data.conversations.filter(matchesDirectMode);
         candidate = history.length > 0 ? history[0].id : null;
       }
     }
     state.conversationId = candidate;
     const candidateConv = candidate ? data.conversations.find(c => c.id === candidate) : null;
     if (candidate && candidateConv) {
-      if (candidateConv.kind !== 'group') state.personaConversations.set(state.personaId, candidate);
-      try {
-        localStorage.setItem('qiyi-active-persona', candidateConv.kind === 'group' ? state.personaId : candidateConv.personaId);
-        localStorage.setItem('qiyi-active-conversation', candidate);
-        if (candidateConv.kind !== 'group') localStorage.setItem('qiyi-persona-conversation:' + state.personaId, candidate);
-      } catch {}
+      if (candidateConv.kind !== 'group') state.personaConversations.set(personaModeKey(state.personaId, conversationModeOf(candidateConv)), candidate);
+      if (!candidateConv.isVault && !isVaultPersona(state.personaId)) {
+        try {
+          localStorage.setItem('qiyi-active-persona', candidateConv.kind === 'group' ? state.personaId : candidateConv.personaId);
+          localStorage.setItem('qiyi-active-conversation', candidate);
+          if (candidateConv.kind !== 'group') localStorage.setItem('qiyi-persona-conversation:' + personaModeKey(state.personaId, conversationModeOf(candidateConv)), candidate);
+        } catch {}
+      }
       if (!state.messages.has(candidate) && (!state.sending || state.sending.conversationId !== candidate)) {
         await loadConversation(candidate);
       }
-    } else {
+    } else if (!isVaultPersona(state.personaId)) {
       try {
         localStorage.setItem('qiyi-active-persona', state.personaId);
         localStorage.removeItem('qiyi-active-conversation');
@@ -1443,7 +1740,71 @@ function renderCodexWorkflow(trace, { isLive = false } = {}) {
   `;
 }
 
-function renderMessage(message, persona, prevMessage, { isGroup = false, conversationId = state.conversationId } = {}) {
+function renderWechatVoiceSegment(part, segKey, speakerId, userPrompt, opts = {}) {
+  const cleanVoice = sanitizeClientVoiceText(part);
+  if (!cleanVoice) {
+    return `<div class="companion-bubble">${formatMessageContent(part, userPrompt, opts)}</div>`;
+  }
+  const sec = estimateVoiceSeconds(part);
+  const widthPx = voiceBarWidthPx(sec);
+  const isPlaying = ttsState.playingKey === segKey;
+  const isLoading = ttsState.loadingKey === segKey;
+  const isRevealed = ttsState.revealedKeys.has(segKey);
+  return `<div class="wechat-voice-item" data-voice-item="${e(segKey)}">
+    <button type="button" class="wechat-voice-bar${isPlaying ? ' is-playing' : ''}${isLoading ? ' is-loading' : ''}" data-action="play-tts" data-tts-key="${e(segKey)}" data-tts-sec="${sec}" data-tts-text="${e(part)}" data-persona-id="${e(speakerId || '')}" style="width:${widthPx}px" aria-pressed="${isPlaying ? 'true' : 'false'}" aria-label="播放语音，约 ${sec} 秒">
+      <span class="wechat-voice-wave" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle class="wave-dot" cx="6" cy="12" r="1.4" fill="currentColor" stroke="none"/><path class="wave-arc-1" d="M10.5 8.5a5 5 0 0 1 0 7"/><path class="wave-arc-2" d="M14 5.5a9.2 9.2 0 0 1 0 13"/></svg></span>
+      <span class="wechat-voice-sec">${isLoading ? '合成中…' : `${sec}″`}</span>
+    </button>
+    <div class="wechat-voice-meta">
+      <button type="button" class="wechat-voice-toggle" data-action="toggle-voice-text" data-tts-key="${e(segKey)}">${isRevealed ? '收起文字' : '转文字'}</button>
+    </div>
+    ${isRevealed ? `<div class="wechat-voice-transcript">${formatMessageContent(part, userPrompt, opts)}</div>` : ''}
+  </div>`;
+}
+
+function formatAssistantBody(text, userPrompt, opts = {}) {
+  const raw = String(text || '');
+  const voiceMode = ttsConfig().voiceMode;
+  const parts = raw.includes('|||')
+    ? raw.split(/\s*\|\|\|\s*/).map(p => p.trim()).filter(Boolean)
+    : [raw];
+  if (voiceMode === 'voice_only' && opts.messageId != null && sanitizeClientVoiceText(raw)) {
+    const baseKey = `msg:${opts.messageId}`;
+    return `<div class="wechat-voice-stack">${parts.map((part, idx) => renderWechatVoiceSegment(part, `${baseKey}:${idx}`, opts.speakerId || '', userPrompt, opts)).join('')}</div>`;
+  }
+  if (raw.includes('|||')) {
+    if (parts.length > 1) {
+      return `<div class="companion-bubble-stack">${parts.map(part => `<div class="companion-bubble">${formatMessageContent(part, userPrompt, opts)}</div>`).join('')}</div>`;
+    }
+    return formatMessageContent(parts[0] || '', userPrompt, opts);
+  }
+  return formatMessageContent(raw, userPrompt, opts);
+}
+
+function companionHelperStepLabel(tool) {
+  if (tool === 'ask_agent_helper') return '后台只读小助理核查';
+  if (tool === 'get_system_time') return '核对系统时间';
+  if (tool === 'calculator') return '精确计算';
+  if (tool === 'date_calculator') return '日历推算';
+  if (tool === 'search_music') return '查找歌曲';
+  return tool || '生活协助';
+}
+function renderCompanionHelperPill(trace) {
+  const steps = Array.isArray(trace?.steps) ? trace.steps : [];
+  if (!steps.length) return '';
+  const hasSubAgent = steps.some(s => s.tool === 'ask_agent_helper');
+  const title = hasSubAgent
+    ? `后台小助理已协助核查 (${steps.length} 步) · 点开查看`
+    : `顺手协助了 ${steps.length} 项小事 · 点开核对`;
+  const rows = steps.map(s => {
+    const label = companionHelperStepLabel(s.tool);
+    const obs = String(s.observation || '').trim().slice(0, 600);
+    return `<div class="companion-helper-row"><strong>${e(label)}</strong>${obs ? `<div class="plain-text">${e(obs)}</div>` : ''}</div>`;
+  }).join('');
+  return `<details class="companion-helper-pill"><summary>${e(title)}</summary><div class="companion-helper-body">${rows}</div></details>`;
+}
+
+function renderMessage(message, persona, prevMessage, { isGroup = false, conversationId = state.conversationId, isCompanion = false } = {}) {
   const isUser = message.role === 'user';
   const isNarrator = isUser && message.origin === 'narrator';
   const msgKey = message.id != null ? `${conversationId || 'new'}:${message.id}` : '';
@@ -1464,9 +1825,11 @@ function renderMessage(message, persona, prevMessage, { isGroup = false, convers
   const rememberAction = (isGroup || localStorage.getItem('qiyi-show-remember') === 'true') ? button('保存记忆', 'remember-reply', { id: message.id, kind: 'small btn-leaf' }) : '';
   const attachments = Array.isArray(message.attachments) ? message.attachments : [];
   const userAttachmentsHtml = isUser && attachments.length ? `<div class="message-attachments-list">${attachments.map(att => `<div class="attachment-chip is-message${isSafeImageAttachment(att) ? ' is-image' : ''}">${isSafeImageAttachment(att) ? `<img class="attachment-thumb" src="${e(att.content)}" alt="${e(att.name)}" loading="lazy">` : ''}<span class="attachment-format">${e((att.format || 'FILE').toUpperCase())}</span><span class="attachment-name" title="${e(att.name)}">${e(att.name)}</span><span class="attachment-size">${att.lineCount ? `${att.lineCount} 行 · ` : ''}${number(att.size)} B</span>${att.content ? `<button type="button" class="attachment-btn" data-action="preview-message-attachment" data-msg-id="${e(message.id)}" data-att-id="${e(att.id || att.name)}" title="查看附件内容">${icon('eye')}</button>` : ''}</div>`).join('')}</div>` : '';
-  const trace = !isUser ? extractAgentTrace(message, false) : null;
+  const rawTrace = !isUser ? extractAgentTrace(message, false) : null;
+  const trace = !isCompanion ? rawTrace : null;
   const durationLabel = trace?.durationMs ? formatDurationLabel(trace.durationMs) : '';
-  const codexWorkflowHtml = !isUser && trace?.steps?.length ? renderCodexWorkflow(trace, { isLive: false }) : '';
+  const codexWorkflowHtml = !isUser && !isCompanion && trace?.steps?.length ? renderCodexWorkflow(trace, { isLive: false }) : '';
+  const companionHelperHtml = !isUser && isCompanion && rawTrace?.steps?.length ? renderCompanionHelperPill(rawTrace) : '';
   const regenerateBtn = !isUser && !isGroup && userPrompt ? `<button type="button" class="btn-msg-action" data-action="regenerate-message" data-id="${e(message.id)}" title="重新生成回复" aria-label="重新生成回复"${disabled(Boolean(state.sending))}>${icon('refresh')}</button>` : '';
   const directorBadge = !isUser && isGroup && message.directorNote ? `<span class="group-director-note" title="${e(message.directorNote)}">${e(message.directorNote)}</span>` : '';
   const avatarHtml = isUser
@@ -1474,7 +1837,16 @@ function renderMessage(message, persona, prevMessage, { isGroup = false, convers
     : (speaker?.id
         ? `<button type="button" class="avatar-link-trigger" data-action="open-persona-profile" data-id="${e(speaker.id)}" title="点击前往「人设」查看 ${e(speaker.name)}" aria-label="查看「${e(speaker.name)}」人设">${renderPersonaAvatar(speaker)}</button>`
         : renderPersonaAvatar(speaker));
-  return `<article class="message ${isUser ? 'user' : 'assistant'}${entering ? ' is-entering' : ''}" data-message-id="${e(message.id)}"${speaker?.id ? ` data-speaker-persona-id="${e(speaker.id)}"` : ''}><div class="message-meta">${selectCheckHtml}${avatarHtml}<span>${e(isUser ? '你' : speaker?.name || '助手')}</span>${!isUser && message.origin && message.origin !== 'user' ? `<span class="pill origin-badge">${message.origin === 'task' ? '任务' : '主动'}</span>` : ''}${directorBadge}<time datetime="${e(message.createdAt)}">${e(date(message.createdAt))}</time><div class="message-actions-bar">${regenerateBtn}${bookmarkBtn}<button type="button" class="btn-msg-action" data-action="branch-message" data-id="${e(message.id)}" title="从这里开启分支" aria-label="从这里开启分支">${icon('branch')}</button><button type="button" class="btn-msg-action" data-action="copy-message" data-id="${e(message.id)}" title="复制消息全文" aria-label="复制消息全文">${icon('copy')}</button><button type="button" class="btn-msg-action" data-action="quote-message" data-id="${e(message.id)}" title="引用此消息" aria-label="引用此消息">${icon('quote')}</button></div></div>${userAttachmentsHtml}${!isUser&&message.reasoning?`<details class="message-reasoning" data-detail="reasoning-${e(message.id)}"><summary>思考过程${durationLabel ? `<span class="reasoning-duration"> · 用时 ${e(durationLabel)}</span>` : ''}</summary><div class="reasoning-text plain-text">${e(message.reasoning)}</div></details>`:''}${codexWorkflowHtml}<div class="message-content plain-text">${formatMessageContent(message.content, isUser ? '' : userPrompt, { sourceCount: sources.length })}</div>${!isUser ? (isGroup ? '' : responseUI.renderMessage(message)) + `<div class="message-mail-action">${isGroup ? '' : '<button type="button" class="button small btn-fan" data-mail-action="from-reply">写成邮件</button>'}${rememberAction}</div>` : ''}${sources.length ? `<details class="evidence-group" data-detail="sources-${e(message.id)}"><summary>知识来源 · ${sources.length} 处引用</summary><div class="evidence-items">${sourceItems(sources)}</div></details>` : ''}${memories.length ? `<details class="evidence-group" data-detail="memories-${e(message.id)}"><summary>记忆依据 · ${memories.length} 条命中</summary><div class="evidence-items">${recalledItems(memories)}</div></details>` : ''}</article>`;
+  const speakerId = speaker?.id || persona?.id || '';
+  const voiceMode = ttsConfig().voiceMode;
+  const msgTtsKey = message.id != null ? `msg:${message.id}` : '';
+  const canSpeak = !isUser && Boolean(msgTtsKey) && Boolean(sanitizeClientVoiceText(message.content));
+  const ttsPlaying = Boolean(msgTtsKey && ttsState.playingKey === msgTtsKey);
+  const ttsLoading = Boolean(msgTtsKey && ttsState.loadingKey === msgTtsKey);
+  const ttsActionBtn = (canSpeak && voiceMode !== 'voice_only')
+    ? `<button type="button" class="button small btn-leaf tts-play-btn${ttsPlaying ? ' is-playing' : ''}${ttsLoading ? ' is-loading' : ''}" data-action="play-tts" data-tts-key="${e(msgTtsKey)}" data-tts-text="${e(message.content)}" data-persona-id="${e(speakerId)}" aria-pressed="${ttsPlaying ? 'true' : 'false'}" title="使用云端复刻声音朗读此消息">${icon('volume')}<span class="tts-play-label">${ttsLoading ? '合成中…' : ttsPlaying ? '停止播放' : '听语音'}</span></button>`
+    : '';
+  return `<article class="message ${isUser ? 'user' : 'assistant'}${entering ? ' is-entering' : ''}" data-message-id="${e(message.id)}"${speaker?.id ? ` data-speaker-persona-id="${e(speaker.id)}"` : ''}><div class="message-meta">${selectCheckHtml}${avatarHtml}<span>${e(isUser ? '你' : speaker?.name || '助手')}</span>${!isUser && message.origin && message.origin !== 'user' ? `<span class="pill origin-badge">${message.origin === 'task' ? '任务' : '主动'}</span>` : ''}${directorBadge}<time datetime="${e(message.createdAt)}">${e(date(message.createdAt))}</time><div class="message-actions-bar">${regenerateBtn}${bookmarkBtn}<button type="button" class="btn-msg-action" data-action="branch-message" data-id="${e(message.id)}" title="从这里开启分支" aria-label="从这里开启分支">${icon('branch')}</button><button type="button" class="btn-msg-action" data-action="copy-message" data-id="${e(message.id)}" title="复制消息全文" aria-label="复制消息全文">${icon('copy')}</button><button type="button" class="btn-msg-action" data-action="quote-message" data-id="${e(message.id)}" title="引用此消息" aria-label="引用此消息">${icon('quote')}</button></div></div>${userAttachmentsHtml}${!isUser&&!isCompanion&&message.reasoning?`<details class="message-reasoning" data-detail="reasoning-${e(message.id)}"><summary>思考过程${durationLabel ? `<span class="reasoning-duration"> · 用时 ${e(durationLabel)}</span>` : ''}</summary><div class="reasoning-text plain-text">${e(message.reasoning)}</div></details>`:''}${codexWorkflowHtml}${companionHelperHtml}<div class="message-content plain-text">${isUser ? formatMessageContent(message.content, '', { sourceCount: sources.length }) : formatAssistantBody(message.content, userPrompt, { sourceCount: isCompanion ? 0 : sources.length, messageId: message.id, speakerId })}</div>${!isUser ? (isGroup ? '' : responseUI.renderMessage(message)) + `<div class="message-mail-action">${ttsActionBtn}${isGroup || isCompanion ? '' : '<button type="button" class="button small btn-fan" data-mail-action="from-reply">写成邮件</button>'}${rememberAction}</div>` : ''}${!isCompanion && sources.length ? `<details class="evidence-group" data-detail="sources-${e(message.id)}"><summary>知识来源 · ${sources.length} 处引用</summary><div class="evidence-items">${sourceItems(sources)}</div></details>` : ''}${!isCompanion && memories.length ? `<details class="evidence-group" data-detail="memories-${e(message.id)}"><summary>记忆依据 · ${memories.length} 条命中</summary><div class="evidence-items">${recalledItems(memories)}</div></details>` : ''}</article>`;
 }
 function renderApprovalCards(approvals = []) {
   const pending = (Array.isArray(approvals) ? approvals : []).filter(t => t && t.status === 'pending');
@@ -1498,6 +1870,15 @@ function livePhase(reply){
   if (reply.isGroup && reply.waitingDirector && !reply.content && !reply.failed) {
     return reply.stopping ? '正在停止…' : '场记正在协调下一位发言角色…';
   }
+  if (reply.isCompanion) {
+    if (reply.failed) return '发送中断';
+    if (reply.stopping) return '正在停止…';
+    if (reply.phase === 'searching_music') return '正在帮你找歌…';
+    if (reply.phase === 'searching_sources' || (Array.isArray(reply.thoughtSteps) && reply.thoughtSteps.length)) {
+      return '正在帮你查一下…';
+    }
+    return '对方正在输入…';
+  }
   return reply.failed ? '生成中断'
     : reply.stopping ? '正在停止…'
     : reply.phase === 'awaiting_approval' ? '等待你确认敏感指令…'
@@ -1510,6 +1891,7 @@ function livePhase(reply){
 function livePlaceholder(reply){
   if (reply.failed) return '回复未完成，请重新发送。';
   if (reply.isGroup && reply.waitingDirector && !reply.content) return '正在判断谁最适合接话…';
+  if (reply.isCompanion) return '对方正在输入…';
   return reply.reasoning ? '正在组织回复…' : '正在思考…';
 }
 function renderLiveReply(reply,persona){
@@ -1520,15 +1902,16 @@ function renderLiveReply(reply,persona){
     ? '<span class="avatar" aria-hidden="true">剧</span>'
     : renderPersonaAvatar(speakerTarget);
   const directorBadge = activeSpeaker?.directorReason ? `<span class="group-director-note" title="${e(activeSpeaker.directorReason)}">${e(activeSpeaker.directorReason)}</span>` : '';
+  const hideReasoning = Boolean(reply.isCompanion);
   const approvalsHtml = renderApprovalCards(reply.approvals);
-  const trace = extractAgentTrace(reply, true);
+  const trace = hideReasoning ? null : extractAgentTrace(reply, true);
   const hasSteps = Boolean(trace?.steps?.length);
   const workflowHtml = hasSteps ? renderCodexWorkflow(trace, { isLive: true }) : '';
   const durationLabel = trace?.durationMs ? formatDurationLabel(trace.durationMs) : '';
   const userPreviewHtml = (!reply.continueScene && !reply.userMessageSaved && reply.inputContent)
-    ? renderMessage({role:'user',origin:reply.origin||'user',content:reply.inputContent,attachments:reply.attachments,createdAt:reply.createdAt},persona)
+    ? renderMessage({role:'user',origin:reply.origin||'user',content:reply.inputContent,attachments:reply.attachments,createdAt:reply.createdAt},persona,null,{isCompanion:hideReasoning})
     : '';
-  return `${userPreviewHtml}<article id="live-reply" class="message assistant live-reply ${reply.failed?'is-interrupted':'is-streaming'}" aria-live="off"><div class="message-meta">${liveAvatarHtml}<span>${e(displayName)}</span>${directorBadge}<span class="generation-state" role="status" aria-live="polite"><span class="thinking-dot" aria-hidden="true"></span><span class="generation-label">${livePhase(reply)}</span></span></div><details class="message-reasoning" data-live-reasoning${reply.reasoningOpen&&!hasSteps?' open':''}${reply.reasoning?'':' hidden'}><summary>思考过程${durationLabel ? `<span class="reasoning-duration"> · 用时 ${e(durationLabel)}</span>` : ''}</summary><div class="reasoning-text plain-text">${e(reply.reasoning)}</div></details><div class="live-workflow" data-live-workflow${workflowHtml?'':' hidden'}>${workflowHtml}</div><div class="live-approvals" data-live-approvals${approvalsHtml?'':' hidden'}>${approvalsHtml}</div><div class="message-content plain-text live-body${reply.content?'':' is-waiting'}">${formatMessageContent(reply.content||livePlaceholder(reply), reply.inputContent)}</div>${reply.failed?'<p class="small muted stream-interrupted-note">这是未完成的临时内容，请重新读取会话确认是否已保存。</p>':''}</article>`;
+  return `${userPreviewHtml}<article id="live-reply" class="message assistant live-reply ${reply.failed?'is-interrupted':'is-streaming'}" aria-live="off"><div class="message-meta">${liveAvatarHtml}<span>${e(displayName)}</span>${directorBadge}<span class="generation-state" role="status" aria-live="polite"><span class="thinking-dot" aria-hidden="true"></span><span class="generation-label">${livePhase(reply)}</span></span></div><details class="message-reasoning" data-live-reasoning${!hideReasoning&&reply.reasoningOpen&&!hasSteps?' open':''}${!hideReasoning&&reply.reasoning?'':' hidden'}><summary>思考过程${durationLabel ? `<span class="reasoning-duration"> · 用时 ${e(durationLabel)}</span>` : ''}</summary><div class="reasoning-text plain-text">${e(reply.reasoning)}</div></details><div class="live-workflow" data-live-workflow${workflowHtml?'':' hidden'}>${workflowHtml}</div><div class="live-approvals" data-live-approvals${approvalsHtml?'':' hidden'}>${approvalsHtml}</div><div class="message-content plain-text live-body${reply.content?'':' is-waiting'}">${formatAssistantBody(reply.content||livePlaceholder(reply), reply.inputContent)}</div>${reply.failed?'<p class="small muted stream-interrupted-note">这是未完成的临时内容，请重新读取会话确认是否已保存。</p>':''}</article>`;
 }
 let livePatchFrame = 0;
 let pendingLiveReply = null;
@@ -1693,9 +2076,10 @@ function patchLiveReply(reply){
   const article=$('#live-reply'),list=$('#chat-messages');if(!article||!list)return;
   const nearBottom=list.scrollHeight-list.scrollTop-list.clientHeight<80;
   const label=$('.generation-label',article),phase=livePhase(reply);if(label.textContent!==phase)label.textContent=phase;
-  const trace = extractAgentTrace(reply, true);
+  const hideReasoning = Boolean(reply.isCompanion);
+  const trace = hideReasoning ? null : extractAgentTrace(reply, true);
   const hasSteps = Boolean(trace?.steps?.length);
-  const reasoning=$('[data-live-reasoning]',article);reasoning.hidden=!reply.reasoning;
+  const reasoning=$('[data-live-reasoning]',article);reasoning.hidden=hideReasoning || !reply.reasoning;
   if (hasSteps && reasoning.hasAttribute('open')) reasoning.removeAttribute('open');
   const thinkingText=$('.reasoning-text',reasoning),thinkingAtBottom=thinkingText.scrollHeight-thinkingText.scrollTop-thinkingText.clientHeight<40;
   thinkingText.textContent=reply.reasoning;if(thinkingAtBottom)thinkingText.scrollTop=thinkingText.scrollHeight;
@@ -1721,7 +2105,7 @@ function patchLiveReply(reply){
   const approvalsBox=$('[data-live-approvals]',article);
   if(approvalsBox){const html=renderApprovalCards(reply.approvals);approvalsBox.hidden=!html;if(approvalsBox.innerHTML!==html)approvalsBox.innerHTML=html;}
   const body=$('.live-body',article);body.classList.toggle('is-waiting',!reply.content);
-  const nextBodyHtml = formatMessageContent(reply.content||livePlaceholder(reply), reply.inputContent);
+  const nextBodyHtml = formatAssistantBody(reply.content||livePlaceholder(reply), reply.inputContent);
   if (body.dataset.lastHtml !== nextBodyHtml) {
     body.innerHTML = nextBodyHtml;
     body.dataset.lastHtml = nextBodyHtml;
@@ -1818,19 +2202,26 @@ function renderChat() {
     ? (activeConv.scenePrompt || `在场角色：${members.map(m => m.name).join('、')}`)
     : (persona?.description || '创建和编辑角色，让对话更符合你的习惯。');
   const linked = responseUI.settings();
+  const companion = isCompanionChat(activeConv, persona);
+  const effectiveMode = isGroup ? 'group' : (companion ? 'chat' : 'agent');
   const triggerTitle = isGroup ? (title || '未命名群聊') : (persona?.name || '选择角色');
   const triggerSub = isGroup
     ? `群聊 · ${members.length} 位角色：${members.map(m => m.name).join('、')}`
-    : `${title || '新对话'} · 记忆独立保存`;
+    : `${title || (companion ? '新的陪伴聊天' : '新的 Agent 任务')} · ${companion ? '陪伴模式' : 'Agent 模式'}`;
+  const greetingParts = String(persona?.greeting || '今天想聊点什么？随时跟我说说。')
+    .split(/\s*\|\|\|\s*/).map(s => s.trim()).filter(Boolean);
 
-  return `${heading('今天，聊点什么？', isGroup ? '多人情景互动，场记自动判断谁来回应、何时留白。' : '和伙伴聊聊天，记录想法与日常。', '对话工作台',
+  return `${heading(
+    isGroup ? '多人情景剧' : (companion ? '今天，聊点什么？' : '交给 Agent 帮你办妥'),
+    isGroup ? '多人情景互动，场记自动判断谁来回应、何时留白。' : (companion ? '微信式自然情感陪伴，支持表情包、语音与一起听歌。' : '多步工具调用、联网检索、书阁深搜、代码演算与敏感审批。'),
+    isGroup ? '情景群聊' : (companion ? '陪伴模式' : 'Agent 工作台'),
     button(state.selectingForImage ? '退出多选' : '生成长图', 'toggle-select-export', { kind: 'btn-scroll', iconName: 'share', busy: !messages.length }) +
     button('导出对话', 'export-conversation', { kind: 'btn-scroll', iconName: 'download', busy: !messages.length }) +
     button('历史对话', 'conversation-history', { kind: 'btn-scroll', iconName: 'book' }) +
     button('新建群聊', 'create-group-chat', { kind: 'btn-scroll', iconName: 'users' }) +
     button(state.newConversationBusy ? '正在新建…' : '新建对话', 'new-conversation', { kind: 'primary', iconName: 'plus', busy: !persona || state.newConversationBusy }))}
     <div class="marble-balustrade-bar" aria-hidden="true"><svg viewBox="0 0 1200 22" preserveAspectRatio="none"><use href="#sym-marble-balustrade" x="0" y="-10" width="600" height="32"/><use href="#sym-marble-balustrade" x="600" y="-10" width="600" height="32"/></svg></div>
-    <div class="chat-grid${state.activeCanvas ? ' has-canvas-open' : ''}"><section class="card card-begonia chat-panel${isGroup ? ' is-group-chat' : ''}${state.composerHidden ? ' is-composer-hidden' : ''}${!state.composerHidden && state.composerPinned ? ' is-composer-pinned' : ''}" id="chat-panel" data-composer-state="${state.composerHidden ? 'hidden' : state.composerPinned ? 'pinned' : 'default'}" aria-label="${isGroup ? '多角色群聊' : '与角色对话'}"><div id="chat-drop-overlay" class="chat-drop-overlay" aria-hidden="true"><div class="drop-overlay-card">${icon('upload')}<h3>拖入文件即可添加</h3><p>松开鼠标将文件附加到当前对话</p></div></div><span class="scroll-dowel scroll-dowel-left" aria-hidden="true"></span><span class="scroll-dowel scroll-dowel-right" aria-hidden="true"></span>${petsUI.renderCompanion(true)}
+    <div class="chat-grid${state.activeCanvas ? ' has-canvas-open' : ''}"><section class="card card-begonia chat-panel${isGroup ? ' is-group-chat' : companion ? ' is-companion-mode' : ' is-agent-mode'}${state.composerHidden ? ' is-composer-hidden' : ''}${!state.composerHidden && state.composerPinned ? ' is-composer-pinned' : ''}" id="chat-panel" data-chat-mode="${effectiveMode}" data-composer-state="${state.composerHidden ? 'hidden' : state.composerPinned ? 'pinned' : 'default'}" aria-label="${isGroup ? '多角色群聊' : companion ? '情感陪伴聊天' : 'Agent 任务工作台'}"><div id="chat-drop-overlay" class="chat-drop-overlay" aria-hidden="true"><div class="drop-overlay-card">${icon('upload')}<h3>拖入文件即可添加</h3><p>松开鼠标将文件附加到当前对话</p></div></div><span class="scroll-dowel scroll-dowel-left" aria-hidden="true"></span><span class="scroll-dowel scroll-dowel-right" aria-hidden="true"></span>${petsUI.renderCompanion(true)}
       <div class="chat-toolbar"><div class="persona-control">
         <div class="persona-picker-dropdown" id="persona-picker-dropdown">
           <button type="button" class="persona-picker-trigger" id="persona-picker-trigger" aria-haspopup="listbox" aria-expanded="false" title="切换对话角色或群聊"${disabled(!persona)}>
@@ -1907,8 +2298,12 @@ function renderChat() {
         </div>
       ` : `
         <div class="chat-toolbar-meta">
+          <div class="chat-mode-switch" role="group" aria-label="对话模式">
+            <button type="button" class="chat-mode-btn${effectiveMode === 'chat' ? ' is-active' : ''}" data-action="switch-chat-mode" data-mode="chat" aria-pressed="${effectiveMode === 'chat' ? 'true' : 'false'}" title="情感陪伴聊天（微信气泡节奏、隐藏思考过程、关闭任务工具）">陪伴</button>
+            <button type="button" class="chat-mode-btn${effectiveMode === 'agent' ? ' is-active' : ''}" data-action="switch-chat-mode" data-mode="agent" aria-pressed="${effectiveMode === 'agent' ? 'true' : 'false'}" title="Agent 助理模式（多步工具调用、联网检索、代码演算与任务规划）">Agent</button>
+          </div>
+          <button type="button" class="button small btn-scroll chat-voice-mode-btn${ttsConfig().voiceMode === 'voice_only' ? ' active' : ''}" id="toggle-voice-mode" data-action="toggle-voice-mode" aria-pressed="${ttsConfig().voiceMode === 'voice_only' ? 'true' : 'false'}" title="在「普通模式（文字+点播语音）」与「纯语音模式（微信绿色语音条）」间切换">${icon('volume')}<span>${ttsConfig().voiceMode === 'voice_only' ? '纯语音' : '普通模式'}</span></button>
           <button type="button" class="button small btn-scroll chat-status-toggle-btn${state.chatStatusOpen ? ' active' : ''}" id="toggle-chat-status" data-action="toggle-chat-status" aria-expanded="${state.chatStatusOpen ? 'true' : 'false'}" aria-controls="chat-status-drawer" title="点击展开/折叠当前状态与回复联动">当前状态</button>
-          <span class="seal-stamp-red">当前对话</span>
         </div>
       `}</div>
       ${renderBranchSwitcher(activeConv)}
@@ -1925,13 +2320,13 @@ function renderChat() {
       ${isGroup ? '' : `
         <div class="chat-status-drawer${state.chatStatusOpen ? ' is-open' : ''}" id="chat-status-drawer"${state.chatStatusOpen ? '' : ' hidden'}>
           ${chatStateUI.renderBar()}
-          <div class="garden-session"><span>回复联动：${linked.petLinked ? '宠物' : '宠物已关闭'} · ${linked.musicLinked ? '音乐' : '音乐已关闭'} · ${linked.stickerLinked ? '表情' : '表情已关闭'}</span>${button('回复设置', 'response-settings', { kind: 'small btn-leaf' })}</div>
+          <div class="garden-session"><span>回复联动：${linked.petLinked ? '宠物' : '宠物已关闭'} · ${linked.musicLinked ? '音乐' : '音乐已关闭'} · ${linked.stickerLinked ? '表情' : '表情已关闭'}</span>${companion ? `<button type="button" class="button small btn-leaf${state.data?.settings?.companionHelperEnabled !== false ? ' active' : ''}" data-action="toggle-companion-helper" aria-pressed="${state.data?.settings?.companionHelperEnabled !== false ? 'true' : 'false'}" title="开启后陪伴模式可顺手处理听歌/时间/算账，并在需要时调用后台只读 Agent 子代理">陪伴小助手：${state.data?.settings?.companionHelperEnabled !== false ? '开' : '关'}</button>` : ''}${button('回复设置', 'response-settings', { kind: 'small btn-leaf' })}</div>
           ${responseUI.renderSession()}
         </div>
       `}
       <div id="chat-messages" class="chat-messages" tabindex="0" data-conversation="${e(key)}" role="log" aria-live="polite" aria-relevant="additions text" aria-label="聊天消息" aria-busy="${Boolean(loading || sendingHere)}">
         ${loadError ? `${errorHTML(loadError)}${button('重新读取会话', 'reload-conversation', { iconName: 'refresh', busy: loading })}` : ''}
-        ${messages.length ? messages.map((m, idx, all) => renderMessage(m, persona, all[idx - 1], { isGroup })).join('') : setupPrompt || sendingHere || state.streamFailures.has(key) ? '' : loading ? '<div class="loading-state" role="status"><span class="spinner"></span>正在读取对话…</div>' : isGroup ? `<div class="chat-welcome"><div class="orbit-mark" aria-hidden="true">${icon('users')}</div><h2>${e(title || '多人情景剧已就绪')}</h2><div class="welcome-rule"></div><span class="greeting-label">在场角色：${e(members.map(m => m.name).join(' · '))}</span><p class="plain-text">${e(activeConv.scenePrompt || '可以直接打字开启对话，切换到「旁白」推进场景变化，或直接点击「继续聊」看角色先聊起来。')}</p><div class="group-welcome-actions">${button('让角色先开场', 'continue-group-scene', { kind: 'primary', iconName: 'play', busy: Boolean(state.sending) })}</div></div>` : `<div class="chat-welcome"><div class="orbit-mark" aria-hidden="true">${icon('leaf')}</div><h2>${persona ? '从这里开始聊天' : '先创建一个角色'}</h2><div class="welcome-rule"></div>${persona ? `<span class="greeting-label">${e(persona.name)} · 开场白</span><p class="plain-text">${e(persona.greeting || '可以聊聊近况、整理想法，或向已导入的资料提问。')}</p><span class="micro muted">发送消息后才会调用模型</span>` : `<p>创建角色后即可开始对话。</p>${button('创建角色', 'create-persona', { kind: 'primary', iconName: 'plus' })}`}</div>`}
+        ${messages.length ? messages.map((m, idx, all) => renderMessage(m, persona, all[idx - 1], { isGroup, isCompanion: companion })).join('') : setupPrompt || sendingHere || state.streamFailures.has(key) ? '' : loading ? '<div class="loading-state" role="status"><span class="spinner"></span>正在读取对话…</div>' : isGroup ? `<div class="chat-welcome"><div class="orbit-mark" aria-hidden="true">${icon('users')}</div><h2>${e(title || '多人情景剧已就绪')}</h2><div class="welcome-rule"></div><span class="greeting-label">在场角色：${e(members.map(m => m.name).join(' · '))}</span><p class="plain-text">${e(activeConv.scenePrompt || '可以直接打字开启对话，切换到「旁白」推进场景变化，或直接点击「继续聊」看角色先聊起来。')}</p><div class="group-welcome-actions">${button('让角色先开场', 'continue-group-scene', { kind: 'primary', iconName: 'play', busy: Boolean(state.sending) })}</div></div>` : !persona ? `<div class="chat-welcome"><div class="orbit-mark" aria-hidden="true">${icon('leaf')}</div><h2>先创建一个角色</h2><div class="welcome-rule"></div><p>创建角色后即可开始对话。</p>${button('创建角色', 'create-persona', { kind: 'primary', iconName: 'plus' })}</div>` : companion ? `<div class="chat-welcome chat-welcome-companion">${renderPersonaAvatar(persona, 'avatar-octagon')}<h2>${e(persona.name)}</h2><div class="companion-bubble-stack chat-welcome-bubbles">${greetingParts.map(part => `<div class="companion-bubble">${e(part)}</div>`).join('')}</div></div>` : `<div class="chat-welcome"><div class="orbit-mark" aria-hidden="true">${icon('leaf')}</div><h2>${e(persona.name)} · Agent 助理</h2><div class="welcome-rule"></div><span class="greeting-label">多步工具调用 · 书阁检索 · 精确计算与审批</span><p class="plain-text">${e(persona.greeting || '可以让我检索本地知识库、做数据计算、整理长文或分析你附带的文件。')}</p><span class="micro muted">发送消息后才会调用模型与工具</span></div>`}
         ${setupPrompt}
         ${sendingHere&&!state.sending.completed ? renderLiveReply(state.sending,persona) : !sendingHere&&state.streamFailures.has(key) ? renderLiveReply(state.streamFailures.get(key),persona) : ''}
         ${isGroup && silenceReason && !sendingHere ? `<div class="group-silence-banner" id="group-silence-banner" role="status"><span>本轮众人静听未插话：${e(silenceReason)}</span><div class="group-silence-actions">${members.slice(0, 4).map(m => `<button type="button" class="button small" data-action="continue-group-speaker" data-id="${e(m.id)}">点名 ${e(m.name)} 回应</button>`).join('')}</div></div>` : ''}
@@ -1941,7 +2336,7 @@ function renderChat() {
         <button type="button" id="chat-composer-show" class="chat-composer-show" data-action="show-composer"${state.composerHidden ? '' : ' hidden'} aria-controls="composer-wrap" aria-expanded="${state.composerHidden ? 'false' : 'true'}" aria-label="展开输入框" title="展开并固定输入框"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg></button>
       </div>
       ${state.conversationId ? renderResumableBanner((state.data?.resumableRuns || []).find(r => r.conversationId === state.conversationId)) : ''}
-      <div id="composer-wrap" class="composer-wrap${state.composerHidden ? ' is-collapsed' : ''}"${state.composerHidden ? ' hidden' : ''}>${errorHTML(state.chatErrors.get(key))}<div class="composer-paperweight"><div class="composer-pw-left"><span>${isGroup && state.narratorMode ? '发送旁白' : '发送消息'}</span><label class="composer-attach-label" title="添加文件或图片附件">${icon('plus')}<span>添加文件</span><input id="chat-file-input" type="file" multiple accept=".txt,.md,.json,.csv,.py,.js,.ts,.html,.css,.sql,.yaml,.yml,.xml,.c,.cpp,.h,.java,.rs,.go,.sh,.bat,.ps1,.log,.docx,.pdf,image/*" style="display:none"></label><button type="button" class="composer-narrator-btn" data-action="open-chat-url-clip" title="抓取公开网页正文作为本条附件">${icon('external')}<span>添加网址</span></button>${isGroup ? `<button type="button" id="composer-narrator-toggle" class="composer-narrator-btn${state.narratorMode ? ' is-active' : ''}" data-action="toggle-narrator" aria-pressed="${state.narratorMode ? 'true' : 'false'}" title="切换为发送场景变化或舞台旁白">旁白模式</button>` : ''}</div><div class="composer-pw-right"><span class="keyboard-hint">Enter 发送 · Shift + Enter 换行</span><span class="touch-hint">换行继续写，轻触发送</span><span id="chat-composer-pin-tag" class="composer-pin-tag"${!state.composerHidden && state.composerPinned ? '' : ' hidden'} title="已固定，滚动消息时不会自动隐藏">已固定</span><button type="button" id="chat-composer-hide" class="composer-hide-btn" data-action="hide-composer" aria-controls="composer-wrap" aria-expanded="${state.composerHidden ? 'false' : 'true'}" aria-label="隐藏输入框" title="隐藏输入框"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg><span>隐藏</span></button></div></div><form id="chat-form" class="composer${isGroup && state.narratorMode ? ' is-narrator' : ''}"><div id="composer-attachments" class="composer-attachments">${renderAttachmentChips(currentAttachments())}</div><label class="sr-only" for="chat-input">${isGroup ? '向群聊发送消息或旁白' : '发送给当前角色的消息'}</label><textarea id="chat-input" name="content" rows="2" maxlength="8000" placeholder="${isGroup ? (state.narratorMode ? '写一段舞台旁白或场景变化（例如：檐外骤雨响起，茶香微散…）' : '在群聊发言，可用 @角色名 指定某个伙伴回应…') : `和${e(persona?.name || '伙伴')}聊聊今天的想法…`}"${disabled(!persona || loading)}>${e(state.drafts.get(key) || '')}</textarea><div class="composer-bottom"><span class="composer-hint">${isGroup ? '群聊内容不会自动写入长期记忆，可手动保存单条' : '对话保存在本地，发送时调用所选模型'}</span><div class="composer-actions-row">${isGroup && !sendingHere ? `<button type="button" id="group-continue-btn" class="button small btn-scroll" data-action="continue-group-scene"${disabled(loading || Boolean(loadError) || Boolean(state.sending))} title="自己不发言，让角色们顺着当前剧情继续聊一轮">${icon('play')}<span>继续聊</span></button>` : ''}${sendingHere ? `<button class="button small" type="button" data-action="stop-chat"${disabled(state.sending.stopping)}>${state.sending.stopping ? '正在停止…' : '停止生成'}</button>` : `<button class="button primary small" type="submit"${disabled(!persona || loading || Boolean(loadError) || Boolean(state.sending))}>${icon('send')}${state.sending ? '等待回复' : (isGroup && state.narratorMode ? '发旁白' : '发送')}</button>`}</div></div></form></div>
+      <div id="composer-wrap" class="composer-wrap${state.composerHidden ? ' is-collapsed' : ''}"${state.composerHidden ? ' hidden' : ''}>${errorHTML(state.chatErrors.get(key))}<div class="composer-paperweight"><div class="composer-pw-left"><span>${isGroup && state.narratorMode ? '发送旁白' : companion ? '私聊消息' : 'Agent 指令'}</span><label class="composer-attach-label" title="添加文件或图片附件">${icon('plus')}<span>添加文件</span><input id="chat-file-input" type="file" multiple accept=".txt,.md,.json,.csv,.py,.js,.ts,.html,.css,.sql,.yaml,.yml,.xml,.c,.cpp,.h,.java,.rs,.go,.sh,.bat,.ps1,.log,.docx,.pdf,image/*" style="display:none"></label>${companion ? '' : `<button type="button" class="composer-narrator-btn" data-action="open-chat-url-clip" title="抓取公开网页正文作为本条附件">${icon('external')}<span>添加网址</span></button>`}${isGroup ? `<button type="button" id="composer-narrator-toggle" class="composer-narrator-btn${state.narratorMode ? ' is-active' : ''}" data-action="toggle-narrator" aria-pressed="${state.narratorMode ? 'true' : 'false'}" title="切换为发送场景变化或舞台旁白">旁白模式</button>` : ''}</div><div class="composer-pw-right"><span class="keyboard-hint">Enter 发送 · Shift + Enter 换行</span><span class="touch-hint">换行继续写，轻触发送</span><span id="chat-composer-pin-tag" class="composer-pin-tag"${!state.composerHidden && state.composerPinned ? '' : ' hidden'} title="已固定，滚动消息时不会自动隐藏">已固定</span><button type="button" id="chat-composer-hide" class="composer-hide-btn" data-action="hide-composer" aria-controls="composer-wrap" aria-expanded="${state.composerHidden ? 'false' : 'true'}" aria-label="隐藏输入框" title="隐藏输入框"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg><span>隐藏</span></button></div></div><form id="chat-form" class="composer${isGroup && state.narratorMode ? ' is-narrator' : ''}"><div id="composer-attachments" class="composer-attachments">${renderAttachmentChips(currentAttachments())}</div><label class="sr-only" for="chat-input">${isGroup ? '向群聊发送消息或旁白' : '发送给当前角色的消息'}</label><textarea id="chat-input" name="content" rows="2" maxlength="8000" placeholder="${isGroup ? (state.narratorMode ? '写一段舞台旁白或场景变化（例如：檐外骤雨响起，茶香微散…）' : '在群聊发言，可用 @角色名 指定某个伙伴回应…') : companion ? `和${e(persona?.name || '伙伴')}说点什么…` : `向 ${e(persona?.name || 'Agent')} 下达任务，支持工具调用、检索与文件分析…`}"${disabled(!persona || loading)}>${e(state.drafts.get(key) || '')}</textarea><div class="composer-bottom"><span class="composer-hint">${isGroup ? '群聊内容不会自动写入长期记忆，可手动保存单条' : companion ? '陪伴聊天保存在本地 · 无任务工具干扰' : 'Agent 模式 · 自动按需调用本地工具与知识库'}</span><div class="composer-actions-row">${isGroup && !sendingHere ? `<button type="button" id="group-continue-btn" class="button small btn-scroll" data-action="continue-group-scene"${disabled(loading || Boolean(loadError) || Boolean(state.sending))} title="自己不发言，让角色们顺着当前剧情继续聊一轮">${icon('play')}<span>继续聊</span></button>` : ''}${sendingHere ? `<button class="button small" type="button" data-action="stop-chat"${disabled(state.sending.stopping)}>${state.sending.stopping ? '正在停止…' : '停止生成'}</button>` : `<button class="button primary small" type="submit"${disabled(!persona || loading || Boolean(loadError) || Boolean(state.sending))}>${icon('send')}${state.sending ? '等待回复' : (isGroup && state.narratorMode ? '发旁白' : '发送')}</button>`}</div></div></form></div>
     </section><aside class="chat-aside"${state.activeCanvas ? ' hidden' : ''} aria-label="当前角色与会话信息">
       ${isGroup ? `
         <section class="card card-begonia persona-summary is-group-summary">${gardenLattice}<div class="eyebrow">当前群聊 · ${members.length} 人</div><div class="persona-head-row"><span class="avatar is-group-avatar" aria-hidden="true">群</span><div><h2>${e(title || '情景群聊')}</h2><span class="seal-stamp-red persona-tone">最多 ${e(activeConv.maxAutoTurns || 3)} 人接话</span></div></div><p class="plain-text" title="${e(description)}">${e(description.length > 90 ? description.slice(0,90) + '…' : description)}</p><div class="group-aside-members">${members.map(m => `<span class="pill">${e(m.name)}</span>`).join('')}</div><div style="margin-top:8px">${button('群聊设置', 'edit-group-chat', { kind: 'small btn-scroll' })}</div></section>
@@ -1963,17 +2358,19 @@ function showConversationHistory(reset = false) {
   const allConvs = state.data.conversations;
   const groupCount = allConvs.filter(c => c.kind === 'group').length;
   const filter = state.historyFilter === 'group' ? 'group' : 'current';
+  const activeMode = isVaultPersona(state.personaId) ? 'chat' : state.chatMode;
+  const modeLabel = activeMode === 'agent' ? 'Agent 任务' : '陪伴聊天';
   const history = (filter === 'group'
     ? allConvs.filter(c => c.kind === 'group')
-    : allConvs.filter(c => c.kind !== 'group' && c.personaId === state.personaId)
+    : allConvs.filter(c => c.kind !== 'group' && c.personaId === state.personaId && conversationModeOf(c) === activeMode)
   ).sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
   const pages = Math.max(1, Math.ceil(history.length / 8));
   historyPage = Math.min(Math.max(0, historyPage), pages - 1);
   dialogState = { type: 'history' };
-  dialog.innerHTML = `<div class="dialog-header"><h2 id="dialog-title">历史对话</h2><button type="button" class="icon-button" data-action="close-dialog" aria-label="关闭对话框">${icon('close')}</button></div><div class="dialog-body"><div class="history-filter-tabs" role="tablist" aria-label="对话范围"><button type="button" role="tab" aria-selected="${filter === 'current'}" class="button small${filter === 'current' ? ' primary' : ''}" data-action="history-filter" data-id="current">${e(currentPersona()?.name || '当前角色')} · 单聊</button><button type="button" role="tab" aria-selected="${filter === 'group'}" class="button small${filter === 'group' ? ' primary' : ''}" data-action="history-filter" data-id="group">全部群聊 (${groupCount})</button></div><p class="small muted">${filter === 'group' ? `共 ${history.length} 场群聊` : `${e(currentPersona()?.name)} · ${history.length} 个对话`}</p><div class="history-list">${history.length ? history.slice(historyPage * 8, (historyPage + 1) * 8).map(c => {
+  dialog.innerHTML = `<div class="dialog-header"><h2 id="dialog-title">历史对话</h2><button type="button" class="icon-button" data-action="close-dialog" aria-label="关闭对话框">${icon('close')}</button></div><div class="dialog-body"><div class="history-filter-tabs" role="tablist" aria-label="对话范围"><button type="button" role="tab" aria-selected="${filter === 'current'}" class="button small${filter === 'current' ? ' primary' : ''}" data-action="history-filter" data-id="current">${e(currentPersona()?.name || '当前角色')} · ${e(modeLabel)}</button><button type="button" role="tab" aria-selected="${filter === 'group'}" class="button small${filter === 'group' ? ' primary' : ''}" data-action="history-filter" data-id="group">全部群聊 (${groupCount})</button></div><p class="small muted">${filter === 'group' ? `共 ${history.length} 场群聊` : `${e(currentPersona()?.name)} · ${e(modeLabel)} · ${history.length} 个对话`}</p><div class="history-list">${history.length ? history.slice(historyPage * 8, (historyPage + 1) * 8).map(c => {
     const memberLabel = c.kind === 'group' ? (c.memberIds || []).map(pid => personaById(pid)?.name).filter(Boolean).join('、') : '';
     return `<button type="button" class="history-item${c.id === state.conversationId ? ' active' : ''}" data-action="open-conversation" data-id="${e(c.id)}">${icon(c.kind === 'group' ? 'users' : 'chat')}<span><strong>${e(c.title || '未命名对话')}${c.kind === 'group' ? ' <span class="pill">群聊</span>' : ''}</strong><small>${e(date(c.updatedAt || c.createdAt))}${memberLabel ? ` · ${e(memberLabel)}` : ''}</small></span></button>`;
-  }).join('') : `<p class="small muted">${filter === 'group' ? '还没有群聊记录，点击「新建群聊」即可创建。' : '还没有历史对话。发送第一条消息即可开始。'}</p>`}</div><div class="history-pagination">${button('上一页','history-previous',{kind:'small',busy:historyPage===0})}<span>${historyPage+1} / ${pages}</span>${button('下一页','history-next',{kind:'small',busy:historyPage===pages-1})}</div></div>`;
+  }).join('') : `<p class="small muted">${filter === 'group' ? '还没有群聊记录，点击「新建群聊」即可创建。' : `当前模式下还没有${e(modeLabel)}记录，发送第一条消息即可开始。`}</p>`}</div><div class="history-pagination">${button('上一页','history-previous',{kind:'small',busy:historyPage===0})}<span>${historyPage+1} / ${pages}</span>${button('下一页','history-next',{kind:'small',busy:historyPage===pages-1})}</div></div>`;
   if (!dialog.open) dialog.showModal();
 }
 async function jumpToConversationMessage(conversationId, messageId) {
@@ -2008,17 +2405,78 @@ async function openConversation(id) {
   state.narratorMode = false;
   state.selectingForImage = false;
   state.selectedMessageIds.clear();
-  if (conversation.kind !== 'group') state.personaId = conversation.personaId;
-  else if (!state.personaId) state.personaId = conversation.personaId;
+  if (conversation.kind !== 'group') {
+    state.personaId = conversation.personaId;
+    const convMode = conversationModeOf(conversation);
+    state.chatMode = convMode;
+    state.personaConversations.set(personaModeKey(conversation.personaId, convMode), id);
+  } else if (!state.personaId) {
+    state.personaId = conversation.personaId;
+  }
   state.conversationId = id;
-  if (conversation.kind !== 'group') state.personaConversations.set(conversation.personaId, id);
-  try {
-    localStorage.setItem('qiyi-active-persona', state.personaId);
-    localStorage.setItem('qiyi-active-conversation', id);
-    if (conversation.kind !== 'group') localStorage.setItem('qiyi-persona-conversation:' + conversation.personaId, id);
-  } catch {}
+  if (!isVaultConversation(conversation)) {
+    try {
+      localStorage.setItem('qiyi-active-persona', state.personaId);
+      localStorage.setItem('qiyi-active-conversation', id);
+      if (conversation.kind !== 'group') {
+        const convMode = conversationModeOf(conversation);
+        localStorage.setItem('qiyi-chat-mode', convMode);
+        localStorage.setItem('qiyi-persona-conversation:' + personaModeKey(conversation.personaId, convMode), id);
+      }
+    } catch {}
+  }
   renderPage();
   if (!state.sending || state.sending.conversationId !== id) await loadConversation(id);
+}
+function switchChatMode(nextMode) {
+  const targetMode = nextMode === 'agent' ? 'agent' : 'chat';
+  if (!state.data) return;
+  let targetPersonaId = state.personaId;
+  if (targetMode === 'agent' && isVaultPersona(targetPersonaId)) {
+    const publicPersona = state.data.personas.find(p => !p.isVault && p.name === '望舒')
+      || state.data.personas.find(p => !p.isVault);
+    if (!publicPersona) {
+      toast('请先创建一个普通角色再使用 Agent 模式。', 'info');
+      return;
+    }
+    targetPersonaId = publicPersona.id;
+    toast('已切至 Agent 模式（密室伴侣仅在陪伴模式中聊天）', 'info');
+  }
+  resetComposerState();
+  state.narratorMode = false;
+  state.selectingForImage = false;
+  state.selectedMessageIds.clear();
+  state.chatMode = targetMode;
+  state.personaId = targetPersonaId;
+  try { localStorage.setItem('qiyi-chat-mode', targetMode); } catch {}
+  const modeKey = personaModeKey(targetPersonaId, targetMode);
+  let remembered = null;
+  try { remembered = localStorage.getItem('qiyi-persona-conversation:' + modeKey); } catch {}
+  if (!remembered) remembered = state.personaConversations.get(modeKey);
+  const matches = c => c.kind !== 'group' && c.personaId === targetPersonaId && conversationModeOf(c) === targetMode;
+  let convId = state.data.conversations.some(c => c.id === remembered && matches(c)) ? remembered : null;
+  if (!convId) {
+    const history = state.data.conversations.filter(matches);
+    convId = history.length > 0 ? history[0].id : null;
+  }
+  state.conversationId = convId;
+  if (convId) {
+    state.personaConversations.set(modeKey, convId);
+    if (!isVaultPersona(targetPersonaId)) {
+      try {
+        localStorage.setItem('qiyi-active-persona', targetPersonaId);
+        localStorage.setItem('qiyi-active-conversation', convId);
+        localStorage.setItem('qiyi-persona-conversation:' + modeKey, convId);
+      } catch {}
+    }
+  } else if (!isVaultPersona(targetPersonaId)) {
+    try {
+      localStorage.setItem('qiyi-active-persona', targetPersonaId);
+      localStorage.removeItem('qiyi-active-conversation');
+    } catch {}
+  }
+  renderPage();
+  if (state.conversationId && !state.messages.has(state.conversationId)) void loadConversation(state.conversationId);
 }
 function selectPersona(id) {
   resetComposerState();
@@ -2026,25 +2484,31 @@ function selectPersona(id) {
   state.selectingForImage = false;
   state.selectedMessageIds.clear();
   state.personaId = id;
+  if (isVaultPersona(id)) state.chatMode = 'chat';
+  const activeMode = isVaultPersona(id) ? 'chat' : state.chatMode;
+  const modeKey = personaModeKey(id, activeMode);
   let remembered = null;
   try {
-    remembered = localStorage.getItem('qiyi-persona-conversation:' + id);
+    remembered = localStorage.getItem('qiyi-persona-conversation:' + modeKey);
   } catch {}
-  if (!remembered) remembered = state.personaConversations.get(id);
-  let convId = state.data.conversations.some(c => c.id === remembered && c.kind !== 'group' && c.personaId === id) ? remembered : null;
+  if (!remembered) remembered = state.personaConversations.get(modeKey);
+  const matches = c => c.kind !== 'group' && c.personaId === id && conversationModeOf(c) === activeMode;
+  let convId = state.data.conversations.some(c => c.id === remembered && matches(c)) ? remembered : null;
   if (!convId) {
-    const history = state.data.conversations.filter(c => c.kind !== 'group' && c.personaId === id);
+    const history = state.data.conversations.filter(matches);
     convId = history.length > 0 ? history[0].id : null;
   }
   state.conversationId = convId;
   if (convId) {
-    state.personaConversations.set(id, convId);
-    try {
-      localStorage.setItem('qiyi-active-persona', id);
-      localStorage.setItem('qiyi-active-conversation', convId);
-      localStorage.setItem('qiyi-persona-conversation:' + id, convId);
-    } catch {}
-  } else {
+    state.personaConversations.set(modeKey, convId);
+    if (!isVaultPersona(id)) {
+      try {
+        localStorage.setItem('qiyi-active-persona', id);
+        localStorage.setItem('qiyi-active-conversation', convId);
+        localStorage.setItem('qiyi-persona-conversation:' + modeKey, convId);
+      } catch {}
+    }
+  } else if (!isVaultPersona(id)) {
     try {
       localStorage.setItem('qiyi-active-persona', id);
       localStorage.removeItem('qiyi-active-conversation');
@@ -2059,20 +2523,24 @@ async function newConversation() {
   state.selectingForImage = false;
   state.selectedMessageIds.clear();
   const personaId = state.personaId;
+  const mode = isVaultPersona(personaId) ? 'chat' : state.chatMode;
+  const modeKey = personaModeKey(personaId, mode);
   state.newConversationBusy = true;
   renderPage();
   try {
-    const { conversation } = await api('/conversations', 'POST', { personaId });
+    const { conversation } = await api('/conversations', 'POST', { personaId, mode });
     state.data.conversations.unshift(conversation);
     state.messages.set(conversation.id, []);
-    state.personaConversations.set(personaId, conversation.id);
+    state.personaConversations.set(modeKey, conversation.id);
     if (state.personaId === personaId) {
       state.conversationId = conversation.id;
-      try {
-        localStorage.setItem('qiyi-active-persona', personaId);
-        localStorage.setItem('qiyi-active-conversation', conversation.id);
-        localStorage.setItem('qiyi-persona-conversation:' + personaId, conversation.id);
-      } catch {}
+      if (!isVaultPersona(personaId)) {
+        try {
+          localStorage.setItem('qiyi-active-persona', personaId);
+          localStorage.setItem('qiyi-active-conversation', conversation.id);
+          localStorage.setItem('qiyi-persona-conversation:' + modeKey, conversation.id);
+        } catch {}
+      }
     }
     await refreshData({ silent: true });
     if (state.page === 'chat') $('#chat-input')?.focus();
@@ -2098,10 +2566,12 @@ async function executeChatTurn({ continueScene = false, targetPersonaId = null }
   }
   const personaId = state.personaId;
   let conversationId = state.conversationId;
+  const turnMode = isVaultPersona(personaId) ? 'chat' : (activeConv ? conversationModeOf(activeConv) : state.chatMode);
   const origin = isGroup && state.narratorMode ? 'narrator' : 'user';
   state.silenceNotices.delete(key);
   state.sending = {
     isGroup,
+    isCompanion: !isGroup && turnMode === 'chat',
     continueScene,
     personaId,
     conversationId,
@@ -2113,7 +2583,7 @@ async function executeChatTurn({ continueScene = false, targetPersonaId = null }
     userMessageSaved: false,
     content: '',
     reasoning: '',
-    reasoningOpen: true,
+    reasoningOpen: !(!isGroup && turnMode === 'chat'),
     phase: 'thinking',
     controller: new AbortController(),
     createdAt: new Date().toISOString()
@@ -2124,8 +2594,9 @@ async function executeChatTurn({ continueScene = false, targetPersonaId = null }
   renderPage({ toBottom: true });
   try {
     if (!conversationId) {
-      const { conversation } = await api('/conversations', 'POST', { personaId });
+      const { conversation } = await api('/conversations', 'POST', { personaId, mode: turnMode });
       conversationId = conversation.id;
+      const modeKey = personaModeKey(personaId, turnMode);
       state.data.conversations.unshift(conversation);
       state.messages.set(conversationId, []);
       state.drafts.set(conversationId, state.drafts.get(key) || rawDraft);
@@ -2136,21 +2607,23 @@ async function executeChatTurn({ continueScene = false, targetPersonaId = null }
       }
       if (state.setupPrompts.delete(key)) state.setupPrompts.add(conversationId);
       state.drafts.delete(key);
-      state.personaConversations.set(personaId, conversationId);
+      state.personaConversations.set(modeKey, conversationId);
       if (state.personaId === personaId && state.conversationId === null) {
         state.conversationId = conversationId;
-        try {
-          localStorage.setItem('qiyi-active-persona', personaId);
-          localStorage.setItem('qiyi-active-conversation', conversationId);
-          localStorage.setItem('qiyi-persona-conversation:' + personaId, conversationId);
-        } catch {}
+        if (!isVaultPersona(personaId)) {
+          try {
+            localStorage.setItem('qiyi-active-persona', personaId);
+            localStorage.setItem('qiyi-active-conversation', conversationId);
+            localStorage.setItem('qiyi-persona-conversation:' + modeKey, conversationId);
+          } catch {}
+        }
       }
       key = conversationId;
       state.sending.conversationId = conversationId;
       renderPage({ toBottom: true });
     }
     outgoing.controller.signal.throwIfAborted();
-    if (!continueScene) localStorage.setItem('active_flight:' + conversationId, content);
+    if (!continueScene && !isVaultPersona(personaId)) localStorage.setItem('active_flight:' + conversationId, content);
     const draftAttachments = continueScene ? [] : currentAttachments(key);
     const payload = isGroup
       ? (continueScene
@@ -2262,7 +2735,19 @@ async function executeChatTurn({ continueScene = false, targetPersonaId = null }
       renderAttachments();
     }
     state.chatErrors.delete(key);
+    const autoReply = !isGroup && result.message?.id != null && ttsConfig().autoPlay && ttsConfig().hasApiKey && sanitizeClientVoiceText(result.message.content)
+      ? { message: result.message, personaId: result.message.speakerPersonaId || personaId || '' }
+      : null;
     await refreshData({ silent: true, draw: false });
+    if (autoReply) {
+      const vm = ttsConfig().voiceMode;
+      const raw = String(autoReply.message.content || '');
+      const segs = raw.includes('|||') ? raw.split(/\s*\|\|\|\s*/).map(p => p.trim()).filter(Boolean) : [raw];
+      const firstVoiceIdx = segs.findIndex(p => Boolean(sanitizeClientVoiceText(p)));
+      const autoText = vm === 'voice_only' && firstVoiceIdx >= 0 ? segs[firstVoiceIdx] : raw;
+      const autoKey = vm === 'voice_only' && firstVoiceIdx >= 0 ? `msg:${autoReply.message.id}:${firstVoiceIdx}` : `msg:${autoReply.message.id}`;
+      setTimeout(() => { void playTtsSegment({ key: autoKey, text: autoText, personaId: autoReply.personaId }); }, 80);
+    }
   } catch (error) {
     if (outgoing.content || outgoing.reasoning) state.streamFailures.set(key, { ...outgoing, failed: true });
     const message = outgoing.controller.signal.aborted
@@ -2287,8 +2772,8 @@ async function continueGroupScene(targetPersonaId = null) {
 function renderPersonas() {
   const a = state.analysis;
   const analysisFields = [ ['overview', '整体观察'], ['traits', '特征与互动偏好'], ['speakingStyle', '表达与说话风格'], ['boundaries', '可能的边界'], ['evidence', '引用证据与推测依据'] ];
-  return `${heading('人设', '创建、编辑角色，或从聊天记录生成草稿。', '人设管理', `<label class="button btn-scroll file-select">${icon('upload')}<span>导入角色卡</span><input id="import-persona-card-file" type="file" accept=".json,application/json" style="display:none"></label>` + button('角色关系', 'open-relationships', { kind: 'btn-scroll', iconName: 'users' }) + button('创建角色', 'create-persona', { kind: 'primary', iconName: 'plus' }))}
-    <div class="studio-grid"><section aria-label="我的角色"><div class="card-header"><h2>我的角色</h2><span class="small-label">${state.data.personas.length} 个角色</span></div><div class="stack persona-list">${state.data.personas.length ? state.data.personas.map(p => `<article class="card persona-card" data-persona-card="${e(p.id)}"><div class="persona-card-head"><button type="button" class="avatar-edit-trigger" data-action="edit-persona" data-id="${e(p.id)}" title="点击更换头像或编辑角色" aria-label="更换${e(p.name)}的头像">${renderPersonaAvatar(p)}</button><div><h3>${e(p.name)}</h3><span class="micro muted">创建于 ${e(date(p.createdAt, false))}</span></div></div><p class="plain-text">${e(p.description || '还没有简介，可以在编辑中写下角色的故事。')}</p>${p.tone ? `<span class="pill">${e(p.tone)}</span>` : ''}${p.model ? `<span class="pill" title="该角色使用专属模型">模型：${e(p.model)}</span>` : ''}<div class="card-actions">${button('开始对话', 'chat-as-persona', { id: p.id, kind: 'small', iconName: 'chat' })}${button('关系', 'open-relationships', { id: p.id, kind: 'subtle small', iconName: 'users' })}${button('导出角色卡', 'export-persona-card', { id: p.id, kind: 'subtle small', iconName: 'download' })}${button('编辑', 'edit-persona', { id: p.id, kind: 'subtle small', iconName: 'edit' })}</div></article>`).join('') : `<div class="card">${empty('personas', '一个名字，一种陪伴', '创建角色后即可开始对话，每个角色拥有独立的长期记忆。')}</div>`}</div></section>
+  return `${heading('人设', '创建、编辑角色，或从聊天记录生成草稿。', '人设管理', button('私园密室', 'open-vault-dialog', { kind: 'btn-scroll', iconName: 'lock' }) + `<label class="button btn-scroll file-select">${icon('upload')}<span>导入角色卡</span><input id="import-persona-card-file" type="file" accept=".json,application/json" style="display:none"></label>` + button('角色关系', 'open-relationships', { kind: 'btn-scroll', iconName: 'users' }) + button('创建角色', 'create-persona', { kind: 'primary', iconName: 'plus' }))}
+    <div class="studio-grid"><section aria-label="我的角色"><div class="card-header"><h2>我的角色</h2><span class="small-label">${state.data.personas.length} 个角色</span></div><div class="stack persona-list">${state.data.personas.length ? state.data.personas.map(p => `<article class="card persona-card" data-persona-card="${e(p.id)}"><div class="persona-card-head"><button type="button" class="avatar-edit-trigger" data-action="edit-persona" data-id="${e(p.id)}" title="点击更换头像或编辑角色" aria-label="更换${e(p.name)}的头像">${renderPersonaAvatar(p)}</button><div><h3>${e(p.name)}</h3><span class="micro muted">创建于 ${e(date(p.createdAt, false))}</span></div></div><p class="plain-text">${e(p.description || '还没有简介，可以在编辑中写下角色的故事。')}</p>${p.isVault ? '<span class="pill vault-pill">加密密室 · 独立库</span>' : ''}${p.tone ? `<span class="pill">${e(p.tone)}</span>` : ''}${p.model ? `<span class="pill" title="该角色使用专属模型">模型：${e(p.model)}</span>` : ''}${p.voiceId ? '<span class="pill" title="已绑定专属云端复刻音色">专属音色</span>' : ''}<div class="card-actions">${button('开始对话', 'chat-as-persona', { id: p.id, kind: 'small', iconName: 'chat' })}${p.isVault ? button('独立知识库', 'open-vault-knowledge', { id: p.vaultSlotId, kind: 'subtle small', iconName: 'book' }) : button('关系', 'open-relationships', { id: p.id, kind: 'subtle small', iconName: 'users' })}${button('导出角色卡', 'export-persona-card', { id: p.id, kind: 'subtle small', iconName: 'download' })}${button('编辑', 'edit-persona', { id: p.id, kind: 'subtle small', iconName: 'edit' })}</div></article>`).join('') : `<div class="card">${empty('personas', '一个名字，一种陪伴', '创建角色后即可开始对话，每个角色拥有独立的长期记忆。')}</div>`}</div></section>
     <section class="card card-pad"><div class="card-header"><h2>从对话中认识一个人</h2><span class="pill">人物分析</span></div><p class="small muted">粘贴聊天记录，或选择 UTF-8 文本文件，生成有证据的人设草稿。</p>${notice('点击「分析聊天记录」后，所选文件或粘贴的聊天内容与目标人物会发送至你配置的模型服务。请先获得相关人员授权。', '', 'shield')}
       <form id="analysis-form"><div class="field" style="margin-top:20px"><label for="analysis-target">目标人物 <span>填写记录中的名称或昵称</span></label><input id="analysis-target" name="target" required maxlength="120" placeholder="例如：聊天记录中的「小林」" value="${e(a.target)}"></div><div class="field"><label for="analysis-text">聊天记录</label><textarea id="analysis-text" name="text" rows="9" required maxlength="60000" placeholder="在这里粘贴对话，保留说话者名称，以便区分观察与引用证据。">${e(a.text)}</textarea></div><label class="button small file-select">${icon('upload')}选择 TXT / MD / JSON<input id="analysis-file" type="file" accept=".txt,.md,.json,text/plain,text/markdown,application/json" aria-label="选择待分析的聊天记录文件"${disabled(a.busy)}></label>${a.fileName ? `<p class="file-name">已载入：${e(a.fileName)} · 可继续编辑上方文本</p>` : '<p class="file-name">文件最大 8 MiB；单次分析最多 60,000 字符。选择文件仅载入文本，不会自动分析。</p>'}${errorHTML(a.error)}<div class="form-actions"><button type="submit" class="button primary"${disabled(a.busy)}>${a.busy ? '<span class="spinner"></span>' : icon('spark')}${a.busy ? '正在分析，请稍候…' : '分析聊天记录'}</button></div></form>
       ${a.result ? `<section class="analysis-result" aria-label="人物分析预览"><div class="card-header"><h2>分析预览 · ${e(a.resultTarget)}</h2><span class="pill">尚未创建角色</span></div>${notice('以下为模型基于本次记录的观察与推测，不是确定的人格结论或心理诊断。请核对原文证据，再决定哪些内容值得保留。', 'warning')}${analysisFields.map(([key, label]) => `<div class="analysis-section"><h3>${e(label)}</h3>${analysisContent(a.result[key])}</div>`).join('')}<div class="analysis-section"><h3>人设提示词草稿</h3><pre class="plain-text">${e(text(a.result.personaPrompt) || '模型未提供提示词，可在下一步手动填写。')}</pre></div>${button('编辑草稿并确认创建', 'use-analysis', { kind: 'primary', iconName: 'edit' })}<p class="micro muted" style="margin:10px 0 0">下一步仍可修改；只有点击「确认创建角色」才会保存。</p></section>` : ''}
@@ -2331,10 +2816,16 @@ async function analyze() {
 
 function renderKnowledge() {
   const k = state.knowledge;
-  return `${heading('知识库', '导入文档，检索资料，查看回答引用的来源。', '本地知识库')}
-    <div class="two-column"><div class="stack"><section class="card card-pad"><div class="card-header"><h2>导入文档</h2><div class="card-actions" style="margin:0">${button('抓取网页入库', 'open-knowledge-url-clip', { kind: 'small btn-scroll', iconName: 'external' })}<span class="pill">全角色共享</span></div></div><div id="document-drop" class="drop-zone" aria-label="拖放知识库文档">${k.uploading ? '<span class="spinner" aria-hidden="true"></span>' : icon('upload')}<h3>${k.uploading ? '正在本地解析文档…' : '把值得保留的资料放在这里'}</h3><p>拖入文件，或点击选择 · 每个文件最大 8 MiB<br>TXT · Markdown · JSON · 文字型 PDF · DOCX</p><label class="button file-select">${icon('plus')}选择文件<input id="document-files" type="file" multiple accept=".txt,.md,.json,.pdf,.docx" aria-label="选择导入知识库的文件"${disabled(k.uploading)}></label></div>${errorHTML(k.uploadError)}<div style="margin-top:16px">${notice('导入在本地提取文字，不调用模型；对话引用的相关片段会发送至已配置的模型。原文件不保留。扫描型 PDF 不支持 OCR，请先转为文字。', '', 'lock')}</div></section>
-      <section class="card card-pad"><div class="card-header"><h2>我的文档</h2><span class="small-label">${state.data.documents.length} 份文档</span></div><div class="document-list">${state.data.documents.length ? state.data.documents.map(d => `<article class="document-row"><span class="file-badge" aria-hidden="true">${e(d.format || d.name?.split('.').pop() || 'FILE')}</span><div class="document-info"><strong>${e(d.name)}</strong><small>${number(d.charCount)} 字符 · ${number(d.chunkCount)} 分块 · ${e(date(d.createdAt, false))}</small></div><button type="button" class="icon-button" data-action="delete-document" data-id="${e(d.id)}" aria-label="删除文档 ${e(d.name)}" title="删除文档">${icon('trash')}</button></article>`).join('') : empty('book', '知识，从第一份资料开始', '导入常用笔记、项目资料或个人记录，之后可以直接在对话里提问。')}</div></section></div>
-    <section class="card card-pad"><div class="card-header"><h2>试着寻找一个答案</h2>${icon('search')}</div><p class="small muted">本地关键词检索，不调用模型。预览哪些原文片段可能用于回答。</p><form id="knowledge-form"><div class="field"><label for="knowledge-query">你想查找什么？</label><input id="knowledge-query" name="query" required maxlength="1000" value="${e(k.query)}" placeholder="输入一个主题、问题或关键词"></div><button type="submit" class="button primary"${disabled(k.busy)}>${k.busy ? '<span class="spinner"></span>' : icon('search')}${k.busy ? '检索中…' : '检索资料'}</button></form>${errorHTML(k.error)}<div class="search-result" aria-live="polite">${k.result !== null ? `<div class="card-header"><h3>「${e(k.resultQuery)}」的结果</h3><span class="pill">${k.result.length} 个片段</span></div>${k.result.length ? sourceItems(k.result) : empty('search', '暂未找到相关片段', '尝试使用更具体的关键词，或先导入与这个问题相关的文档。')}` : empty('search', '让每一处引用都可查', '检索后会显示原文、文件名与块序号。检索结果不是模型生成的答案。')}</div></section></div>`;
+  const vaults = unlockedVaults();
+  const activeVault = k.scope !== 'public' ? vaults.find(v => v.slotId === k.scope) : null;
+  const visibleDocs = (state.data.documents || []).filter(d => activeVault ? d.vaultSlotId === activeVault.slotId : !d.vaultSlotId);
+  const scopeBar = vaults.length ? `<div class="vault-scope-bar" role="group" aria-label="知识库空间切换"><span class="vault-scope-label">知识库空间：</span>${button('公共知识库', 'switch-knowledge-scope', { id: 'public', kind: !activeVault ? 'small primary' : 'small subtle' })}${vaults.map(v => button(`${v.personaName} · 独立加密库`, 'switch-knowledge-scope', { id: v.slotId, kind: activeVault?.slotId === v.slotId ? 'small primary' : 'small subtle', iconName: 'lock' })).join('')}</div>` : '';
+  const scopePill = activeVault ? `<span class="pill vault-pill">${e(activeVault.personaName)} 专属加密</span>` : '<span class="pill">全角色共享</span>';
+  return `${heading('知识库', activeVault ? `当前位于「${activeVault.personaName}」的独立加密知识库，内容仅该角色可见，锁定后完全隐藏。` : '导入文档，检索资料，查看回答引用的来源。', '本地知识库')}
+    ${scopeBar}
+    <div class="two-column"><div class="stack"><section class="card card-pad"><div class="card-header"><h2>导入文档</h2><div class="card-actions" style="margin:0">${!activeVault ? button('抓取网页入库', 'open-knowledge-url-clip', { kind: 'small btn-scroll', iconName: 'external' }) : ''}${scopePill}</div></div><div id="document-drop" class="drop-zone" aria-label="拖放知识库文档">${k.uploading ? '<span class="spinner" aria-hidden="true"></span>' : icon('upload')}<h3>${k.uploading ? '正在本地解析文档…' : (activeVault ? `导入到「${e(activeVault.personaName)}」独立加密库` : '把值得保留的资料放在这里')}</h3><p>拖入文件，或点击选择 · 每个文件最大 8 MiB<br>TXT · Markdown · JSON · 文字型 PDF · DOCX</p><label class="button file-select">${icon('plus')}选择文件<input id="document-files" type="file" multiple accept=".txt,.md,.json,.pdf,.docx" aria-label="选择导入知识库的文件"${disabled(k.uploading)}></label></div>${errorHTML(k.uploadError)}<div style="margin-top:16px">${notice(activeVault ? '导入的文档会以 AES-256-GCM 静态加密存入该密室独立文件，不写入公共数据库。' : '导入在本地提取文字，不调用模型；对话引用的相关片段会发送至已配置的模型。原文件不保留。扫描型 PDF 不支持 OCR，请先转为文字。', '', 'lock')}</div></section>
+      <section class="card card-pad"><div class="card-header"><h2>${activeVault ? `${e(activeVault.personaName)} 的专属文档` : '我的文档'}</h2><span class="small-label">${visibleDocs.length} 份文档</span></div><div class="document-list">${visibleDocs.length ? visibleDocs.map(d => `<article class="document-row"><span class="file-badge" aria-hidden="true">${e(d.format || d.name?.split('.').pop() || 'FILE')}</span><div class="document-info"><strong>${e(d.name)}</strong><small>${number(d.charCount)} 字符 · ${number(d.chunkCount)} 分块 · ${e(date(d.createdAt, false))}</small></div><button type="button" class="icon-button" data-action="delete-document" data-id="${e(d.id)}" aria-label="删除文档 ${e(d.name)}" title="删除文档">${icon('trash')}</button></article>`).join('') : empty('book', '知识，从第一份资料开始', '导入常用笔记、项目资料或个人记录，之后可以直接在对话里提问。')}</div></section></div>
+    <section class="card card-pad"><div class="card-header"><h2>试着寻找一个答案</h2>${icon('search')}</div><p class="small muted">${activeVault ? `仅检索「${e(activeVault.personaName)}」独立加密知识库，绝不混入其他角色或公共库。` : '本地关键词检索，不调用模型。预览哪些原文片段可能用于回答。'}</p><form id="knowledge-form"><div class="field"><label for="knowledge-query">你想查找什么？</label><input id="knowledge-query" name="query" required maxlength="1000" value="${e(k.query)}" placeholder="输入一个主题、问题或关键词"></div><button type="submit" class="button primary"${disabled(k.busy)}>${k.busy ? '<span class="spinner"></span>' : icon('search')}${k.busy ? '检索中…' : '检索资料'}</button></form>${errorHTML(k.error)}<div class="search-result" aria-live="polite">${k.result !== null ? `<div class="card-header"><h3>「${e(k.resultQuery)}」的结果</h3><span class="pill">${k.result.length} 个片段</span></div>${k.result.length ? sourceItems(k.result) : empty('search', '暂未找到相关片段', '尝试使用更具体的关键词，或先导入与这个问题相关的文档。')}` : empty('search', '让每一处引用都可查', '检索后会显示原文、文件名与块序号。检索结果不是模型生成的答案。')}</div></section></div>`;
 }
 function fileToBase64(file) {
   return new Promise((resolve, reject) => {
@@ -2357,7 +2848,8 @@ async function uploadDocuments(files) {
       if (file.size > MAX_FILE_SIZE) throw new Error('文件超过 8 MiB，请拆分后重试。');
       if (!file.size) throw new Error('空文件无法导入。');
       const data = await fileToBase64(file);
-      const { document: documentItem } = await api('/documents', 'POST', { name: file.name, data });
+      const vaultSlotId = state.knowledge.scope !== 'public' ? state.knowledge.scope : undefined;
+      const { document: documentItem } = await api('/documents', 'POST', { name: file.name, data, ...(vaultSlotId ? { vaultSlotId } : {}) });
       state.data.documents.unshift(documentItem);
       imported += 1;
     } catch (error) { errors.push(`${file.name}：${error.message}`); }
@@ -2375,7 +2867,12 @@ async function searchKnowledge() {
   k.busy = true;
   k.error = '';
   renderPage();
-  try { const result = await api('/knowledge/search', 'POST', { query }); k.result = result.sources || []; k.resultQuery = query; }
+  try {
+    const vaultSlotId = state.knowledge.scope !== 'public' ? state.knowledge.scope : undefined;
+    const result = await api('/knowledge/search', 'POST', { query, ...(vaultSlotId ? { vaultSlotId } : {}) });
+    k.result = result.sources || [];
+    k.resultQuery = query;
+  }
   catch (error) { k.error = error.message; }
   finally { k.busy = false; renderPage(); }
 }
@@ -2583,7 +3080,60 @@ function renderSettings() {
       <section class="card settings-card garden-controls garden-appearance-card" aria-label="外观与主题设置"><h2><span class="section-number">04</span>园林外观与主题</h2><div class="field"><label>界面风格 <span>可在新版园林与原有界面之间随时切换</span></label><div class="theme-options ui-style-options" role="group" aria-label="界面风格"><button type="button" class="button small inspector-btn btn-scroll" data-ui-style-select="v4" aria-pressed="true">新园林（v4）</button><button type="button" class="button small inspector-btn btn-scroll" data-ui-style-select="classic" aria-pressed="false">原有风格</button></div><small>「新园林（v4）」采用花窗隔扇、多宝阁看板、折扇工具栏与器物气泡；「原有风格」完整保留原版界面。</small></div><div class="field"><label>界面主题 <span>春园 / 秋庭 / 夜雨三套配色</span></label><div class="theme-options garden-theme-cards" role="group" aria-label="界面主题"><button type="button" class="button small inspector-btn btn-leaf theme-card-btn" data-garden-theme-select="spring" aria-pressed="true"><span class="theme-mini-window" aria-hidden="true"><svg viewBox="0 0 64 64"><rect width="64" height="64" fill="#d9e8e0"/><circle cx="48" cy="16" r="6" fill="#f7e7c2"/><path d="M0 44 Q18 28 36 37 T64 33 L64 64 L0 64 Z" fill="#2d5f53"/><circle cx="48" cy="26" r="2.8" fill="#d96b64"/></svg></span><span>春园</span></button><button type="button" class="button small inspector-btn btn-leaf theme-card-btn" data-garden-theme-select="autumn" aria-pressed="false"><span class="theme-mini-window" aria-hidden="true"><svg viewBox="0 0 64 64"><rect width="64" height="64" fill="#f5e3c6"/><circle cx="46" cy="16" r="7" fill="#e69d52"/><path d="M0 44 Q20 28 38 37 T64 33 L64 64 L0 64 Z" fill="#8f452c"/><circle cx="16" cy="22" r="4.5" fill="#c4442f"/></svg></span><span>秋庭</span></button><button type="button" class="button small inspector-btn btn-leaf theme-card-btn" data-garden-theme-select="night" aria-pressed="false"><span class="theme-mini-window" aria-hidden="true"><svg viewBox="0 0 64 64"><rect width="64" height="64" fill="#171d1e"/><circle cx="45" cy="16" r="7" fill="#f3dfb2"/><ellipse cx="17" cy="20" rx="4.5" ry="5.5" fill="#c74636" stroke="#efd298" stroke-width="0.8"/><path d="M0 46 Q20 34 38 41 T64 37 L64 64 L0 64 Z" fill="#2c5953"/></svg></span><span>夜雨</span></button></div><small>春园为暖宣青绿日间；秋庭为霜枫暖金傍晚；夜雨为黑漆螺钿暗色护眼。</small></div><div class="field"><label>动态与显示</label><div class="inspector-controls garden-setting-actions"><button type="button" class="button small inspector-btn btn-scroll" data-garden-action="scenes" aria-pressed="true">场景动画</button><button type="button" class="button small inspector-btn btn-scroll" data-garden-action="focus" aria-pressed="false">专注模式</button><button type="button" class="button small inspector-btn btn-scroll" data-garden-action="entrance">重播入场</button></div><small>控制场景动效播放与暂停；开启「专注模式」可隐藏侧边装饰并拓宽对话阅读区。</small></div></section>
       <section id="settings-user-avatar" class="card settings-card" aria-label="我的头像设置"><h2><span class="section-number">05</span>我的头像</h2><div class="field"><label for="settings-user-avatar-file">在对话和顶部栏显示你的头像 <span>支持本地图片、表情或留空显示「我」</span></label><div class="persona-avatar-editor"><div id="settings-user-avatar-preview" class="persona-avatar-preview-box">${renderUserAvatar('avatar-preview-lg', s.userAvatar)}</div><div class="persona-avatar-controls"><div class="persona-avatar-actions"><label class="button small file-select" for="settings-user-avatar-file">${icon('upload')}<span>上传图片</span><input id="settings-user-avatar-file" class="sr-only" type="file" accept="image/png,image/jpeg,image/webp,image/gif" aria-label="上传我的头像图片"></label><button type="button" class="button small" data-action="clear-user-avatar">恢复默认</button>${button('保存头像', 'save-user-avatar', { kind: 'small primary', iconName: 'check', busy: state.testBusy || state.settingsSaving })}</div><div class="persona-avatar-presets" role="group" aria-label="快捷用户头像">${USER_AVATAR_PRESETS.map(emoji => `<button type="button" class="avatar-preset-chip${(s.userAvatar || '') === emoji ? ' is-selected' : ''}" data-action="pick-user-avatar" data-id="${e(emoji)}" aria-pressed="${(s.userAvatar || '') === emoji ? 'true' : 'false'}" title="设为 ${e(emoji)} 头像">${e(emoji)}</button>`).join('')}</div></div></div><small>点击对话中的自己头像或右上角个人头像，都会直接来到这里。</small></div></section>
       ${errorHTML(state.settingsError)}<div class="settings-actions"><span class="muted">${state.settingsDirty ? '有尚未保存的修改；模型可在上方单独保存并测试' : '配置来自本地服务'}</span><button type="submit" class="button primary"${disabled(state.settingsSaving || state.testBusy)}>${state.settingsSaving ? '<span class="spinner"></span>' : icon('check')}${state.settingsSaving ? '正在保存…' : '保存设置'}</button></div></form>
-    <section id="settings-backup-card" class="card settings-card" aria-label="数据备份与恢复"><h2><span class="section-number">06</span>数据备份与恢复</h2><p class="small muted">将所有角色、关系、会话、摘录收藏、日记、长期记忆、文档与任务导出为单个 JSON 文件。</p>${notice('安全提示：导出的备份文件会自动剥离模型 API Key、SMTP 密码与媒体密钥，便于安心迁移或归档。', '', 'lock')}<div class="card-actions">${button('导出本地备份', 'export-workspace-backup', { kind: 'primary small', iconName: 'download' })}<label class="button small file-select">${icon('upload')}<span>导入恢复备份</span><input id="import-workspace-backup-file" type="file" accept=".json,application/json" style="display:none"></label></div></section>
+    <section id="settings-tts-card" class="card settings-card" aria-label="云端声音复刻与语音播报设置">
+      <h2><span class="section-number">06</span>云端声音复刻与语音播报 (TTS)</h2>
+      <p class="small muted">预设支持硅基流动 CosyVoice2、MiniMax 海螺语音、Fish Audio 与 OpenAI 兼容接口。在对应服务商上传你的参考干声获取音色 ID 后，填入各角色的「专属复刻音色 ID」即可发出真实复刻语音。</p>
+      <form id="tts-settings-form">
+        <div class="field-row">
+          <div class="field">
+            <label for="tts-provider">语音服务商预设</label>
+            <select id="tts-provider" name="provider">
+              ${Object.values(ttsConfig().presets).map(p => `<option value="${e(p.id)}"${selected(ttsConfig().provider, p.id)}>${e(p.label)}</option>`).join('')}
+            </select>
+            <small>切换服务商会自动更新接口地址与推荐模型，之后可按需微调。</small>
+          </div>
+          <div class="field">
+            <label for="tts-voiceMode">对话语音展示模式</label>
+            <select id="tts-voiceMode" name="voiceMode">
+              <option value="normal"${selected(ttsConfig().voiceMode, 'normal')}>普通模式（文字气泡 + 🔊 点播听语音）</option>
+              <option value="voice_only"${selected(ttsConfig().voiceMode, 'voice_only')}>纯语音模式（微信绿色语音条 + 点按转文字）</option>
+            </select>
+            <small>也可在聊天顶栏右上角一键切换，随时在文字和微信语音条之间自由切换。</small>
+          </div>
+        </div>
+        <div class="field">
+          <label for="tts-baseUrl">语音接口地址 (Base URL)</label>
+          <input id="tts-baseUrl" type="url" name="baseUrl" required maxlength="500" value="${e(ttsConfig().baseUrl)}" placeholder="https://api.siliconflow.cn/v1/audio/speech" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="tts-model">语音模型 (Model)</label>
+            <input id="tts-model" name="model" maxlength="160" value="${e(ttsConfig().model)}" placeholder="例如：FunAudioLLM/CosyVoice2-0.5B" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="field">
+            <label for="tts-speed">语速 <span>(0.5～2.0)</span></label>
+            <input id="tts-speed" type="number" name="speed" min="0.5" max="2.0" step="0.05" value="${e(ttsConfig().speed)}">
+          </div>
+        </div>
+        <div class="field">
+          <label for="tts-defaultVoice">全局默认音色 ID <span>未设置专属音色的角色将使用此项</span></label>
+          <input id="tts-defaultVoice" name="defaultVoice" maxlength="240" value="${e(ttsConfig().defaultVoice)}" placeholder="硅基流动填 speech:xxx / MiniMax 填 voice_id / Fish 填 reference_id" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="field">
+          <label for="tts-apiKey">TTS API Key <span>${ttsConfig().hasApiKey ? '本机已保存语音密钥，不会下发到页面' : '尚未配置语音密钥'}</span></label>
+          <input id="tts-apiKey" type="password" name="apiKey" maxlength="2000" value="" placeholder="${ttsConfig().hasApiKey ? '留空保持已保存的语音密钥' : '填写所选语音服务商的 API Key'}" autocomplete="new-password" spellcheck="false">
+          <small>密钥单独加密存放在本机 <code>data/tts-key.local</code>，绝不写入数据库或备份文件。</small>
+        </div>
+        <label class="checkbox-label"><input id="tts-autoPlay" name="autoPlay" type="checkbox"${checked(ttsConfig().autoPlay)}>收到新回复后自动发声播报</label>
+        <label class="checkbox-label"><input id="tts-clearApiKey" name="clearApiKey" type="checkbox">清除本机已保存的 TTS 密钥</label>
+        <div class="card-actions" style="margin-top:12px">
+          ${button(ttsState.saving ? '正在保存…' : '保存语音配置', 'save-tts-settings', { kind: 'primary small', iconName: 'check', busy: ttsState.saving || ttsState.testing })}
+          ${button(ttsState.testing ? '合成试听中…' : '保存并试听发声', 'test-tts-settings', { kind: 'small btn-leaf', iconName: 'volume', busy: ttsState.saving || ttsState.testing })}
+        </div>
+        ${ttsState.testResult ? `<div id="settings-tts-result" class="${ttsState.testResult.ok ? 'inline-success' : 'inline-error'}" role="status">${e(ttsState.testResult.message)}</div>` : ''}
+      </form>
+    </section>
+    <section id="settings-backup-card" class="card settings-card" aria-label="数据备份与恢复"><h2><span class="section-number">07</span>数据备份与恢复</h2><p class="small muted">将所有角色、关系、会话、摘录收藏、日记、长期记忆、文档与任务导出为单个 JSON 文件。</p>${notice('安全提示：导出的备份文件会自动剥离模型 API Key、TTS 语音密钥、SMTP 密码与媒体密钥，便于安心迁移或归档。', '', 'lock')}<div class="card-actions">${button('导出本地备份', 'export-workspace-backup', { kind: 'primary small', iconName: 'download' })}<label class="button small file-select">${icon('upload')}<span>导入恢复备份</span><input id="import-workspace-backup-file" type="file" accept=".json,application/json" style="display:none"></label></div></section>
     ${autonomyUI.renderCard()}
     ${socialUI.renderCard(state.data?.personas || [])}
     <aside class="card settings-aside"><div class="eyebrow">YOUR DATA, YOUR CHOICE</div><h3>安心，来自清楚的边界。</h3><div class="boundary-item"><strong>${icon('lock')}留在这台设备</strong><p>角色、会话、提取后的文档、记忆与任务保存在本地 SQLite 中。本地存储不等于加密，请自行做好磁盘保护与备份。</p></div><div class="boundary-item"><strong>${icon('arrow')}何时发送到模型</strong><p>聊天、人物分析、记忆总结与 AI 任务会发送相应文本。聊天还可能携带相关知识片段和长期记忆，请只选择获准使用的内容。</p></div><div class="boundary-item"><strong>${icon('shield')}没有隐形的动作</strong><p>邮件由你填写收件人、预览并确认后才通过已配置的 SMTP 服务发送。AI 与定时任务不会自动发信。定时任务仅在本地服务运行时执行。</p></div><div class="boundary-item"><strong>${icon('leaf')}随时修正与遗忘</strong><p>模型可能误解你的意思。你可以查看记忆来源、修改、归档、恢复，或在明确确认后永久删除。</p></div></aside></div>`;
@@ -2734,6 +3284,90 @@ function syncPersonaAvatarPreview() {
     btn.setAttribute('aria-pressed', String(selectedPreset));
   });
 }
+function openVaultDialog({ mode = 'unlock', presetId = '' } = {}) {
+  const vaults = unlockedVaults();
+  const hasStaged = Boolean(state.data?.vault?.hasStaged);
+  const unlockedHtml = vaults.length ? `<div class="vault-slot-list" aria-label="已解锁密室">${vaults.map(v => `
+    <div class="vault-slot-card">
+      <div class="vault-slot-meta">
+        <strong>${e(v.personaName)}</strong>
+        <span class="micro muted">独立加密人设 · 独立知识库</span>
+      </div>
+      <div class="vault-slot-actions">
+        ${button('对话', 'vault-enter-chat', { id: v.personaId, kind: 'small primary' })}
+        ${button('知识库', 'open-vault-knowledge', { id: v.slotId, kind: 'small subtle' })}
+        <a class="button small subtle" href="/api/vault/export?slotId=${encodeURIComponent(v.slotId)}" download="${e(v.slotId)}.vault.enc">导出给手机</a>
+        ${button('改密码', 'open-vault-change-password', { id: v.slotId, kind: 'small subtle' })}
+        ${button('锁定', 'lock-vault-slot', { id: v.slotId, kind: 'small subtle' })}
+      </div>
+    </div>
+  `).join('')}<div class="form-actions" style="margin-top:4px">${button('一键全部锁定', 'lock-vault-all', { kind: 'small danger', iconName: 'lock' })}</div></div><hr class="vault-divider">` : '';
+
+  const isSeal = mode === 'seal';
+  const modeNotice = isSeal
+    ? notice('首次启用该隐藏空间：请输入你为该 ID 设定的专属独立密码（4～128 位）。保存后将以 AES-256-GCM 静态加密落盘，并自动擦除明文暂存文件。', '', 'shield')
+    : notice(hasStaged ? '输入隐藏空间 ID 与专属密码解锁。若该 ID 尚未设置首次密码，提交后会自动引导完成加密封存。' : '输入隐藏空间 ID 与对应独立密码，即可启动该隐藏人设及其独立加密知识库。密码不写入数据库，锁定或重启后自动隐身。', '', 'lock');
+
+  const switchAction = isSeal
+    ? `<div style="margin-top:8px">${button('返回已有密室解锁', 'vault-mode-unlock', { kind: 'subtle small' })}</div>`
+    : (hasStaged ? `<div style="margin-top:8px">${button('首次设置密码并封存待启用密室', 'vault-mode-seal', { kind: 'subtle small' })}</div>` : '');
+
+  openDialog(
+    isSeal ? '私园密室 · 首次加密封存' : '私园密室 · 独立加密空间',
+    `${unlockedHtml}${modeNotice}
+     ${field('vault-id', '隐藏空间 ID', `<input id="vault-id" name="vaultId" required maxlength="60" value="${e(presetId)}" placeholder="输入隐藏空间 ID" autocomplete="off">`)}
+     ${field('vault-password', isSeal ? '设置专属密码' : '专属密码', `<input id="vault-password" name="password" type="password" required minlength="4" maxlength="128" placeholder="${isSeal ? '设置 4～128 位独立密码' : '输入该 ID 对应的专属密码'}" autocomplete="off">`)}
+     ${isSeal ? field('vault-password-confirm', '确认专属密码', `<input id="vault-password-confirm" name="confirmPassword" type="password" required minlength="4" maxlength="128" placeholder="再次输入确认密码" autocomplete="off">`) : ''}
+     ${switchAction}`,
+    isSeal ? '加密封存并启动' : '验证并启动',
+    { type: isSeal ? 'vault-seal' : 'vault-unlock' }
+  );
+}
+function openVaultChangePasswordDialog(slotId) {
+  const item = unlockedVaults().find(v => v.slotId === slotId);
+  if (!item) return;
+  openDialog(
+    `修改密室密码 · ${item.personaName}`,
+    `${notice('修改密码会使用新密码重新执行 AES-256-GCM 加密覆盖磁盘密室文件。请牢记新密码，丢失后无法找回。', 'warning', 'shield')}
+     ${field('vault-chg-id', '确认隐藏空间 ID', `<input id="vault-chg-id" name="vaultId" required maxlength="60" placeholder="输入该空间对应的登录 ID" autocomplete="off">`)}
+     ${field('vault-chg-old', '当前密码', `<input id="vault-chg-old" name="currentPassword" type="password" required minlength="4" maxlength="128" autocomplete="off">`)}
+     ${field('vault-chg-new', '新密码', `<input id="vault-chg-new" name="newPassword" type="password" required minlength="4" maxlength="128" autocomplete="off">`)}
+     ${field('vault-chg-confirm', '确认新密码', `<input id="vault-chg-confirm" name="confirmPassword" type="password" required minlength="4" maxlength="128" autocomplete="off">`)}`,
+    '确认修改并重加密',
+    { type: 'vault-change-password', slotId }
+  );
+}
+async function lockVaultScope(slotId = '') {
+  purgeTtsCache();
+  const lockedConvs = (state.data?.conversations || []).filter(c => c.isVault && (!slotId || c.vaultSlotId === slotId));
+  const lockedPersonas = (state.data?.personas || []).filter(p => p.isVault && (!slotId || p.vaultSlotId === slotId));
+  await api('/vault/lock', 'POST', slotId ? { slotId } : {});
+  for (const c of lockedConvs) {
+    state.messages.delete(c.id);
+    state.drafts.delete(c.id);
+    state.attachments.delete(c.id);
+    state.loadErrors.delete(c.id);
+  }
+  for (const p of lockedPersonas) {
+    state.drafts.delete(`new:${p.id}`);
+    state.drafts.delete(`new:chat:${p.id}`);
+    state.drafts.delete(`new:agent:${p.id}`);
+    state.attachments.delete(`new:${p.id}`);
+    state.attachments.delete(`new:chat:${p.id}`);
+    state.attachments.delete(`new:agent:${p.id}`);
+    state.personaConversations.delete(p.id);
+    state.personaConversations.delete(personaModeKey(p.id, 'chat'));
+    state.personaConversations.delete(personaModeKey(p.id, 'agent'));
+    if (state.personaId === p.id) { state.personaId = ''; state.conversationId = null; }
+  }
+  if (!slotId || state.knowledge.scope === slotId) {
+    state.knowledge.scope = 'public';
+    state.knowledge.result = null;
+  }
+  if (dialog.open && dialogState?.type?.startsWith('vault-')) dialog.close();
+  await refreshData({ silent: true });
+  toast(slotId ? '已锁定并隐藏该密室。' : '所有隐藏密室已锁定并清除内存痕迹。');
+}
 function openQuickModelSetup() {
   const settings = state.data.settings;
   openDialog('快捷配置模型', `${notice('你的聊天草稿会继续保留。保存只更新模型连接信息，不会自动测试或发送聊天内容。')}
@@ -2769,20 +3403,22 @@ function openPersonaEditor(persona, fromAnalysis = false) {
     <div class="field"><label for="persona-model">专属模型 <span>留空则使用全局模型${state.data.settings.model ? `（${e(state.data.settings.model)}）` : ''}</span></label>
       <div class="field-row" style="align-items:center;gap:8px"><input id="persona-model" name="model" maxlength="160" list="persona-model-list" value="${e(draft.model || '')}" placeholder="填写或选择模型 ID，例如 gpt-4o-mini" autocomplete="off" spellcheck="false"><datalist id="persona-model-list">${state.availableModels.map(m => `<option value="${e(m)}"></option>`).join('')}</datalist>${button('获取可用模型', 'fetch-persona-models', { kind: 'small btn-scroll', iconName: 'refresh' })}</div>
       <small>与全局设置共用同一 Base URL 与 API Key；单聊、群聊中该角色的回复都会使用此模型。</small></div>
+    ${field('persona-voiceId', '专属复刻音色 ID (voiceId · 选填)', `<input id="persona-voiceId" name="voiceId" maxlength="240" value="${e(draft.voiceId || '')}" placeholder="硅基流动 speech:xxx / MiniMax voice_id / Fish reference_id" autocomplete="off" spellcheck="false">`, '留空则回退到「设置 → 云端语音」中的全局默认音色；隐藏密室角色的音色 ID 仅加密存放在密室文件内。')}
     ${field('persona-greeting', '开场白', `<textarea id="persona-greeting" name="greeting" maxlength="1000" rows="2" placeholder="第一次开始对话时，想对你说些什么？">${e(draft.greeting)}</textarea>`)}
     ${field('persona-systemPrompt', '人设系统提示词', `<textarea id="persona-systemPrompt" name="systemPrompt" class="large-textarea" required maxlength="8000" rows="6" placeholder="描述角色的身份、表达方式、回应偏好与边界…">${e(draft.systemPrompt)}</textarea>`, '最多 8000 个字符。人设会参与模型请求，但不能覆盖应用的隐私和安全边界。')}`, persona ? '保存修改' : '确认创建角色', { type: 'persona', id: persona?.id });
 }
 function openGroupChatDialog(conv = null) {
-  if (state.data.personas.length < 2) {
-    toast('请先创建至少 2 位角色，再开启多角色群聊。', 'info');
+  const publicPersonas = (state.data?.personas || []).filter(p => !p.isVault);
+  if (publicPersonas.length < 2) {
+    toast('请先创建至少 2 位公共角色，再开启多角色群聊（加密密室角色仅支持私密单聊）。', 'info');
     return;
   }
   const existingIds = new Set(conv?.memberIds || []);
   const defaultIds = existingIds.size >= 2
     ? existingIds
-    : new Set([state.personaId, state.data.personas.find(p => p.id !== state.personaId)?.id].filter(Boolean));
+    : new Set([publicPersonas.find(p => p.id === state.personaId)?.id || publicPersonas[0]?.id, publicPersonas.find(p => p.id !== (publicPersonas.find(x => x.id === state.personaId)?.id || publicPersonas[0]?.id))?.id].filter(Boolean));
   const maxTurns = Number(conv?.maxAutoTurns) || 3;
-  const membersHtml = `<div class="group-member-check-grid" role="group" aria-label="选择参与角色">${state.data.personas.map(p => `
+  const membersHtml = `<div class="group-member-check-grid" role="group" aria-label="选择参与角色">${publicPersonas.map(p => `
     <label class="group-member-check">
       <input type="checkbox" name="personaIds" value="${e(p.id)}"${checked(defaultIds.has(p.id))}>
       ${renderPersonaAvatar(p, 'mini')}
@@ -2883,7 +3519,7 @@ async function submitDialog() {
       $('input[type="password"]', form).value = '';
       successMessage = '模型信息已保存。可先测试连接，再继续发送保留的第一句话。';
     } else if (config.type === 'persona') {
-      const payload = { name: values.name.trim(), avatar: (values.avatar || '').trim(), description: values.description.trim(), tone: values.tone.trim(), greeting: values.greeting.trim(), systemPrompt: values.systemPrompt.trim(), model: (values.model || '').trim() };
+      const payload = { name: values.name.trim(), avatar: (values.avatar || '').trim(), description: values.description.trim(), tone: values.tone.trim(), greeting: values.greeting.trim(), systemPrompt: values.systemPrompt.trim(), model: (values.model || '').trim(), voiceId: (values.voiceId || '').trim() };
       if (!payload.name || !payload.systemPrompt) throw new Error('角色名称和系统提示词不能为空。');
       const { persona } = await api(config.id ? `/personas/${endpointId(config.id)}` : '/personas', config.id ? 'PUT' : 'POST', payload);
       if (config.id) state.data.personas = state.data.personas.map(p => p.id === config.id ? persona : p);
@@ -2954,6 +3590,55 @@ async function submitDialog() {
     } else if (config.type === 'summary') {
       const result = await api('/memories/summarize', 'POST', { personaId: values.personaId });
       successMessage = `总结完成：处理 ${number(result.processed)} 条消息，创建 ${number(result.created)} 条记忆。`;
+    } else if (config.type === 'vault-unlock') {
+      const vaultId = String(values.vaultId || '').trim();
+      const password = String(values.password || '');
+      if (!vaultId || !password) throw new Error('请输入隐藏空间 ID 和专属密码。');
+      const res = await api('/vault/unlock', 'POST', { vaultId, password });
+      if (res.needsSeal) {
+        dialogSaving = false;
+        dialog.close();
+        openVaultDialog({ mode: 'seal', presetId: vaultId });
+        toast('该隐藏空间尚未设置首次密码，请设置专属密码完成加密封存。', 'info');
+        return;
+      }
+      dialogSaving = false;
+      dialog.close();
+      await refreshData({ silent: true, draw: false });
+      if (res.persona?.id) {
+        state.personaId = res.persona.id;
+        state.knowledge.scope = res.slotId || 'public';
+        selectPersona(res.persona.id);
+        if (state.page !== 'chat') { location.hash = 'chat'; navigate('chat'); }
+      }
+      toast(`密室已解锁，已启动「${res.persona?.name || '隐藏角色'}」及其独立加密知识库。`);
+      return;
+    } else if (config.type === 'vault-seal') {
+      const vaultId = String(values.vaultId || '').trim();
+      const password = String(values.password || '');
+      const confirmPassword = String(values.confirmPassword || '');
+      if (!vaultId || !password) throw new Error('请输入隐藏空间 ID 和密码。');
+      if (password !== confirmPassword) throw new Error('两次输入的密码不一致。');
+      const res = await api('/vault/seal-staged', 'POST', { vaultId, password, confirmPassword });
+      dialogSaving = false;
+      dialog.close();
+      await refreshData({ silent: true, draw: false });
+      if (res.persona?.id) {
+        state.personaId = res.persona.id;
+        state.knowledge.scope = res.slotId || 'public';
+        selectPersona(res.persona.id);
+        if (state.page !== 'chat') { location.hash = 'chat'; navigate('chat'); }
+      }
+      toast(`已使用 AES-256-GCM 加密封存并启动「${res.persona?.name || '隐藏角色'}」，明文暂存已自动擦除。`);
+      return;
+    } else if (config.type === 'vault-change-password') {
+      const vaultId = String(values.vaultId || '').trim();
+      const currentPassword = String(values.currentPassword || '');
+      const newPassword = String(values.newPassword || '');
+      const confirmPassword = String(values.confirmPassword || '');
+      if (newPassword !== confirmPassword) throw new Error('两次输入的新密码不一致。');
+      await api('/vault/change-password', 'POST', { vaultId, currentPassword, newPassword, confirmPassword });
+      successMessage = '密室密码已更新并重新加密落盘。';
     } else if (config.type === 'confirm') {
       await api(`/${config.resource}/${endpointId(config.id)}`, 'DELETE');
       state.data[config.resource] = state.data[config.resource].filter(item => item.id !== config.id);
@@ -2990,7 +3675,7 @@ window.addEventListener('hashchange', () => navigate(location.hash.slice(1)));
 dialog.addEventListener('cancel', event => { if (dialogSaving) event.preventDefault(); });
 dialog.addEventListener('close', () => {
   if (!dialog.open) {
-    if (dialogState?.type === 'quick-model') $$('input[type="password"]', dialog).forEach(input => { input.value = ''; });
+    $$('input[type="password"]', dialog).forEach(input => { input.value = ''; });
     dialogState = null;
   }
 });
@@ -3337,6 +4022,15 @@ document.addEventListener('click', async event => {
     if (action === 'refresh') { await refreshData(); return; }
     if (!state.data) return;
     switch (action) {
+      case 'switch-chat-mode': switchChatMode(control.dataset.mode); break;
+      case 'toggle-companion-helper': {
+        const next = state.data?.settings?.companionHelperEnabled === false;
+        const res = await api('/settings', 'PUT', { companionHelperEnabled: next });
+        if (state.data && res?.settings) state.data.settings = res.settings;
+        toast(next ? '已开启陪伴小助手（支持轻工具与后台只读子代理）' : '已关闭陪伴小助手（恢复 0 工具纯聊）');
+        renderPage();
+        break;
+      }
       case 'new-conversation': await newConversation(); break;
       case 'create-group-chat': {
         const picker = document.getElementById('persona-picker-dropdown');
@@ -3398,7 +4092,7 @@ document.addEventListener('click', async event => {
       case 'copy-message': {
         const msg = (state.messages.get(state.conversationId) || []).find(m => String(m.id) === id);
         if (msg) {
-          navigator.clipboard.writeText(msg.content);
+          navigator.clipboard.writeText(String(msg.content || '').replace(/\s*\|\|\|\s*/g, '\n'));
           toast('已复制消息全文');
         }
         break;
@@ -3560,6 +4254,45 @@ document.addEventListener('click', async event => {
         if (state.page !== 'personas') { location.hash = 'personas'; navigate('personas'); }
         else if (pendingHighlight) focusHighlightCard(pendingHighlight.selector);
         break;
+      case 'open-vault-dialog': openVaultDialog(); break;
+      case 'vault-mode-seal': {
+        const curId = $('#vault-id', dialog)?.value?.trim() || '';
+        dialog.close();
+        openVaultDialog({ mode: 'seal', presetId: curId });
+        break;
+      }
+      case 'vault-mode-unlock': {
+        const curId = $('#vault-id', dialog)?.value?.trim() || '';
+        dialog.close();
+        openVaultDialog({ mode: 'unlock', presetId: curId });
+        break;
+      }
+      case 'vault-enter-chat':
+        if (dialog.open) dialog.close();
+        if (id) {
+          selectPersona(id);
+          if (state.page !== 'chat') { location.hash = 'chat'; navigate('chat'); }
+        }
+        break;
+      case 'open-vault-knowledge':
+        if (dialog.open) dialog.close();
+        state.knowledge.scope = id || 'public';
+        state.knowledge.result = null;
+        if (state.page !== 'knowledge') { location.hash = 'knowledge'; navigate('knowledge'); }
+        else renderPage();
+        break;
+      case 'switch-knowledge-scope':
+        state.knowledge.scope = id || 'public';
+        state.knowledge.result = null;
+        state.knowledge.error = '';
+        renderPage();
+        break;
+      case 'open-vault-change-password':
+        if (dialog.open) dialog.close();
+        openVaultChangePasswordDialog(id);
+        break;
+      case 'lock-vault-slot': await lockVaultScope(id); break;
+      case 'lock-vault-all': await lockVaultScope(''); break;
       case 'go-user-settings':
         pendingHighlight = { selector: '#settings-user-avatar', until: Date.now() + 800 };
         if (state.page !== 'settings') { location.hash = 'settings'; navigate('settings'); }
@@ -3790,6 +4523,26 @@ document.addEventListener('click', async event => {
       case 'test-settings': await testSettings(); break;
       case 'save-test-settings': await testSettings({saveDraft:true}); break;
       case 'save-model-settings': await saveSettings({modelOnly:true}); break;
+      case 'save-tts-settings': await saveTtsSettings(); break;
+      case 'test-tts-settings': await testTtsSettings(); break;
+      case 'toggle-voice-mode': await toggleVoiceMode(); break;
+      case 'play-tts':
+        await playTtsSegment({
+          key: control.dataset.ttsKey || '',
+          text: control.dataset.ttsText || '',
+          personaId: control.dataset.personaId || '',
+          voiceId: control.dataset.voiceId || ''
+        });
+        break;
+      case 'toggle-voice-text': {
+        const key = control.dataset.ttsKey || '';
+        if (key) {
+          if (ttsState.revealedKeys.has(key)) ttsState.revealedKeys.delete(key);
+          else ttsState.revealedKeys.add(key);
+          renderPage();
+        }
+        break;
+      }
       case 'stop-chat': if(state.sending && !state.sending.stopping){state.sending.stopping=true;state.sending.controller.abort();renderPage();} break;
       case 'quick-model-setup': if (!state.sending && !state.testBusy) openQuickModelSetup(); break;
       case 'resume-setup-chat': if (!state.testBusy) await sendMessage(); break;
@@ -3798,7 +4551,7 @@ document.addEventListener('click', async event => {
   } catch (error) { toast(error.message || '操作未能完成，请重试。', 'error'); }
 });
 document.addEventListener('submit', event => {
-  const actions = { 'chat-form': sendMessage, 'analysis-form': analyze, 'knowledge-form': searchKnowledge, 'settings-form': saveSettings, 'editor-form': submitDialog };
+  const actions = { 'chat-form': sendMessage, 'analysis-form': analyze, 'knowledge-form': searchKnowledge, 'settings-form': saveSettings, 'tts-settings-form': saveTtsSettings, 'editor-form': submitDialog };
   const action = actions[event.target.id];
   if (!action) return;
   event.preventDefault();
@@ -3891,6 +4644,19 @@ document.addEventListener('change', event => {
   }
   else if (target.id === 'document-files') void uploadDocuments([...target.files]);
   else if (target.id === 'task-type' || target.id === 'task-scheduleType') updateTaskFields();
+  else if (target.id === 'tts-provider') {
+    const preset = ttsConfig().presets[target.value] || TTS_PRESET_FALLBACK[target.value];
+    if (preset) {
+      const urlInput = $('#tts-baseUrl');
+      const modelInput = $('#tts-model');
+      if (urlInput) urlInput.value = preset.baseUrl;
+      if (modelInput) modelInput.value = preset.model;
+    }
+  }
+  else if (target.id === 'tts-clearApiKey') {
+    const keyInput = $('#tts-apiKey');
+    if (keyInput) keyInput.disabled = target.checked;
+  }
 });
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape') {
@@ -3911,6 +4677,11 @@ document.addEventListener('keydown', event => {
     event.preventDefault();
     if (state.data) {
       openGlobalSearchModal({ api, personas: state.data.personas || [], onJumpToMessage: jumpToConversationMessage });
+    }
+  } else if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'l') {
+    event.preventDefault();
+    if (state.data && !document.querySelector('dialog[open]')) {
+      openVaultDialog();
     }
   } else if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'n') {
     if (state.page === 'chat' && state.personaId && !state.newConversationBusy && !document.querySelector('dialog[open]')) {

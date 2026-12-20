@@ -106,6 +106,11 @@ test.describe('栖忆 (QiYi) 真实用户全链路操作模拟测试套件', () 
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await page.goto('/#chat');
 
+    // 默认进入「陪伴」模式，切至「Agent」独立模式再执行工具调用与附件分析
+    await expect(page.locator('#chat-panel')).toHaveAttribute('data-chat-mode', 'chat');
+    await page.locator('[data-action="switch-chat-mode"][data-mode="agent"]').click();
+    await expect(page.locator('#chat-panel')).toHaveAttribute('data-chat-mode', 'agent');
+
     // 模拟用户在聊天输入框直接粘贴文件 (ClipboardEvent paste)
     await page.evaluate(() => {
       const input = document.querySelector('#chat-input');
@@ -274,6 +279,8 @@ test.describe('栖忆 (QiYi) 真实用户全链路操作模拟测试套件', () 
     // 开启 strict 严格安全拦截模式
     await request.put('/api/settings', { data: { agentSecurityLevel: 'strict' } });
     await page.goto('/#chat');
+    await page.locator('[data-action="switch-chat-mode"][data-mode="agent"]').click();
+    await expect(page.locator('#chat-panel')).toHaveAttribute('data-chat-mode', 'agent');
 
     await page.locator('#chat-input').fill('严格审批演示：请调用系统时间工具查询当前时间。');
     await page.getByRole('button', { name: '发送', exact: true }).click();

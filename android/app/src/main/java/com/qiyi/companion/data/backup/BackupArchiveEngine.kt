@@ -4,7 +4,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
-import kotlinx.serialization.json.Json
+import com.qiyi.companion.data.QiYiJson
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
@@ -121,11 +121,7 @@ object BackupArchiveEngine {
     private const val MAX_ZIP_ENTRIES = 10_000
     private const val MAX_IMPORT_FILE_BYTES = 1024L * 1024L * 1024L
 
-    private val json = Json {
-        prettyPrint = false
-        ignoreUnknownKeys = true
-        encodeDefaults = true
-    }
+    private val json = QiYiJson.WithDefaults
 
     private data class StagedMediaEntry(
         val archivePath: String,

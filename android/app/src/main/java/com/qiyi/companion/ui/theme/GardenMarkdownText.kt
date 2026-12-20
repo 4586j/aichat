@@ -89,6 +89,35 @@ object GardenMarkdownParser {
     private val HR_REGEX = Regex("""^\s*([-*_])\s*\1\s*\1[\s\-*_]*$""")
     private val CALLOUT_HEADER_REGEX = Regex("""^>\s*\[!(NOTE|TIP|WARNING|IMPORTANT|CAUTION)\]\s*(.*)$""", RegexOption.IGNORE_CASE)
     private val TABLE_SEP_CELL_REGEX = Regex("""^:?-{2,}:?$""")
+    private const val PARSE_CACHE_MAX_ENTRIES = 96
+    private const val PARSE_CACHE_MAX_CHARS = 24_000
+    private val parseCacheLock = Any()
+    private val parseCache = object : LinkedHashMap<String, List<MarkdownBlock>>(PARSE_CACHE_MAX_ENTRIES, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<MarkdownBlock>>?): Boolean =
+            size > PARSE_CACHE_MAX_ENTRIES
+    }
+
+    /**
+     * Thread-safe bounded LRU wrapper around [parse] for finalized (non-streaming) chat bubbles,
+     * avoiding redundant regex/table parsing when messages recycle during LazyColumn scrolling.
+     */
+    fun parseCached(raw: String): List<MarkdownBlock> {
+        if (raw.length > PARSE_CACHE_MAX_CHARS) return parse(raw)
+        synchronized(parseCacheLock) {
+            parseCache[raw]?.let { return it }
+        }
+        val parsed = parse(raw)
+        synchronized(parseCacheLock) {
+            parseCache[raw] = parsed
+        }
+        return parsed
+    }
+
+    fun clearParseCache() {
+        synchronized(parseCacheLock) {
+            parseCache.clear()
+        }
+    }
 
     fun parse(raw: String): List<MarkdownBlock> {
         val attachments = mutableListOf<String>()
@@ -247,12 +276,6 @@ object GardenMarkdownParser {
             blocks.add(MarkdownBlock.AttachmentPill(name))
         }
         return blocks
-    }
-
-    private fun isTableRow(trimmed: String): Boolean {
-        if (!trimmed.contains('|')) return false
-        val cells = splitTableRow(trimmed)
-        return cells.size >= 2
     }
 
     private fun isTableSeparatorRow(trimmed: String): Boolean {
@@ -512,12 +535,12 @@ fun GardenMarkdownText(
     modifier: Modifier = Modifier
 ) {
     val garden = LocalGardenColors.current
-    val incrementalParser = remember { IncrementalMarkdownParser() }
+    val incrementalParser = if (isStreaming) remember { IncrementalMarkdownParser() } else null
     val blocks = remember(markdown, isStreaming) {
-        if (isStreaming) {
+        if (isStreaming && incrementalParser != null) {
             incrementalParser.update(markdown, isStreaming = true)
         } else {
-            incrementalParser.update(markdown, isStreaming = false)
+            GardenMarkdownParser.parseCached(markdown)
         }
     }
     val inlineCodeBg = if (isOnDarkBubble) garden.bamboo else garden.paperDeep

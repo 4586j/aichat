@@ -18,16 +18,21 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
@@ -70,6 +75,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
@@ -901,4 +907,135 @@ fun GardenTagPill(
             modifier = Modifier.padding(horizontal = 9.dp, vertical = 2.5.dp)
         )
     }
+}
+
+/** Shared pill selector chip used across settings, chat, workshop, and library screens. */
+@Composable
+fun GardenChoiceChip(
+    label: String,
+    selected: Boolean,
+    softStyle: Boolean = false,
+    onClick: () -> Unit
+) {
+    val garden = LocalGardenColors.current
+    val bg = when {
+        !selected -> garden.paper
+        softStyle -> garden.bambooSoft
+        else -> garden.bamboo
+    }
+    val fg = when {
+        !selected -> garden.ink
+        softStyle -> garden.bamboo
+        else -> garden.paperCard
+    }
+    Surface(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(999.dp),
+        color = bg,
+        border = BorderStroke(0.8.dp, if (selected) garden.bamboo else garden.lineSoft)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = fg,
+            fontWeight = if (selected && !softStyle) FontWeight.SemiBold else FontWeight.Normal,
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.5.dp)
+        )
+    }
+}
+
+/** Shared confirmation AlertDialog for destructive and state-changing actions. */
+@Composable
+fun GardenConfirmDialog(
+    title: String,
+    message: String,
+    confirmText: String = "确认删除",
+    dismissText: String = "取消",
+    destructive: Boolean = true,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = { Text(message) },
+        confirmButton = {
+            TextButton(onClick = onConfirm) {
+                Text(
+                    text = confirmText,
+                    color = if (destructive) MaterialTheme.colorScheme.error else LocalGardenColors.current.bamboo
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(dismissText) }
+        }
+    )
+}
+
+/** Shared password input field with optional "clear saved key on save" checkbox. */
+@Composable
+fun GardenSecretKeyField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    hasSavedKey: Boolean,
+    clearKey: Boolean,
+    onClearKeyChange: (Boolean) -> Unit,
+    labelWhenSaved: String,
+    labelWhenEmpty: String,
+    clearLabel: String,
+    shape: RoundedCornerShape = RoundedCornerShape(14.dp)
+) {
+    val garden = LocalGardenColors.current
+    OutlinedTextField(
+        value = value,
+        onValueChange = {
+            onValueChange(it)
+            if (it.isNotBlank()) onClearKeyChange(false)
+        },
+        label = { Text(if (hasSavedKey) labelWhenSaved else labelWhenEmpty) },
+        visualTransformation = PasswordVisualTransformation(),
+        singleLine = true,
+        shape = shape,
+        modifier = Modifier.fillMaxWidth()
+    )
+    if (hasSavedKey) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
+            Checkbox(
+                checked = clearKey,
+                onCheckedChange = {
+                    onClearKeyChange(it)
+                    if (it) onValueChange("")
+                }
+            )
+            Text(text = clearLabel, style = MaterialTheme.typography.bodySmall, color = garden.muted)
+        }
+    }
+}
+
+/** Shared rounded OutlinedTextField reducing multi-line form boilerplate. */
+@Composable
+fun GardenFormField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    placeholder: String? = null,
+    singleLine: Boolean = true,
+    minLines: Int = 1,
+    maxLines: Int = if (singleLine) 1 else 6,
+    modifier: Modifier = Modifier.fillMaxWidth()
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        placeholder = placeholder?.let { { Text(it) } },
+        singleLine = singleLine,
+        minLines = minLines,
+        maxLines = maxLines,
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier
+    )
 }

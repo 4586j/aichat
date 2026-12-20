@@ -1,7 +1,5 @@
 package com.qiyi.companion.ui.screens
 
-import android.content.Context
-import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -29,12 +27,10 @@ import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -53,7 +49,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -61,8 +56,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.qiyi.companion.data.db.AgentSkillEntity
 import com.qiyi.companion.data.db.McpCachedToolEntity
 import com.qiyi.companion.data.db.McpServerEntity
+import com.qiyi.companion.data.document.DocumentTextExtractor
 import com.qiyi.companion.data.extensions.SkillMarkdownCodec
+import com.qiyi.companion.data.media.AvatarImageHelper
 import com.qiyi.companion.ui.QiYiViewModel
+import com.qiyi.companion.ui.theme.GardenChoiceChip
+import com.qiyi.companion.ui.theme.GardenFormField
+import com.qiyi.companion.ui.theme.GardenSecretKeyField
 import com.qiyi.companion.ui.theme.GardenTagPill
 import com.qiyi.companion.ui.theme.GardenWindowButton
 import com.qiyi.companion.ui.theme.IosSquircleShape
@@ -71,7 +71,6 @@ import com.qiyi.companion.ui.theme.LocalGardenColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 
 @Composable
 fun ExtensionsSheet(
@@ -102,7 +101,8 @@ fun ExtensionsSheet(
         if (uri == null) return@rememberLauncherForActivityResult
         coroutineScope.launch(Dispatchers.IO) {
             val result = runCatching {
-                val (fileName, bytes) = readBoundedSkillBytes(context, uri)
+                val fileName = AvatarImageHelper.queryDisplayName(context, uri, fallback = "SKILL.md")
+                val bytes = DocumentTextExtractor.readBoundedBytes(context, uri, fileName, maxBytes = 4L * 1024 * 1024)
                 if (fileName.endsWith(".zip", ignoreCase = true)) {
                     SkillMarkdownCodec.parseSkillZip(bytes, fileName)
                 } else {
@@ -588,35 +588,10 @@ private fun SkillEditorDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("技能名称") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = slug,
-                    onValueChange = { slug = it },
-                    label = { Text("触发标识 (/slug，如 weekly-report)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = desc,
-                    onValueChange = { desc = it },
-                    label = { Text("一句话触发摘要（进入静态目录）") },
-                    maxLines = 2,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = inst,
-                    onValueChange = { inst = it },
-                    label = { Text("完整技能规范正文（Markdown）") },
-                    minLines = 5,
-                    maxLines = 10,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                GardenFormField(value = name, onValueChange = { name = it }, label = "技能名称")
+                GardenFormField(value = slug, onValueChange = { slug = it }, label = "触发标识 (/slug，如 weekly-report)")
+                GardenFormField(value = desc, onValueChange = { desc = it }, label = "一句话触发摘要（进入静态目录）", singleLine = false, maxLines = 2)
+                GardenFormField(value = inst, onValueChange = { inst = it }, label = "完整技能规范正文（Markdown）", singleLine = false, minLines = 5, maxLines = 10)
             }
         },
         confirmButton = {
@@ -668,112 +643,39 @@ private fun McpServerEditorDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("服务名称（如：高德地图 / 我的云端工具）") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = slug,
-                    onValueChange = { slug = it },
-                    label = { Text("英文短标识（如 amap / blog）") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = url,
-                    onValueChange = { url = it },
-                    label = { Text("服务 URL（https:// 或内网 http://）") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                GardenFormField(value = name, onValueChange = { name = it }, label = "服务名称（如：高德地图 / 我的云端工具）")
+                GardenFormField(value = slug, onValueChange = { slug = it }, label = "英文短标识（如 amap / blog）")
+                GardenFormField(value = url, onValueChange = { url = it }, label = "服务 URL（https:// 或内网 http://）")
 
                 Text("传输协议", style = MaterialTheme.typography.labelSmall, color = garden.muted)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf("auto" to "自动协商", "streamable_http" to "Streamable HTTP", "sse" to "Legacy SSE").forEach { (k, label) ->
-                        val sel = transport == k
-                        Surface(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .clickable { transport = k },
-                            shape = RoundedCornerShape(999.dp),
-                            color = if (sel) garden.bamboo else garden.paper,
-                            border = BorderStroke(0.7.dp, if (sel) garden.bamboo else garden.lineSoft)
-                        ) {
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (sel) garden.paperCard else garden.ink,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                            )
-                        }
+                        GardenChoiceChip(label = label, selected = transport == k, onClick = { transport = k })
                     }
                 }
 
                 Text("审批信任策略", style = MaterialTheme.typography.labelSmall, color = garden.muted)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf("auto_readonly" to "只读自动", "confirm_all" to "全确认", "trust_all" to "信任自建").forEach { (k, label) ->
-                        val sel = policy == k
-                        Surface(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .clickable { policy = k },
-                            shape = RoundedCornerShape(999.dp),
-                            color = if (sel) garden.bamboo else garden.paper,
-                            border = BorderStroke(0.7.dp, if (sel) garden.bamboo else garden.lineSoft)
-                        ) {
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (sel) garden.paperCard else garden.ink,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                            )
-                        }
+                        GardenChoiceChip(label = label, selected = policy == k, onClick = { policy = k })
                     }
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedTextField(
-                        value = headerName,
-                        onValueChange = { headerName = it },
-                        label = { Text("鉴权 Header") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1.2f)
-                    )
-                    OutlinedTextField(
-                        value = schemePrefix,
-                        onValueChange = { schemePrefix = it },
-                        label = { Text("前缀") },
-                        singleLine = true,
-                        modifier = Modifier.weight(0.8f)
-                    )
+                    GardenFormField(value = headerName, onValueChange = { headerName = it }, label = "鉴权 Header", modifier = Modifier.weight(1.2f))
+                    GardenFormField(value = schemePrefix, onValueChange = { schemePrefix = it }, label = "前缀", modifier = Modifier.weight(0.8f))
                 }
 
-                OutlinedTextField(
+                GardenSecretKeyField(
                     value = secretInput,
-                    onValueChange = {
-                        secretInput = it
-                        if (it.isNotBlank()) clearSecret = false
-                    },
-                    label = { Text(if (hasExistingSecret) "更换 Token/Key（留空保持不变）" else "Token / API Key（可选）") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    onValueChange = { secretInput = it },
+                    hasSavedKey = hasExistingSecret,
+                    clearKey = clearSecret,
+                    onClearKeyChange = { clearSecret = it },
+                    labelWhenSaved = "更换 Token/Key（留空保持不变）",
+                    labelWhenEmpty = "Token / API Key（可选）",
+                    clearLabel = "保存时清除已加密存储的密钥"
                 )
-                if (hasExistingSecret) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(
-                            checked = clearSecret,
-                            onCheckedChange = {
-                                clearSecret = it
-                                if (it) secretInput = ""
-                            }
-                        )
-                        Text("保存时清除已加密存储的密钥", style = MaterialTheme.typography.labelSmall, color = garden.muted)
-                    }
-                }
             }
         },
         confirmButton = {
@@ -792,25 +694,4 @@ private fun McpServerEditorDialog(
             TextButton(onClick = onDismiss) { Text("取消") }
         }
     )
-}
-
-private fun readBoundedSkillBytes(context: Context, uri: android.net.Uri): Pair<String, ByteArray> {
-    var name = "SKILL.md"
-    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-        if (cursor.moveToFirst()) {
-            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (idx >= 0) name = cursor.getString(idx) ?: name
-        }
-    }
-    val out = ByteArrayOutputStream()
-    context.contentResolver.openInputStream(uri)?.use { input ->
-        val buf = ByteArray(8192)
-        while (true) {
-            val n = input.read(buf)
-            if (n <= 0) break
-            require(out.size() + n <= 4 * 1024 * 1024) { "技能文件不能超过 4MB。" }
-            out.write(buf, 0, n)
-        }
-    } ?: throw IllegalStateException("无法读取所选技能文件。")
-    return name to out.toByteArray()
 }

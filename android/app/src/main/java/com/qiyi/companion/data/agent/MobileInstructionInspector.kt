@@ -138,8 +138,8 @@ object MobileInstructionInspector {
         return String(hexChars)
     }
 
-    private val UNTRUSTED_CLOSE_TAG_REGEX = Regex("""</untrusted_device_data\b[^>]*>""", RegexOption.IGNORE_CASE)
-    private val UNTRUSTED_OPEN_TAG_REGEX = Regex("""<untrusted_device_data\b""", RegexOption.IGNORE_CASE)
+    private val UNTRUSTED_CLOSE_TAG_REGEX = Regex("""<\s*/\s*untrusted_device_data\b(?:[^>]*>)?""", RegexOption.IGNORE_CASE)
+    private val UNTRUSTED_OPEN_TAG_REGEX = Regex("""<\s*untrusted_device_data\b""", RegexOption.IGNORE_CASE)
     private val AUTH_SCHEME_TOKEN_REGEX = Regex("""(?i)(authorization["'\s:=]+(?:bearer|basic|token)\s+)([^\s,}"']+)""")
     private val SENSITIVE_KV_REGEX = Regex("""(?i)(api[_-]?key|token|password|passwd|passphrase|private[_-]?key|secret|cookie|authorization)(["'\s:=]+)([^\s,}"']+)""")
     private val KNOWN_SECRET_PREFIX_REGEX = Regex("""(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,})""")

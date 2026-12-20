@@ -36,7 +36,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AddToHomeScreen
+import androidx.compose.material.icons.automirrored.filled.AddToHomeScreen
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
@@ -221,7 +221,7 @@ fun MiniAppRunnerDialog(
 
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             IconButton(onClick = { pinMiniAppShortcut() }) {
-                                Icon(Icons.Default.AddToHomeScreen, contentDescription = "固定到桌面", tint = garden.bamboo)
+                                Icon(Icons.AutoMirrored.Filled.AddToHomeScreen, contentDescription = "固定到桌面", tint = garden.bamboo)
                             }
                             IconButton(onClick = { showSourceDialog = true }) {
                                 Icon(Icons.Default.Code, contentDescription = "查看或修改源码", tint = garden.ink)
@@ -462,7 +462,7 @@ private class MiniAppJsBridge(
     private val onCloseRequested: () -> Unit,
     private val onErrorReported: (String) -> Unit = {}
 ) {
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = com.qiyi.companion.data.QiYiJson.Loose
 
     @JavascriptInterface
     fun reportError(message: String) {

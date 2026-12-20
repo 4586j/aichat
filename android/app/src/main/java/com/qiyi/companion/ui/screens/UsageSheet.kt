@@ -53,6 +53,7 @@ import com.qiyi.companion.data.usage.UsageAnalytics
 import com.qiyi.companion.data.usage.UsageMetricMode
 import com.qiyi.companion.data.usage.UsageTimeRange
 import com.qiyi.companion.ui.QiYiViewModel
+import com.qiyi.companion.ui.theme.GardenFormField
 import com.qiyi.companion.ui.theme.GardenTagPill
 import com.qiyi.companion.ui.theme.GardenWindowButton
 import com.qiyi.companion.ui.theme.LocalGardenColors
@@ -455,22 +456,8 @@ fun UsageSheet(viewModel: QiYiViewModel) {
                         style = MaterialTheme.typography.bodySmall,
                         color = garden.muted
                     )
-                    OutlinedTextField(
-                        value = inputText,
-                        onValueChange = { inputText = it },
-                        label = { Text("输入单价（$/1M Tokens）") },
-                        placeholder = { Text("例如 0.27") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = outputText,
-                        onValueChange = { outputText = it },
-                        label = { Text("输出单价（$/1M Tokens）") },
-                        placeholder = { Text("例如 1.10") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    GardenFormField(value = inputText, onValueChange = { inputText = it }, label = "输入单价（$/1M Tokens）", placeholder = "例如 0.27")
+                    GardenFormField(value = outputText, onValueChange = { outputText = it }, label = "输出单价（$/1M Tokens）", placeholder = "例如 1.10")
                 }
             },
             confirmButton = {

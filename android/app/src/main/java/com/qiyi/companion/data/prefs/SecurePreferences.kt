@@ -53,6 +53,8 @@ data class AppSettings(
     val musicEnabled: Boolean = true,
     val stickerEnabled: Boolean = true,
     val toolsEnabled: Boolean = true,
+    val chatMode: String = "chat", // "chat" | "agent"
+    val companionHelperEnabled: Boolean = true,
     val musicBaseUrl: String = "",
     val musicSource: String = "local", // "local" | "qq" | "netease"
     val hasMusicApiKey: Boolean = false,
@@ -89,7 +91,15 @@ data class AppSettings(
     val quietHoursEnabled: Boolean = true,
     val quietStartHour: Int = 23,
     val quietEndHour: Int = 8,
-    val dismissedFollowUpDate: String = ""
+    val dismissedFollowUpDate: String = "",
+    val ttsProvider: String = "siliconflow",
+    val ttsBaseUrl: String = "https://api.siliconflow.cn/v1/audio/speech",
+    val ttsModel: String = "FunAudioLLM/CosyVoice2-0.5B",
+    val ttsDefaultVoice: String = "",
+    val ttsSpeed: Float = 1.0f,
+    val ttsVoiceMode: String = "normal", // "normal" | "voice_only"
+    val ttsAutoPlay: Boolean = false,
+    val hasTtsApiKey: Boolean = false
 )
 
 /**
@@ -148,6 +158,8 @@ class SecurePreferences(context: Context) {
         musicEnabled = plainPrefs.getBoolean(KEY_MUSIC_ENABLED, true),
         stickerEnabled = plainPrefs.getBoolean(KEY_STICKER_ENABLED, true),
         toolsEnabled = plainPrefs.getBoolean(KEY_TOOLS_ENABLED, true),
+        chatMode = normalizeChatMode(plainPrefs.getString(KEY_CHAT_MODE, "chat")),
+        companionHelperEnabled = plainPrefs.getBoolean(KEY_COMPANION_HELPER_ENABLED, true),
         musicBaseUrl = plainPrefs.getString(KEY_MUSIC_BASE_URL, "") ?: "",
         musicSource = plainPrefs.getString(KEY_MUSIC_SOURCE, "local") ?: "local",
         hasMusicApiKey = getMusicApiKey().isNotBlank(),
@@ -184,7 +196,19 @@ class SecurePreferences(context: Context) {
         quietHoursEnabled = plainPrefs.getBoolean(KEY_QUIET_HOURS_ENABLED, true),
         quietStartHour = plainPrefs.getInt(KEY_QUIET_START_HOUR, 23).coerceIn(0, 23),
         quietEndHour = plainPrefs.getInt(KEY_QUIET_END_HOUR, 8).coerceIn(0, 23),
-        dismissedFollowUpDate = plainPrefs.getString(KEY_DISMISSED_FOLLOWUP_DATE, "") ?: ""
+        dismissedFollowUpDate = plainPrefs.getString(KEY_DISMISSED_FOLLOWUP_DATE, "") ?: "",
+        ttsProvider = plainPrefs.getString(KEY_TTS_PROVIDER, "siliconflow") ?: "siliconflow",
+        ttsBaseUrl = plainPrefs.getString(KEY_TTS_BASE_URL, "https://api.siliconflow.cn/v1/audio/speech")
+            ?: "https://api.siliconflow.cn/v1/audio/speech",
+        ttsModel = plainPrefs.getString(KEY_TTS_MODEL, "FunAudioLLM/CosyVoice2-0.5B")
+            ?: "FunAudioLLM/CosyVoice2-0.5B",
+        ttsDefaultVoice = plainPrefs.getString(KEY_TTS_DEFAULT_VOICE, "") ?: "",
+        ttsSpeed = plainPrefs.getFloat(KEY_TTS_SPEED, 1.0f).coerceIn(0.5f, 2.0f),
+        ttsVoiceMode = plainPrefs.getString(KEY_TTS_VOICE_MODE, "normal").let {
+            if (it == "voice_only") "voice_only" else "normal"
+        },
+        ttsAutoPlay = plainPrefs.getBoolean(KEY_TTS_AUTO_PLAY, false),
+        hasTtsApiKey = getTtsApiKey().isNotBlank()
     )
 
     fun setUserNickname(nickname: String) {
@@ -245,6 +269,65 @@ class SecurePreferences(context: Context) {
     }
 
     fun getSttApiKey(): String = secretPrefs.getString(KEY_STT_API_KEY, "") ?: ""
+
+    fun getTtsApiKey(): String = secretPrefs.getString(KEY_TTS_API_KEY, "") ?: ""
+
+    fun setTtsVoiceMode(mode: String) {
+        val clean = if (mode == "voice_only") "voice_only" else "normal"
+        plainPrefs.edit().putString(KEY_TTS_VOICE_MODE, clean).apply()
+        _settings.update { it.copy(ttsVoiceMode = clean) }
+    }
+
+    fun saveTtsSettings(
+        provider: String,
+        baseUrl: String,
+        model: String,
+        defaultVoice: String,
+        speed: Float,
+        voiceMode: String,
+        autoPlay: Boolean,
+        newApiKey: String?,
+        clearApiKey: Boolean
+    ) {
+        val cleanProvider = provider.trim().lowercase().let {
+            if (it in setOf("siliconflow", "minimax", "fish", "openai")) it else "siliconflow"
+        }
+        val cleanUrl = baseUrl.trim().take(500)
+        val cleanModel = model.trim().take(160)
+        val cleanVoice = defaultVoice.trim().take(240)
+        val safeSpeed = speed.coerceIn(0.5f, 2.0f)
+        val cleanMode = if (voiceMode == "voice_only") "voice_only" else "normal"
+        plainPrefs.edit()
+            .putString(KEY_TTS_PROVIDER, cleanProvider)
+            .putString(KEY_TTS_BASE_URL, cleanUrl)
+            .putString(KEY_TTS_MODEL, cleanModel)
+            .putString(KEY_TTS_DEFAULT_VOICE, cleanVoice)
+            .putFloat(KEY_TTS_SPEED, safeSpeed)
+            .putString(KEY_TTS_VOICE_MODE, cleanMode)
+            .putBoolean(KEY_TTS_AUTO_PLAY, autoPlay)
+            .apply()
+        if (clearApiKey) {
+            secretPrefs.edit().remove(KEY_TTS_API_KEY).apply()
+        } else if (!newApiKey.isNullOrBlank()) {
+            secretPrefs.edit().putString(KEY_TTS_API_KEY, newApiKey.trim().take(2000)).apply()
+        }
+        _settings.update {
+            it.copy(
+                ttsProvider = cleanProvider,
+                ttsBaseUrl = cleanUrl,
+                ttsModel = cleanModel,
+                ttsDefaultVoice = cleanVoice,
+                ttsSpeed = safeSpeed,
+                ttsVoiceMode = cleanMode,
+                ttsAutoPlay = autoPlay,
+                hasTtsApiKey = when {
+                    clearApiKey -> false
+                    !newApiKey.isNullOrBlank() -> true
+                    else -> it.hasTtsApiKey
+                }
+            )
+        }
+    }
 
     fun saveSttSettings(
         baseUrl: String,
@@ -572,6 +655,17 @@ class SecurePreferences(context: Context) {
         }
     }
 
+    fun setChatMode(mode: String) {
+        val clean = normalizeChatMode(mode)
+        plainPrefs.edit().putString(KEY_CHAT_MODE, clean).apply()
+        _settings.update { it.copy(chatMode = clean) }
+    }
+
+    fun setCompanionHelperEnabled(enabled: Boolean) {
+        plainPrefs.edit().putBoolean(KEY_COMPANION_HELPER_ENABLED, enabled).apply()
+        _settings.update { it.copy(companionHelperEnabled = enabled) }
+    }
+
     fun setThemeMode(mode: GardenThemeMode) {
         plainPrefs.edit().putString(KEY_THEME, mode.key).apply()
         _settings.update { it.copy(themeMode = mode) }
@@ -892,8 +986,21 @@ class SecurePreferences(context: Context) {
         private const val KEY_QUIET_START_HOUR = "quiet_start_hour"
         private const val KEY_QUIET_END_HOUR = "quiet_end_hour"
         private const val KEY_DISMISSED_FOLLOWUP_DATE = "dismissed_followup_date"
+        private const val KEY_TTS_PROVIDER = "tts_provider"
+        private const val KEY_TTS_BASE_URL = "tts_base_url"
+        private const val KEY_TTS_MODEL = "tts_model"
+        private const val KEY_TTS_DEFAULT_VOICE = "tts_default_voice"
+        private const val KEY_TTS_SPEED = "tts_speed"
+        private const val KEY_TTS_VOICE_MODE = "tts_voice_mode"
+        private const val KEY_TTS_AUTO_PLAY = "tts_auto_play"
+        private const val KEY_TTS_API_KEY = "tts_api_key"
+        private const val KEY_CHAT_MODE = "chat_mode"
+        private const val KEY_COMPANION_HELPER_ENABLED = "companion_helper_enabled"
+
+        fun normalizeChatMode(raw: String?): String =
+            if (raw?.trim()?.lowercase() == "agent") "agent" else "chat"
         const val DEFAULT_PROFILE_ID = "default"
-        private val profileJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        private val profileJson = com.qiyi.companion.data.QiYiJson.WithDefaults
 
         val DEFAULT_PROMPT_SNIPPETS = listOf(
             PromptSnippet("snip_summary", "提炼3条要点", "请用 3 条简洁要点总结上面的核心结论与下一步行动："),

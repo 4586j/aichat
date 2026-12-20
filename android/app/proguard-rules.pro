@@ -31,3 +31,25 @@
 
 # Security Crypto / Tink
 -keepclassmembers class * extends com.google.crypto.tink.shaded.protobuf.GeneratedMessageLite { *; }
+-dontwarn com.google.crypto.tink.**
+
+# JSch SSH reflection-loaded algorithms, ciphers, KEX, and key types
+-keep class com.jcraft.jsch.** { *; }
+-dontwarn com.jcraft.jsch.**
+-dontwarn org.bouncycastle.**
+-dontwarn com.sun.jna.**
+
+# Kotlin Metadata & Serialization reflection safety
+-keepattributes Signature, Exceptions, InnerClasses, EnclosingMethod
+-keep class kotlinx.serialization.json.JsonObject
+-keep class kotlinx.serialization.json.JsonArray
+-keep class kotlinx.serialization.json.JsonPrimitive
+-keep class kotlinx.serialization.json.JsonElement
+-keep class kotlinx.serialization.json.JsonNull
+-dontwarn kotlinx.serialization.**
+
+# Strip verbose debug logs in Release builds
+-assumenosideeffects class android.util.Log {
+    public static int d(...);
+    public static int v(...);
+}

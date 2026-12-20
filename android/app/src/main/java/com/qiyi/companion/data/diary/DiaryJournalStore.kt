@@ -6,7 +6,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.json.Json
+import com.qiyi.companion.data.QiYiJson
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -43,20 +43,38 @@ data class HeatmapDayCell(
  * Zero Room migrations required: stores up to 365 daily entries in SharedPreferences JSON.
  */
 class DiaryJournalStore(context: Context) {
-    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val json = Json {
-        ignoreUnknownKeys = true
-        encodeDefaults = true
-    }
+    private val appContext = context.applicationContext ?: context
+    private val prefs by lazy { appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
+    private val json = QiYiJson.WithDefaults
+    private val loadLock = Any()
+    @Volatile
+    private var loaded = false
 
-    private val _entries = MutableStateFlow(readInternal())
+    private val _entries = MutableStateFlow<List<DiaryEntry>>(emptyList())
     val entries: StateFlow<List<DiaryEntry>> = _entries.asStateFlow()
 
-    fun listEntries(): List<DiaryEntry> = _entries.value
+    fun ensureLoaded() {
+        if (loaded) return
+        synchronized(loadLock) {
+            if (!loaded) {
+                _entries.value = readInternal()
+                loaded = true
+            }
+        }
+    }
 
-    fun getByDate(dateKey: String): DiaryEntry? = _entries.value.firstOrNull { it.dateKey == dateKey }
+    fun listEntries(): List<DiaryEntry> {
+        ensureLoaded()
+        return _entries.value
+    }
+
+    fun getByDate(dateKey: String): DiaryEntry? {
+        ensureLoaded()
+        return _entries.value.firstOrNull { it.dateKey == dateKey }
+    }
 
     fun upsert(entry: DiaryEntry): DiaryEntry {
+        ensureLoaded()
         val now = System.currentTimeMillis()
         val existing = getByDate(entry.dateKey)
         val merged = entry.copy(
@@ -75,12 +93,14 @@ class DiaryJournalStore(context: Context) {
     }
 
     fun delete(dateKey: String) {
+        ensureLoaded()
         val updated = _entries.value.filterNot { it.dateKey == dateKey }
         writeInternal(updated)
     }
 
     fun mergeEntries(imported: List<DiaryEntry>): Int {
         if (imported.isEmpty()) return 0
+        ensureLoaded()
         val byDate = LinkedHashMap<String, DiaryEntry>()
         _entries.value.forEach { byDate[it.dateKey] = it }
         var applied = 0
@@ -207,7 +227,7 @@ class DiaryJournalStore(context: Context) {
             if (start >= 0 && end > start) {
                 val jsonSlice = trimmed.substring(start, end + 1)
                 val obj = runCatching {
-                    Json { ignoreUnknownKeys = true }.parseToJsonElement(jsonSlice) as? JsonObject
+                    QiYiJson.Loose.parseToJsonElement(jsonSlice) as? JsonObject
                 }.getOrNull()
                 if (obj != null) {
                     val title = obj["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()

@@ -68,6 +68,7 @@ import com.qiyi.companion.data.agent.a11y.QiYiAccessibilityService
 import com.qiyi.companion.data.agent.overlay.QiYiFloatingOrbService
 import com.qiyi.companion.data.backup.BackupArchiveEngine
 import com.qiyi.companion.data.backup.BackupImportFormat
+import com.qiyi.companion.data.media.TtsProviderPreset
 import com.qiyi.companion.data.backup.BackupInspection
 import com.qiyi.companion.data.media.AvatarImageHelper
 import java.io.File
@@ -77,7 +78,10 @@ import java.util.Locale
 import java.util.UUID
 import com.qiyi.companion.data.prefs.GardenThemeMode
 import com.qiyi.companion.ui.QiYiViewModel
+import com.qiyi.companion.ui.theme.GardenChoiceChip
+import com.qiyi.companion.ui.theme.GardenFormField
 import com.qiyi.companion.ui.theme.GardenSealAvatar
+import com.qiyi.companion.ui.theme.GardenSecretKeyField
 import com.qiyi.companion.ui.theme.GardenTagPill
 import com.qiyi.companion.ui.theme.GardenWindowButton
 import com.qiyi.companion.ui.theme.IosSquircleShape
@@ -493,23 +497,11 @@ fun SettingsScreen(
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf("compact" to "紧凑", "standard" to "标准", "large" to "舒展大字").forEach { (key, label) ->
-                                val active = settings.fontScalePreset == key
-                                Surface(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(999.dp))
-                                        .clickable { viewModel.setFontScalePreset(key) },
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = if (active) garden.bamboo else garden.paper,
-                                    border = BorderStroke(0.8.dp, if (active) garden.bamboo else garden.lineSoft)
-                                ) {
-                                    Text(
-                                        text = label,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (active) garden.paperCard else garden.ink,
-                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                    )
-                                }
+                                GardenChoiceChip(
+                                    label = label,
+                                    selected = settings.fontScalePreset == key,
+                                    onClick = { viewModel.setFontScalePreset(key) }
+                                )
                             }
                         }
                     }
@@ -536,23 +528,11 @@ fun SettingsScreen(
                                 "winter" to "冬 · 飞雪",
                                 "off" to "关闭"
                             ).forEach { (key, label) ->
-                                val active = settings.composerSeasonMode == key
-                                Surface(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(999.dp))
-                                        .clickable { viewModel.setComposerSeasonMode(key) },
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = if (active) garden.bamboo else garden.paper,
-                                    border = BorderStroke(0.8.dp, if (active) garden.bamboo else garden.lineSoft)
-                                ) {
-                                    Text(
-                                        text = label,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (active) garden.paperCard else garden.ink,
-                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                    )
-                                }
+                                GardenChoiceChip(
+                                    label = label,
+                                    selected = settings.composerSeasonMode == key,
+                                    onClick = { viewModel.setComposerSeasonMode(key) }
+                                )
                             }
                         }
                     }
@@ -915,37 +895,17 @@ fun SettingsScreen(
                         }
                         Spacer(Modifier.height(8.dp))
                     }
-                    OutlinedTextField(
+                    GardenSecretKeyField(
                         value = apiKeyInput,
-                        onValueChange = {
-                            apiKeyInput = it
-                            if (it.isNotBlank()) clearApiKey = false
-                        },
-                        label = { Text(if (settings.hasApiKey) "更换 API Key（留空保持不变）" else "API Key") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
-                        shape = fieldShape,
-                        modifier = Modifier.fillMaxWidth()
+                        onValueChange = { apiKeyInput = it },
+                        hasSavedKey = settings.hasApiKey,
+                        clearKey = clearApiKey,
+                        onClearKeyChange = { clearApiKey = it },
+                        labelWhenSaved = "更换 API Key（留空保持不变）",
+                        labelWhenEmpty = "API Key",
+                        clearLabel = "保存时清除已存储的 API Key",
+                        shape = fieldShape
                     )
-                    if (settings.hasApiKey) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(top = 4.dp)
-                        ) {
-                            Checkbox(
-                                checked = clearApiKey,
-                                onCheckedChange = {
-                                    clearApiKey = it
-                                    if (it) apiKeyInput = ""
-                                }
-                            )
-                            Text(
-                                text = "保存时清除已存储的 API Key",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = garden.muted
-                            )
-                        }
-                    }
                     Spacer(Modifier.height(12.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1005,24 +965,15 @@ fun SettingsScreen(
                             Triple("OpenAI Whisper", "", "whisper-1"),
                             Triple("Groq Whisper", "https://api.groq.com/openai/v1", "whisper-large-v3-turbo")
                         ).forEach { (label, presetUrl, presetModel) ->
-                            Surface(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .clickable {
-                                        sttBaseUrlInput = presetUrl
-                                        sttModelInput = presetModel
-                                    },
-                                shape = RoundedCornerShape(999.dp),
-                                color = if (sttModelInput == presetModel) garden.bambooSoft else garden.paper,
-                                border = BorderStroke(0.8.dp, if (sttModelInput == presetModel) garden.bamboo else garden.lineSoft)
-                            ) {
-                                Text(
-                                    text = label,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (sttModelInput == presetModel) garden.bamboo else garden.ink,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                )
-                            }
+                            GardenChoiceChip(
+                                label = label,
+                                selected = sttModelInput == presetModel,
+                                softStyle = true,
+                                onClick = {
+                                    sttBaseUrlInput = presetUrl
+                                    sttModelInput = presetModel
+                                }
+                            )
                         }
                     }
                     Spacer(Modifier.height(8.dp))
@@ -1046,27 +997,17 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
                     Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(
+                    GardenSecretKeyField(
                         value = sttKeyInput,
-                        onValueChange = {
-                            sttKeyInput = it
-                            if (it.isNotBlank()) clearSttKey = false
-                        },
-                        label = { Text(if (settings.hasSttApiKey) "更换独立 STT API Key（留空保持不变）" else "独立 STT API Key（可选，留空复用主 Key）") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
-                        shape = sttFieldShape,
-                        modifier = Modifier.fillMaxWidth()
+                        onValueChange = { sttKeyInput = it },
+                        hasSavedKey = settings.hasSttApiKey,
+                        clearKey = clearSttKey,
+                        onClearKeyChange = { clearSttKey = it },
+                        labelWhenSaved = "更换独立 STT API Key（留空保持不变）",
+                        labelWhenEmpty = "独立 STT API Key（可选，留空复用主 Key）",
+                        clearLabel = "保存时清除独立 STT API Key（改回复用主 Key）",
+                        shape = sttFieldShape
                     )
-                    if (settings.hasSttApiKey) {
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
-                            Checkbox(checked = clearSttKey, onCheckedChange = {
-                                clearSttKey = it
-                                if (it) sttKeyInput = ""
-                            })
-                            Text("保存时清除独立 STT API Key（改回复用主 Key）", style = MaterialTheme.typography.bodySmall, color = garden.muted)
-                        }
-                    }
                     Spacer(Modifier.height(10.dp))
                     GardenWindowButton(
                         text = "保存语音转文字设置",
@@ -1083,6 +1024,193 @@ fun SettingsScreen(
                         },
                         modifier = Modifier.fillMaxWidth()
                     )
+                }
+
+                // Section 01.6: Cloud Voice-Cloning TTS (SiliconFlow / MiniMax / Fish Audio / OpenAI) + Dual Voice Modes
+                SettingsCard(
+                    badge = "声音复刻",
+                    title = "云端声音复刻与语音播报 (TTS)",
+                    subtitle = "预设支持硅基流动 CosyVoice2 / MiniMax 海螺 / Fish Audio / OpenAI 兼容 · 支持普通模式与微信绿色纯语音条模式"
+                ) {
+                    var ttsProvider by remember(settings.ttsProvider) { mutableStateOf(settings.ttsProvider) }
+                    var ttsBaseUrl by remember(settings.ttsBaseUrl) { mutableStateOf(settings.ttsBaseUrl) }
+                    var ttsModel by remember(settings.ttsModel) { mutableStateOf(settings.ttsModel) }
+                    var ttsDefaultVoice by remember(settings.ttsDefaultVoice) { mutableStateOf(settings.ttsDefaultVoice) }
+                    var ttsSpeedText by remember(settings.ttsSpeed) { mutableStateOf(String.format(java.util.Locale.US, "%.2f", settings.ttsSpeed)) }
+                    var ttsVoiceMode by remember(settings.ttsVoiceMode) { mutableStateOf(settings.ttsVoiceMode) }
+                    var ttsAutoPlay by remember(settings.ttsAutoPlay) { mutableStateOf(settings.ttsAutoPlay) }
+                    var ttsKeyInput by remember { mutableStateOf("") }
+                    var clearTtsKey by remember { mutableStateOf(false) }
+                    val ttsFieldShape = RoundedCornerShape(14.dp)
+                    val activePreset = TtsProviderPreset.fromKey(ttsProvider)
+
+                    Text("选择云端语音服务商预设", style = MaterialTheme.typography.labelSmall, color = garden.muted)
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        TtsProviderPreset.entries.forEach { preset ->
+                            GardenChoiceChip(
+                                label = preset.label,
+                                selected = ttsProvider == preset.key,
+                                softStyle = true,
+                                onClick = {
+                                    ttsProvider = preset.key
+                                    ttsBaseUrl = preset.defaultBaseUrl
+                                    ttsModel = preset.defaultModel
+                                }
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+                    Text("对话语音展示模式（也可在聊天顶栏一键切换）", style = MaterialTheme.typography.labelSmall, color = garden.muted)
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf(
+                            "normal" to "普通模式（文字 + 🔊点播）",
+                            "voice_only" to "纯语音（微信绿色语音条）"
+                        ).forEach { (modeKey, modeLabel) ->
+                            val selected = ttsVoiceMode == modeKey
+                            Surface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { ttsVoiceMode = modeKey },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (selected) garden.bambooSoft else garden.paper,
+                                border = BorderStroke(0.9.dp, if (selected) garden.bamboo else garden.lineSoft)
+                            ) {
+                                Text(
+                                    text = modeLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) garden.bamboo else garden.ink,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = ttsBaseUrl,
+                        onValueChange = { ttsBaseUrl = it },
+                        label = { Text("TTS 接口地址 (Base URL)") },
+                        placeholder = { Text(activePreset.defaultBaseUrl) },
+                        singleLine = true,
+                        shape = ttsFieldShape,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = ttsModel,
+                            onValueChange = { ttsModel = it },
+                            label = { Text("语音模型") },
+                            placeholder = { Text(activePreset.defaultModel) },
+                            singleLine = true,
+                            shape = ttsFieldShape,
+                            modifier = Modifier.weight(1.6f)
+                        )
+                        OutlinedTextField(
+                            value = ttsSpeedText,
+                            onValueChange = { ttsSpeedText = it },
+                            label = { Text("语速") },
+                            placeholder = { Text("1.0") },
+                            singleLine = true,
+                            shape = ttsFieldShape,
+                            modifier = Modifier.weight(0.8f)
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = ttsDefaultVoice,
+                        onValueChange = { ttsDefaultVoice = it },
+                        label = { Text("全局默认音色 ID（角色单独填了专属音色时优先用角色的）") },
+                        placeholder = { Text(activePreset.voiceIdHint) },
+                        singleLine = true,
+                        shape = ttsFieldShape,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    GardenSecretKeyField(
+                        value = ttsKeyInput,
+                        onValueChange = { ttsKeyInput = it },
+                        hasSavedKey = settings.hasTtsApiKey,
+                        clearKey = clearTtsKey,
+                        onClearKeyChange = { clearTtsKey = it },
+                        labelWhenSaved = "更换 TTS API Key（已加密保存，留空保持）",
+                        labelWhenEmpty = "TTS API Key（仅存于 Android Keystore）",
+                        clearLabel = "保存时清除已保存的 TTS API Key",
+                        shape = ttsFieldShape
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    SettingsToggleRow(
+                        title = "收到新回复自动发声",
+                        subtitle = "开启后对方每发完一条新消息都会自动播放复刻声音",
+                        checked = ttsAutoPlay,
+                        onCheckedChange = { ttsAutoPlay = it }
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        GardenWindowButton(
+                            text = "保存语音配置",
+                            primary = true,
+                            onClick = {
+                                val parsedSpeed = ttsSpeedText.trim().toFloatOrNull()?.coerceIn(0.5f, 2.0f) ?: 1.0f
+                                viewModel.saveTtsSettings(
+                                    provider = ttsProvider,
+                                    baseUrl = ttsBaseUrl,
+                                    model = ttsModel,
+                                    defaultVoice = ttsDefaultVoice,
+                                    speed = parsedSpeed,
+                                    voiceMode = ttsVoiceMode,
+                                    autoPlay = ttsAutoPlay,
+                                    newApiKey = ttsKeyInput.ifBlank { null },
+                                    clearApiKey = clearTtsKey
+                                )
+                                ttsKeyInput = ""
+                                clearTtsKey = false
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        GardenWindowButton(
+                            text = "保存并试听",
+                            primary = false,
+                            onClick = {
+                                val parsedSpeed = ttsSpeedText.trim().toFloatOrNull()?.coerceIn(0.5f, 2.0f) ?: 1.0f
+                                viewModel.saveTtsSettings(
+                                    provider = ttsProvider,
+                                    baseUrl = ttsBaseUrl,
+                                    model = ttsModel,
+                                    defaultVoice = ttsDefaultVoice,
+                                    speed = parsedSpeed,
+                                    voiceMode = ttsVoiceMode,
+                                    autoPlay = ttsAutoPlay,
+                                    newApiKey = ttsKeyInput.ifBlank { null },
+                                    clearApiKey = clearTtsKey,
+                                    silent = true
+                                )
+                                ttsKeyInput = ""
+                                clearTtsKey = false
+                                viewModel.testCloudTts()
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
 
                 // Section 02: Optional Compatible Music Service
@@ -1105,49 +1233,21 @@ fun SettingsScreen(
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf("local" to "仅本地", "netease" to "网易源", "qq" to "QQ源").forEach { (key, label) ->
-                            val selected = musicSource == key
-                            Surface(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .clickable { musicSource = key },
-                                shape = RoundedCornerShape(999.dp),
-                                color = if (selected) garden.bamboo else garden.paper,
-                                border = BorderStroke(0.8.dp, if (selected) garden.bamboo else garden.lineSoft)
-                            ) {
-                                Text(
-                                    text = label,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (selected) garden.paperCard else garden.ink,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                                )
-                            }
+                            GardenChoiceChip(label = label, selected = musicSource == key, onClick = { musicSource = key })
                         }
                     }
                     Spacer(Modifier.height(10.dp))
-                    OutlinedTextField(
+                    GardenSecretKeyField(
                         value = musicKeyInput,
-                        onValueChange = {
-                            musicKeyInput = it
-                            if (it.isNotBlank()) clearMusicKey = false
-                        },
-                        label = { Text(if (settings.hasMusicApiKey) "更换音乐服务 Key（留空保持不变）" else "音乐服务 API Key（可选）") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
-                        shape = fieldShape,
-                        modifier = Modifier.fillMaxWidth()
+                        onValueChange = { musicKeyInput = it },
+                        hasSavedKey = settings.hasMusicApiKey,
+                        clearKey = clearMusicKey,
+                        onClearKeyChange = { clearMusicKey = it },
+                        labelWhenSaved = "更换音乐服务 Key（留空保持不变）",
+                        labelWhenEmpty = "音乐服务 API Key（可选）",
+                        clearLabel = "保存时清除音乐服务 Key",
+                        shape = fieldShape
                     )
-                    if (settings.hasMusicApiKey) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(
-                                checked = clearMusicKey,
-                                onCheckedChange = {
-                                    clearMusicKey = it
-                                    if (it) musicKeyInput = ""
-                                }
-                            )
-                            Text("保存时清除音乐服务 Key", style = MaterialTheme.typography.bodySmall, color = garden.muted)
-                        }
-                    }
                     Spacer(Modifier.height(10.dp))
                     GardenWindowButton(
                         text = "保存音乐服务配置",
@@ -1202,22 +1302,11 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         listOf(0 to "0 (直答)", 8 to "8 轮", 15 to "15 轮", 25 to "25 轮", 50 to "50 轮").forEach { (rounds, label) ->
-                            val selected = settings.maxAgentRounds == rounds
-                            Surface(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .clickable { viewModel.setAgentTuningSettings(maxAgentRounds = rounds) },
-                                shape = RoundedCornerShape(999.dp),
-                                color = if (selected) garden.bamboo else garden.paper,
-                                border = BorderStroke(0.8.dp, if (selected) garden.bamboo else garden.lineSoft)
-                            ) {
-                                Text(
-                                    text = label,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (selected) garden.paperCard else garden.ink,
-                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
-                                )
-                            }
+                            GardenChoiceChip(
+                                label = label,
+                                selected = settings.maxAgentRounds == rounds,
+                                onClick = { viewModel.setAgentTuningSettings(maxAgentRounds = rounds) }
+                            )
                         }
                     }
                     Spacer(Modifier.height(8.dp))
@@ -1332,24 +1421,11 @@ fun SettingsScreen(
                             "searxng" to "SearXNG",
                             "disabled" to "关闭"
                         ).forEach { (key, label) ->
-                            val selected = settings.webSearchProvider == key
-                            Surface(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .clickable {
-                                        viewModel.saveWebSearchSettings(key, searchEndpointInput, null, false)
-                                    },
-                                shape = RoundedCornerShape(999.dp),
-                                color = if (selected) garden.bamboo else garden.paper,
-                                border = BorderStroke(0.8.dp, if (selected) garden.bamboo else garden.lineSoft)
-                            ) {
-                                Text(
-                                    text = label,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (selected) garden.paperCard else garden.ink,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                )
-                            }
+                            GardenChoiceChip(
+                                label = label,
+                                selected = settings.webSearchProvider == key,
+                                onClick = { viewModel.saveWebSearchSettings(key, searchEndpointInput, null, false) }
+                            )
                         }
                     }
                     if (settings.webSearchProvider == "searxng") {
@@ -1427,22 +1503,11 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         SettingsWindowPresets.forEach { (limitVal, label) ->
-                            val selected = settings.contextWindowOverride == limitVal
-                            Surface(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .clickable { viewModel.setContextWindowOverride(limitVal) },
-                                shape = RoundedCornerShape(999.dp),
-                                color = if (selected) garden.bamboo else garden.paper,
-                                border = BorderStroke(0.8.dp, if (selected) garden.bamboo else garden.lineSoft)
-                            ) {
-                                Text(
-                                    text = label,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (selected) garden.paperCard else garden.ink,
-                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
-                                )
-                            }
+                            GardenChoiceChip(
+                                label = label,
+                                selected = settings.contextWindowOverride == limitVal,
+                                onClick = { viewModel.setContextWindowOverride(limitVal) }
+                            )
                         }
                     }
                 }
@@ -1478,22 +1543,11 @@ fun SettingsScreen(
                             "standard" to "标准模式（推荐）",
                             "strict" to "严格模式（全确认）"
                         ).forEach { (modeKey, label) ->
-                            val selected = settings.deviceSecurityMode == modeKey
-                            Surface(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .clickable { viewModel.setDeviceAgentSettings(securityMode = modeKey) },
-                                shape = RoundedCornerShape(999.dp),
-                                color = if (selected) garden.bamboo else garden.paper,
-                                border = BorderStroke(0.8.dp, if (selected) garden.bamboo else garden.lineSoft)
-                            ) {
-                                Text(
-                                    text = label,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (selected) garden.paperCard else garden.ink,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                                )
-                            }
+                            GardenChoiceChip(
+                                label = label,
+                                selected = settings.deviceSecurityMode == modeKey,
+                                onClick = { viewModel.setDeviceAgentSettings(securityMode = modeKey) }
+                            )
                         }
                     }
 

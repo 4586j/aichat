@@ -6,7 +6,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.json.Json
+import com.qiyi.companion.data.QiYiJson
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -34,19 +34,34 @@ data class FlashcardItem(
  * Zero Room migrations: persisted in SharedPreferences JSON.
  */
 class FlashcardStore(context: Context) {
-    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val json = Json {
-        ignoreUnknownKeys = true
-        encodeDefaults = true
-    }
+    private val appContext = context.applicationContext ?: context
+    private val prefs by lazy { appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
+    private val json = QiYiJson.WithDefaults
+    private val loadLock = Any()
+    @Volatile
+    private var loaded = false
 
-    private val _cards = MutableStateFlow(readInternal())
+    private val _cards = MutableStateFlow<List<FlashcardItem>>(emptyList())
     val cards: StateFlow<List<FlashcardItem>> = _cards.asStateFlow()
 
-    fun listAll(): List<FlashcardItem> = _cards.value
+    fun ensureLoaded() {
+        if (loaded) return
+        synchronized(loadLock) {
+            if (!loaded) {
+                _cards.value = readInternal()
+                loaded = true
+            }
+        }
+    }
+
+    fun listAll(): List<FlashcardItem> {
+        ensureLoaded()
+        return _cards.value
+    }
 
     fun addCards(newCards: List<FlashcardItem>): Int {
         if (newCards.isEmpty()) return 0
+        ensureLoaded()
         val existingFronts = _cards.value.map { it.front.trim().lowercase() }.toMutableSet()
         val toAdd = mutableListOf<FlashcardItem>()
         for (c in newCards) {
@@ -64,6 +79,7 @@ class FlashcardStore(context: Context) {
     }
 
     fun recordReview(cardId: String, quality: Int, nowMs: Long = System.currentTimeMillis()): FlashcardItem? {
+        ensureLoaded()
         var updatedCard: FlashcardItem? = null
         val next = _cards.value.map { card ->
             if (card.id == cardId) {
@@ -77,6 +93,7 @@ class FlashcardStore(context: Context) {
     }
 
     fun deleteCard(cardId: String) {
+        ensureLoaded()
         writeInternal(_cards.value.filterNot { it.id == cardId })
     }
 
@@ -146,7 +163,7 @@ class FlashcardStore(context: Context) {
             val end = trimmed.lastIndexOf(']')
             if (start < 0 || end <= start) return emptyList()
             val arr = runCatching {
-                Json { ignoreUnknownKeys = true }.parseToJsonElement(trimmed.substring(start, end + 1)) as? JsonArray
+                QiYiJson.Loose.parseToJsonElement(trimmed.substring(start, end + 1)) as? JsonArray
             }.getOrNull() ?: return emptyList()
 
             val out = mutableListOf<FlashcardItem>()

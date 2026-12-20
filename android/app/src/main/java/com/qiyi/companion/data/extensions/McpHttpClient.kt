@@ -27,6 +27,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
+import com.qiyi.companion.data.network.QiYiHttp
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -58,7 +59,7 @@ data class McpSyncResult(
  * - `auto` mode: attempts Streamable HTTP and transparently falls back to Legacy SSE on 404/405/406
  */
 class McpHttpClient(
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+    private val httpClient: OkHttpClient = QiYiHttp.newBuilder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(35, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
@@ -66,7 +67,7 @@ class McpHttpClient(
         .followSslRedirects(false)
         .build()
 ) {
-    private val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
+    private val json = com.qiyi.companion.data.QiYiJson.NoNulls
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val nextRequestId = AtomicInteger(1)
 

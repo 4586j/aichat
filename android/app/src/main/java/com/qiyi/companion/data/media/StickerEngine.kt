@@ -1,30 +1,49 @@
 package com.qiyi.companion.data.media
 
+import android.graphics.ImageDecoder
+import android.graphics.drawable.Animatable
+import android.graphics.drawable.Drawable
+import android.os.Build
+import android.widget.ImageView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
+import com.qiyi.companion.ui.chat.ChatBitmapCache
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.qiyi.companion.data.vault.VaultSticker
 import com.qiyi.companion.ui.theme.LocalGardenColors
+import java.nio.ByteBuffer
 
 data class BuiltinSticker(
     val id: String,
@@ -181,6 +200,103 @@ fun StickerCard(
                 fontSize = 12.sp,
                 color = garden.ink
             )
+        }
+    }
+}
+
+/**
+ * Renders an in-memory decrypted VaultSticker (animated GIF/WebP on API 28+ or static PNG/WebP/JPG)
+ * without ever writing temporary sticker files to disk.
+ */
+@Composable
+fun VaultStickerCard(
+    sticker: VaultSticker,
+    size: Dp = 104.dp,
+    modifier: Modifier = Modifier
+) {
+    val garden = LocalGardenColors.current
+    val cacheKey = remember(sticker.id, sticker.data.size) { "vault-stk:${sticker.id}:${sticker.data.size}" }
+    val animatedDrawable by produceState<Drawable?>(
+        initialValue = null,
+        key1 = cacheKey,
+        key2 = sticker.animated
+    ) {
+        value = if (sticker.animated && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val source = ImageDecoder.createSource(ByteBuffer.wrap(sticker.data))
+                    ImageDecoder.decodeDrawable(source)
+                }.getOrNull()
+            }
+        } else {
+            null
+        }
+    }
+    val initialBitmap = remember(cacheKey, sticker.animated) {
+        if (sticker.animated && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) null
+        else ChatBitmapCache.getCachedByKey(cacheKey)
+    }
+    val staticBitmap by produceState<ImageBitmap?>(
+        initialValue = initialBitmap,
+        key1 = cacheKey,
+        key2 = animatedDrawable == null
+    ) {
+        if (animatedDrawable != null) {
+            value = null
+        } else {
+            value = ChatBitmapCache.getCachedByKey(cacheKey)
+                ?: ChatBitmapCache.loadBytes(cacheKey, sticker.data, maxDimPx = 320)
+        }
+    }
+
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+        color = garden.paperCard,
+        border = BorderStroke(0.9.dp, garden.line)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            val anim = animatedDrawable
+            val bmp = staticBitmap
+            if (anim != null) {
+                AndroidView(
+                    modifier = Modifier
+                        .size(size)
+                        .clip(RoundedCornerShape(10.dp)),
+                    factory = { ctx ->
+                        ImageView(ctx).apply {
+                            scaleType = ImageView.ScaleType.FIT_CENTER
+                            setImageDrawable(anim)
+                            (anim as? Animatable)?.start()
+                        }
+                    },
+                    update = { iv ->
+                        if (iv.drawable !== anim) {
+                            iv.setImageDrawable(anim)
+                        }
+                        (anim as? Animatable)?.let { if (!it.isRunning) it.start() }
+                    }
+                )
+            } else if (bmp != null) {
+                Image(
+                    bitmap = bmp,
+                    contentDescription = sticker.name,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .size(size)
+                        .clip(RoundedCornerShape(10.dp))
+                )
+            } else {
+                Text(
+                    text = sticker.name,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = garden.muted,
+                    modifier = Modifier.padding(8.dp)
+                )
+            }
         }
     }
 }

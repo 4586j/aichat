@@ -28,7 +28,10 @@ import com.qiyi.companion.data.ssh.SshClientEngine
 import com.qiyi.companion.data.ssh.SshCommandHistoryStore
 import com.qiyi.companion.data.ssh.SshHostStore
 import com.qiyi.companion.data.sync.LanSyncEngine
+import com.qiyi.companion.data.vault.HiddenVaultManager
 import com.qiyi.companion.data.workshop.CustomHttpToolEngine
+import java.io.File
+import java.util.concurrent.CountDownLatch
 import com.qiyi.companion.data.workshop.ExtensionRevisionManager
 import com.qiyi.companion.data.workshop.MiniAppManager
 import com.qiyi.companion.data.workshop.SecretVaultManager
@@ -40,6 +43,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
 class QiYiApplication : Application() {
+    private val appIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val vaultSeedLatch = CountDownLatch(1)
+
     val database: QiYiDatabase by lazy { QiYiDatabase.getInstance(this) }
     val securePreferences: SecurePreferences by lazy { SecurePreferences(this) }
     val openAiClient: OpenAiClient by lazy { OpenAiClient() }
@@ -61,6 +67,68 @@ class QiYiApplication : Application() {
     val sshAgentTools: SshAgentTools by lazy { SshAgentTools(sshHostStore, sshClientEngine, sshCommandHistoryStore) }
     val diaryJournalStore: DiaryJournalStore by lazy { DiaryJournalStore(this) }
     val flashcardStore: FlashcardStore by lazy { FlashcardStore(this) }
+    val hiddenVaultManager: HiddenVaultManager by lazy {
+        HiddenVaultManager(
+            vaultDir = File(filesDir, "vaults"),
+            stagingDir = File(filesDir, "vaults-staging"),
+            awaitExternalSeed = { runCatching { vaultSeedLatch.await() } }
+        )
+    }
+
+    private fun seedBundledVaultAssets(vaultDir: File) {
+        val bundled = runCatching { assets.list("vaults").orEmpty() }.getOrDefault(emptyArray())
+        if (bundled.isEmpty()) return
+        vaultDir.mkdirs()
+        val hashFile = File(vaultDir, ".seed-hashes.properties")
+        val seedHashes = java.util.Properties().apply {
+            if (hashFile.isFile) runCatching { hashFile.inputStream().use(::load) }
+        }
+        var hashesDirty = false
+
+        fun sha256Hex(stream: java.io.InputStream): String {
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(8192)
+            while (true) {
+                val n = stream.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+            return md.digest().joinToString("") { "%02x".format(it) }
+        }
+
+        for (name in bundled) {
+            if (!name.endsWith(".vault.enc")) continue
+            val target = File(vaultDir, name)
+            runCatching {
+                val assetHash = assets.open("vaults/$name").use(::sha256Hex)
+                val lastSeededHash = seedHashes.getProperty(name)
+                val shouldCopy = when {
+                    !target.exists() || target.length() == 0L -> true
+                    // Safe upgrade: refresh ONLY if user has never mutated target since last seed
+                    lastSeededHash != null && assetHash != lastSeededHash -> {
+                        val currentHash = target.inputStream().use(::sha256Hex)
+                        currentHash == lastSeededHash
+                    }
+                    else -> false
+                }
+                if (shouldCopy) {
+                    val tmp = File(vaultDir, "$name.seed.tmp")
+                    assets.open("vaults/$name").use { input ->
+                        tmp.outputStream().use { out -> input.copyTo(out) }
+                    }
+                    if (!tmp.renameTo(target)) {
+                        tmp.copyTo(target, overwrite = true)
+                        tmp.delete()
+                    }
+                    seedHashes.setProperty(name, assetHash)
+                    hashesDirty = true
+                }
+            }
+        }
+        if (hashesDirty) {
+            runCatching { hashFile.outputStream().use { seedHashes.store(it, "bundled-vault-sha256") } }
+        }
+    }
     val lanSyncEngine: LanSyncEngine by lazy {
         LanSyncEngine(this, database, diaryJournalStore) { title, raw, src ->
             repository.importKnowledgeDocument(title, raw, src)
@@ -116,7 +184,8 @@ class QiYiApplication : Application() {
             sshCommandHistoryStore = sshCommandHistoryStore,
             diaryJournalStore = diaryJournalStore,
             flashcardStore = flashcardStore,
-            lanSyncEngine = lanSyncEngine
+            lanSyncEngine = lanSyncEngine,
+            hiddenVaultManager = hiddenVaultManager
         )
     }
     val generationManager: ChatGenerationManager by lazy { ChatGenerationManager(this, repository) }
@@ -125,7 +194,18 @@ class QiYiApplication : Application() {
         super.onCreate()
         securePreferences.onAppLaunchStarted()
         ScheduledTaskScheduler.ensureNotificationChannel(this)
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+        appIoScope.launch {
+            // Seed bundled encrypted vault assets strictly off the main thread so first launch never janks
+            try {
+                seedBundledVaultAssets(File(filesDir, "vaults"))
+            } finally {
+                vaultSeedLatch.countDown()
+            }
+            // Warm up auxiliary SharedPreferences JSON stores off the main thread
+            runCatching { diaryJournalStore.ensureLoaded() }
+            runCatching { flashcardStore.ensureLoaded() }
+            runCatching { sshHostStore.ensureLoaded() }
+            runCatching { sshCommandHistoryStore.ensureLoaded() }
             runCatching {
                 val tasks = database.scheduledTaskDao().listAll()
                 ScheduledTaskScheduler.sync(
@@ -144,6 +224,11 @@ class QiYiApplication : Application() {
             override fun onActivityStopped(activity: Activity) {
                 startedActivities = (startedActivities - 1).coerceAtLeast(0)
                 isForeground = startedActivities > 0
+                if (!isForeground) {
+                    appIoScope.launch {
+                        runCatching { hiddenVaultManager.flushAll() }
+                    }
+                }
             }
 
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
@@ -162,6 +247,7 @@ class QiYiApplication : Application() {
     override fun onLowMemory() {
         super.onLowMemory()
         ChatBitmapCache.clearAll()
+        com.qiyi.companion.ui.theme.GardenMarkdownParser.clearParseCache()
     }
 
     companion object {

@@ -33,7 +33,11 @@ data class ChatDraft(val text: String = "", val attachments: List<DraftAttachmen
     )
 
     companion object {
-        fun key(conversationId: String?, personaId: String?) = conversationId ?: "new:${personaId.orEmpty()}"
+        fun key(conversationId: String?, personaId: String?, mode: String = ""): String {
+            if (conversationId != null) return conversationId
+            val cleanMode = mode.trim()
+            return if (cleanMode.isEmpty()) "new:${personaId.orEmpty()}" else "new:$cleanMode:${personaId.orEmpty()}"
+        }
     }
 }
 
@@ -41,6 +45,7 @@ data class ChatDraft(val text: String = "", val attachments: List<DraftAttachmen
 class ChatDraftStore(
     private val dao: ChatDraftDao,
     private val scope: CoroutineScope,
+    private val shouldPersist: (String) -> Boolean = { true },
     private val onError: (String) -> Unit
 ) {
     private val entries = MutableStateFlow<Map<String, ChatDraft>>(emptyMap())
@@ -75,6 +80,7 @@ class ChatDraftStore(
     fun update(key: String, draft: ChatDraft) {
         entries.value = if (draft.isEmpty()) entries.value - key else entries.value + (key to draft)
         pending.remove(key)?.job?.cancel()
+        if (!shouldPersist(key)) return
         val flush = CompletableDeferred<Unit>()
         val job = scope.launch {
             if (!draft.isEmpty()) withTimeoutOrNull(250L) { flush.await() }
@@ -131,5 +137,10 @@ class ChatDraftStore(
     fun forget(key: String) {
         pending.remove(key)?.job?.cancel()
         entries.value -= key
+    }
+
+    fun forgetMatching(predicate: (String) -> Boolean) {
+        val keys = (entries.value.keys + pending.keys).filter(predicate).distinct()
+        keys.forEach { forget(it) }
     }
 }

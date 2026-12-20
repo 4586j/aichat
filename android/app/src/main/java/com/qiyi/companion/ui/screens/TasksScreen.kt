@@ -29,7 +29,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -48,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.qiyi.companion.data.db.ScheduledTaskEntity
 import com.qiyi.companion.ui.QiYiViewModel
+import com.qiyi.companion.ui.theme.GardenFormField
 import com.qiyi.companion.ui.theme.GardenTagPill
 import com.qiyi.companion.ui.theme.GardenWindowButton
 import com.qiyi.companion.ui.theme.LocalGardenColors
@@ -232,22 +232,15 @@ fun TasksScreen(
             title = { Text("新建定时任务") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = title,
-                        onValueChange = { title = it },
-                        label = { Text("任务名称 *") },
-                        placeholder = { Text("例如：晚间简短复盘") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
+                    GardenFormField(value = title, onValueChange = { title = it }, label = "任务名称 *", placeholder = "例如：晚间简短复盘")
+                    GardenFormField(
                         value = prompt,
                         onValueChange = { prompt = it },
-                        label = { Text("执行提示词 *") },
-                        placeholder = { Text("例如：请用三句话给我写一段温暖的晚安寄语。") },
+                        label = "执行提示词 *",
+                        placeholder = "例如：请用三句话给我写一段温暖的晚安寄语。",
+                        singleLine = false,
                         minLines = 3,
-                        maxLines = 5,
-                        modifier = Modifier.fillMaxWidth()
+                        maxLines = 5
                     )
                     Text("执行角色", style = MaterialTheme.typography.labelMedium)
                     Row(

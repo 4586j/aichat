@@ -1,5 +1,6 @@
 package com.qiyi.companion.data.network
 
+import com.qiyi.companion.data.QiYiJson
 import com.qiyi.companion.data.context.ContextCompactionEngine
 import com.qiyi.companion.data.tools.DeterministicToolRegistry
 import kotlinx.coroutines.CancellationException
@@ -152,15 +153,20 @@ private data class AccumulatedToolCall(
 )
 
 class OpenAiClient(
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+    private val httpClient: OkHttpClient = QiYiHttp.newBuilder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 ) {
-    private val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
+    private val json = QiYiJson.NoNulls
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val streamOptionsUnsupportedHosts = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    private fun JsonObject.safeObj(key: String): JsonObject? = this[key] as? JsonObject
+    private fun JsonObject.safeArr(key: String): JsonArray? = this[key] as? JsonArray
+    private fun JsonObject.safeStr(key: String): String? =
+        (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
 
     fun normalizeBaseUrl(raw: String): String = normalizeBaseUrl(raw, hasApiKey = false)
 
@@ -310,14 +316,18 @@ class OpenAiClient(
                         return@use
                     }
                     if (contentType.contains("application/json")) {
-                        val root = json.parseToJsonElement(body.string()).jsonObject
-                        val usageObj = root["usage"] as? JsonObject
+                        val root = runCatching { json.parseToJsonElement(body.string()) as? JsonObject }.getOrNull()
+                            ?: run {
+                                close(ModelServiceException("模型服务返回的 JSON 响应格式异常。"))
+                                return@use
+                            }
+                        val usageObj = root.safeObj("usage")
                         if (usageObj != null) {
                             parseUsageChunk(usageObj)?.let { trySend(it) }
                         }
-                        val msg = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.get("message")?.jsonObject
-                        val reasoning = msg?.get("reasoning_content")?.jsonPrimitive?.contentOrNull.orEmpty()
-                        val content = msg?.get("content")?.jsonPrimitive?.contentOrNull.orEmpty()
+                        val msg = (root.safeArr("choices")?.firstOrNull() as? JsonObject)?.safeObj("message")
+                        val reasoning = msg?.safeStr("reasoning_content") ?: msg?.safeStr("reasoning").orEmpty()
+                        val content = msg?.safeStr("content").orEmpty()
                         if (reasoning.isNotEmpty()) trySend(StreamChunk.ReasoningDelta(reasoning))
                         if (content.isNotEmpty()) trySend(StreamChunk.ContentDelta(content))
                         trySend(StreamChunk.Done)
@@ -334,15 +344,14 @@ class OpenAiClient(
                             val data = trimmed.removePrefix("data:").trim()
                             if (data.isEmpty()) continue
                             if (data == "[DONE]") break
-                            val parsed = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull() ?: continue
-                            val usageObj = parsed["usage"] as? JsonObject
+                            val parsed = runCatching { json.parseToJsonElement(data) as? JsonObject }.getOrNull() ?: continue
+                            val usageObj = parsed.safeObj("usage")
                             if (usageObj != null) {
                                 parseUsageChunk(usageObj)?.let { latestUsage = it }
                             }
-                            val delta = parsed["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.get("delta")?.jsonObject ?: continue
-                            val reasoning = delta["reasoning_content"]?.jsonPrimitive?.contentOrNull
-                                ?: delta["reasoning"]?.jsonPrimitive?.contentOrNull
-                            val content = delta["content"]?.jsonPrimitive?.contentOrNull
+                            val delta = (parsed.safeArr("choices")?.firstOrNull() as? JsonObject)?.safeObj("delta") ?: continue
+                            val reasoning = delta.safeStr("reasoning_content") ?: delta.safeStr("reasoning")
+                            val content = delta.safeStr("content")
                             if (!reasoning.isNullOrEmpty()) trySend(StreamChunk.ReasoningDelta(reasoning))
                             if (!content.isNullOrEmpty()) trySend(StreamChunk.ContentDelta(content))
                         }
@@ -382,9 +391,12 @@ class OpenAiClient(
         extraToolsDef: JsonArray = JsonArray(emptyList()),
         toolExecutor: (suspend (name: String, args: JsonObject) -> String)? = null,
         maxRounds: Int = 15,
-        isParallelSafeTool: (String) -> Boolean = { false }
+        isParallelSafeTool: (String) -> Boolean = { false },
+        includeDefaultBaseTools: Boolean = true
     ): Flow<StreamChunk> {
-        if (!toolsEnabled || maxRounds <= 0) return streamChat(baseUrl, apiKey, model, messages)
+        if (!toolsEnabled || maxRounds <= 0 || (!includeDefaultBaseTools && extraToolsDef.isEmpty())) {
+            return streamChat(baseUrl, apiKey, model, messages)
+        }
         return flow {
             val normalized = normalizeBaseUrl(baseUrl, hasApiKey = apiKey.isNotBlank())
             val cleanModel = model.trim()
@@ -399,13 +411,17 @@ class OpenAiClient(
                 })
             }
 
-            val baseTools = DeterministicToolRegistry.openAiToolDefinitions()
-            val toolsDef = if (extraToolsDef.isEmpty()) {
-                baseTools
+            val toolsDef = if (!includeDefaultBaseTools) {
+                extraToolsDef
             } else {
-                buildJsonArray {
-                    baseTools.forEach { add(it) }
-                    extraToolsDef.forEach { add(it) }
+                val baseTools = DeterministicToolRegistry.openAiToolDefinitions()
+                if (extraToolsDef.isEmpty()) {
+                    baseTools
+                } else {
+                    buildJsonArray {
+                        baseTools.forEach { add(it) }
+                        extraToolsDef.forEach { add(it) }
+                    }
                 }
             }
             var lastFingerprint = ""
@@ -736,27 +752,28 @@ class OpenAiClient(
 
             if (contentType.contains("application/json")) {
                 val rawBody = withContext(Dispatchers.IO) { body.string() }
-                val root = json.parseToJsonElement(rawBody).jsonObject
-                val usageObj = root["usage"] as? JsonObject
+                val root = runCatching { json.parseToJsonElement(rawBody) as? JsonObject }.getOrNull()
+                    ?: throw ModelServiceException("模型服务返回的 JSON 响应格式异常。")
+                val usageObj = root.safeObj("usage")
                 if (usageObj != null) {
                     roundUsage = parseUsageChunk(usageObj)
                 }
-                val choiceObj = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject
-                finishReason = choiceObj?.get("finish_reason")?.jsonPrimitive?.contentOrNull.orEmpty()
-                val msgObj = choiceObj?.get("message")?.jsonObject
-                val reasoning = msgObj?.get("reasoning_content")?.jsonPrimitive?.contentOrNull
-                    ?: msgObj?.get("reasoning")?.jsonPrimitive?.contentOrNull.orEmpty()
-                val content = msgObj?.get("content")?.jsonPrimitive?.contentOrNull.orEmpty()
+                val choiceObj = root.safeArr("choices")?.firstOrNull() as? JsonObject
+                finishReason = choiceObj?.safeStr("finish_reason").orEmpty()
+                val msgObj = choiceObj?.safeObj("message")
+                val reasoning = msgObj?.safeStr("reasoning_content")
+                    ?: msgObj?.safeStr("reasoning").orEmpty()
+                val content = msgObj?.safeStr("content").orEmpty()
                 if (reasoning.isNotEmpty()) onReasoning(reasoning)
-                val callsArr = msgObj?.get("tool_calls") as? JsonArray
+                val callsArr = msgObj?.safeArr("tool_calls")
                 if (callsArr != null && callsArr.isNotEmpty()) {
                     callsArr.forEachIndexed { idx, el ->
-                        val obj = el.jsonObject
+                        val obj = el as? JsonObject ?: return@forEachIndexed
                         val acc = ToolCallAccumulator()
-                        acc.id = obj["id"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                        val fn = obj["function"]?.jsonObject
-                        acc.name.append(fn?.get("name")?.jsonPrimitive?.contentOrNull.orEmpty())
-                        acc.arguments.append(fn?.get("arguments")?.jsonPrimitive?.contentOrNull.orEmpty())
+                        acc.id = obj.safeStr("id").orEmpty()
+                        val fn = obj.safeObj("function")
+                        acc.name.append(fn?.safeStr("name").orEmpty())
+                        acc.arguments.append(fn?.safeStr("arguments").orEmpty())
                         toolAccumulators[idx] = acc
                     }
                 } else if (content.isNotEmpty()) {
@@ -781,38 +798,38 @@ class OpenAiClient(
                                 val data = trimmed.removePrefix("data:").trim()
                                 if (data.isEmpty()) continue
                                 if (data == "[DONE]") break
-                                val parsed = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull() ?: continue
-                                val usageObj = parsed["usage"] as? JsonObject
+                                val parsed = runCatching { json.parseToJsonElement(data) as? JsonObject }.getOrNull() ?: continue
+                                val usageObj = parsed.safeObj("usage")
                                 if (usageObj != null) {
                                     parseUsageChunk(usageObj)?.let { roundUsage = it }
                                 }
-                                val choiceObj = parsed["choices"]?.jsonArray?.firstOrNull()?.jsonObject ?: continue
-                                choiceObj["finish_reason"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let {
+                                val choiceObj = parsed.safeArr("choices")?.firstOrNull() as? JsonObject ?: continue
+                                choiceObj.safeStr("finish_reason")?.takeIf { it.isNotBlank() }?.let {
                                     finishReason = it
                                 }
-                                val delta = choiceObj["delta"]?.jsonObject ?: continue
-                                val reasoning = delta["reasoning_content"]?.jsonPrimitive?.contentOrNull
-                                    ?: delta["reasoning"]?.jsonPrimitive?.contentOrNull
+                                val delta = choiceObj.safeObj("delta") ?: continue
+                                val reasoning = delta.safeStr("reasoning_content")
+                                    ?: delta.safeStr("reasoning")
                                 if (!reasoning.isNullOrEmpty()) {
                                     sseEvents.trySend(true to reasoning)
                                 }
-                                val deltaToolCalls = delta["tool_calls"] as? JsonArray
+                                val deltaToolCalls = delta.safeArr("tool_calls")
                                 if (deltaToolCalls != null) {
                                     if (deltaToolCalls.isNotEmpty()) sawToolCalls.set(true)
                                     for ((pos, callEl) in deltaToolCalls.withIndex()) {
                                         val callObj = callEl as? JsonObject ?: continue
-                                        val index = callObj["index"]?.jsonPrimitive?.intOrNull ?: pos
+                                        val index = (callObj["index"] as? JsonPrimitive)?.intOrNull ?: pos
                                         val acc = toolAccumulators.getOrPut(index) { ToolCallAccumulator() }
-                                        val idPart = callObj["id"]?.jsonPrimitive?.contentOrNull
+                                        val idPart = callObj.safeStr("id")
                                         if (!idPart.isNullOrBlank()) acc.id = idPart
-                                        val fnObj = callObj["function"] as? JsonObject
-                                        val namePart = fnObj?.get("name")?.jsonPrimitive?.contentOrNull
+                                        val fnObj = callObj.safeObj("function")
+                                        val namePart = fnObj?.safeStr("name")
                                         if (!namePart.isNullOrEmpty()) acc.name.append(namePart)
-                                        val argsPart = fnObj?.get("arguments")?.jsonPrimitive?.contentOrNull
+                                        val argsPart = fnObj?.safeStr("arguments")
                                         if (!argsPart.isNullOrEmpty()) acc.arguments.append(argsPart)
                                     }
                                 }
-                                val content = delta["content"]?.jsonPrimitive?.contentOrNull
+                                val content = delta.safeStr("content")
                                 if (!content.isNullOrEmpty()) {
                                     contentBuf.append(content)
                                     if (!sawToolCalls.get()) {
@@ -1154,7 +1171,7 @@ class OpenAiClient(
             if (trimmed.isEmpty()) return ""
             if (trimmed.startsWith("{")) {
                 val parsed = runCatching {
-                    Json { ignoreUnknownKeys = true }.parseToJsonElement(trimmed).jsonObject["text"]?.jsonPrimitive?.contentOrNull
+                    QiYiJson.Loose.parseToJsonElement(trimmed).jsonObject["text"]?.jsonPrimitive?.contentOrNull
                 }.getOrNull()
                 if (!parsed.isNullOrBlank()) return parsed.trim()
             }

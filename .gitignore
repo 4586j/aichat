@@ -1,6 +1,7 @@
 node_modules/
 /data/
 model-key.local*
+tts-key.local*
 .env
 .env.*
 !.env.example
@@ -17,3 +18,5 @@ android/.gradle/
 android/build/
 android/app/build/
 android/.idea/
+android/app/src/main/assets/vaults/
+android/app/src/companionVault/assets/vaults/

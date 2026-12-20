@@ -86,6 +86,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.qiyi.companion.data.agent.DocumentExporter
+import com.qiyi.companion.data.document.DocumentTextExtractor
 import com.qiyi.companion.data.db.CustomHttpToolEntity
 import com.qiyi.companion.data.db.CustomThemeEntity
 import com.qiyi.companion.data.db.ExtensionRevisionEntity
@@ -96,6 +97,7 @@ import com.qiyi.companion.data.workshop.CustomThemeCodec
 import com.qiyi.companion.data.workshop.CustomThemeTokens
 import com.qiyi.companion.data.workshop.ExtensionRevisionManager
 import com.qiyi.companion.ui.QiYiViewModel
+import com.qiyi.companion.ui.theme.GardenFormField
 import com.qiyi.companion.ui.theme.GardenTagPill
 import com.qiyi.companion.ui.theme.GardenWindowButton
 import com.qiyi.companion.ui.theme.IosSquircleShape
@@ -209,7 +211,7 @@ fun WorkshopScreen(
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch(Dispatchers.IO) {
-            val res = runCatching { readBoundedBytes(context, uri, 8 * 1024 * 1024) }
+            val res = runCatching { DocumentTextExtractor.readBoundedBytes(context, uri, "pack", 8L * 1024 * 1024) }
             withContext(Dispatchers.Main) {
                 res.onSuccess { viewModel.importWorkshopPackBytes(it) }
                     .onFailure { viewModel.notify(it.message ?: "读取扩展包失败。") }
@@ -999,10 +1001,10 @@ private fun SecretVaultDialog(
                     }
                 }
                 HorizontalDivider(color = garden.lineSoft)
-                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("凭据名（如 feishu_bot）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = hosts, onValueChange = { hosts = it }, label = { Text("允许域名/IP（逗号分隔，如 open.feishu.cn, 192.168.1.10）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = secretInput, onValueChange = { secretInput = it }, label = { Text("密钥值 / Token") }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = desc, onValueChange = { desc = it }, label = { Text("用途备注（可选）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                GardenFormField(value = name, onValueChange = { name = it }, label = "凭据名（如 feishu_bot）")
+                GardenFormField(value = hosts, onValueChange = { hosts = it }, label = "允许域名/IP（逗号分隔，如 open.feishu.cn, 192.168.1.10）")
+                OutlinedTextField(value = secretInput, onValueChange = { secretInput = it }, label = { Text("密钥值 / Token") }, visualTransformation = PasswordVisualTransformation(), singleLine = true, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth())
+                GardenFormField(value = desc, onValueChange = { desc = it }, label = "用途备注（可选）")
             }
         },
         confirmButton = {
@@ -1190,7 +1192,7 @@ private fun CustomThemeEditorDialog(
                 modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("主题名称 *") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                GardenFormField(value = name, onValueChange = { name = it }, label = "主题名称 *")
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
                     Text("深色护眼模式", style = MaterialTheme.typography.bodySmall, color = garden.ink)
                     Switch(checked = isDark, onCheckedChange = {
@@ -1200,16 +1202,16 @@ private fun CustomThemeEditorDialog(
                     })
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedTextField(value = paper, onValueChange = { paper = it }, label = { Text("底纸色") }, singleLine = true, modifier = Modifier.weight(1f))
-                    OutlinedTextField(value = paperCard, onValueChange = { paperCard = it }, label = { Text("卡片色") }, singleLine = true, modifier = Modifier.weight(1f))
+                    GardenFormField(value = paper, onValueChange = { paper = it }, label = "底纸色", modifier = Modifier.weight(1f))
+                    GardenFormField(value = paperCard, onValueChange = { paperCard = it }, label = "卡片色", modifier = Modifier.weight(1f))
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedTextField(value = ink, onValueChange = { ink = it }, label = { Text("墨色") }, singleLine = true, modifier = Modifier.weight(1f))
-                    OutlinedTextField(value = bamboo, onValueChange = { bamboo = it }, label = { Text("主强调色") }, singleLine = true, modifier = Modifier.weight(1f))
+                    GardenFormField(value = ink, onValueChange = { ink = it }, label = "墨色", modifier = Modifier.weight(1f))
+                    GardenFormField(value = bamboo, onValueChange = { bamboo = it }, label = "主强调色", modifier = Modifier.weight(1f))
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedTextField(value = text, onValueChange = { text = it }, label = { Text("正文色") }, singleLine = true, modifier = Modifier.weight(1f))
-                    OutlinedTextField(value = gold, onValueChange = { gold = it }, label = { Text("泥金色") }, singleLine = true, modifier = Modifier.weight(1f))
+                    GardenFormField(value = text, onValueChange = { text = it }, label = "正文色", modifier = Modifier.weight(1f))
+                    GardenFormField(value = gold, onValueChange = { gold = it }, label = "泥金色", modifier = Modifier.weight(1f))
                 }
                 Text("气泡圆角：${corner}dp", style = MaterialTheme.typography.labelSmall, color = garden.ink)
                 Slider(value = corner.toFloat(), onValueChange = { corner = it.toInt() }, valueRange = 6f..28f)
@@ -1253,22 +1255,4 @@ private fun CustomThemeEditorDialog(
             TextButton(onClick = onDismiss) { Text("取消") }
         }
     )
-}
-
-private fun readBoundedBytes(context: Context, uri: Uri, maxBytes: Int): ByteArray {
-    var name = "pack"
-    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-        if (c.moveToFirst()) name = c.getString(0) ?: name
-    }
-    val out = ByteArrayOutputStream()
-    context.contentResolver.openInputStream(uri)?.use { input ->
-        val buf = ByteArray(4096)
-        while (true) {
-            val n = input.read(buf)
-            if (n <= 0) break
-            require(out.size() + n <= maxBytes) { "$name 体积超出限制。" }
-            out.write(buf, 0, n)
-        }
-    } ?: throw IllegalStateException("无法读取所选文件。")
-    return out.toByteArray()
 }

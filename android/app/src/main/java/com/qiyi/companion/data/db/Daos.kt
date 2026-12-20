@@ -127,6 +127,12 @@ interface MessageDao {
     @Query("SELECT * FROM messages ORDER BY id ASC")
     suspend fun listAll(): List<MessageEntity>
 
+    @Query("SELECT content FROM messages WHERE role = 'user' AND createdAt >= :startMs AND createdAt < :endMs ORDER BY id ASC")
+    suspend fun listUserContentsInRange(startMs: Long, endMs: Long): List<String>
+
+    @Query("SELECT imagePathsJson FROM messages WHERE imagePathsJson != '' AND imagePathsJson != '[]'")
+    suspend fun listNonEmptyImagePathsJson(): List<String>
+
     @Query("DELETE FROM messages WHERE conversationId = :conversationId")
     suspend fun deleteByConversation(conversationId: String)
 
@@ -237,6 +243,9 @@ interface KnowledgeDao {
     @Query("SELECT * FROM knowledge_documents ORDER BY createdAt DESC")
     suspend fun listDocuments(): List<KnowledgeDocumentEntity>
 
+    @Query("SELECT title FROM knowledge_documents WHERE createdAt >= :startMs AND createdAt < :endMs ORDER BY createdAt ASC")
+    suspend fun listDocumentTitlesInRange(startMs: Long, endMs: Long): List<String>
+
     @Query("SELECT * FROM knowledge_chunks")
     suspend fun listAllChunks(): List<KnowledgeChunkEntity>
 
@@ -263,6 +272,12 @@ interface MemoryDao {
 
     @Query("SELECT * FROM memories ORDER BY isPinned DESC, importance DESC, updatedAt DESC")
     suspend fun listAll(): List<MemoryEntity>
+
+    @Query("SELECT content FROM memories")
+    suspend fun listAllContents(): List<String>
+
+    @Query("SELECT content FROM memories WHERE (createdAt >= :startMs AND createdAt < :endMs) OR (updatedAt >= :startMs AND updatedAt < :endMs) ORDER BY id ASC")
+    suspend fun listContentsInRange(startMs: Long, endMs: Long): List<String>
 
     @Query("SELECT * FROM memories WHERE personaId IS NULL OR personaId = :personaId ORDER BY isPinned DESC, importance DESC, updatedAt DESC")
     suspend fun listRelevantCandidates(personaId: String): List<MemoryEntity>

@@ -208,14 +208,21 @@ class ChatGenerationManager(
                         )
                     }
                     val promptMessages = promptContext.messages
+                    val isVaultTurn = repository.isVaultPersona(persona.id)
+                    val convMode = withContext(Dispatchers.IO) { repository.getConversation(convId)?.mode }
+                    val isCompanionTurn = QiYiRepository.isCompanionMode(isVaultTurn, convMode, isGroupChat)
                     updateStreamContent(
                         convId,
-                        statusHint = if (isInPlaceRegen) "正在生成新版本回答…" else "正在等待模型响应…"
+                        statusHint = when {
+                            isCompanionTurn -> "对方正在输入…"
+                            isInPlaceRegen -> "正在生成新版本回答…"
+                            else -> "正在等待模型响应…"
+                        }
                     )
 
                     try {
                         val settingsNow = repository.settings.value
-                        val useTools = settingsNow.toolsEnabled
+                        val useTools = if (isCompanionTurn) settingsNow.companionHelperEnabled else settingsNow.toolsEnabled
                         var lastUiFlushAt = 0L
                         var pendingUiContent = false
                         var pendingUiReasoning = false
@@ -295,11 +302,19 @@ class ChatGenerationManager(
                                         contentBuilder.toString()
                                     } else null
                                     lastUiFlushAt = System.currentTimeMillis()
+                                    val companionHint = if (isCompanionTurn) {
+                                        when {
+                                            chunk.summary.contains("ask_agent_helper") -> "正在帮你查一下…"
+                                            chunk.summary.contains("music_control") -> "正在帮你找歌…"
+                                            else -> "正在帮你处理…"
+                                        }
+                                    } else null
                                     updateStreamContent(
                                         convId,
                                         content = nextContent,
                                         reasoning = reasoningBuilder.toString(),
-                                        toolTrace = toolSteps.joinToString("\n")
+                                        toolTrace = toolSteps.joinToString("\n"),
+                                        statusHint = companionHint
                                     )
                                 }
                                 is StreamChunk.PlanUpdate -> {
@@ -320,7 +335,7 @@ class ChatGenerationManager(
                         flushStreamUi(force = true)
 
                         var finalContent = contentBuilder.toString().trim()
-                        if (settingsNow.criticEnabled && !isGroupChat && finalContent.isNotBlank() && (toolSteps.isNotEmpty() || finalContent.length > 260)) {
+                        if (!isCompanionTurn && settingsNow.criticEnabled && !isGroupChat && finalContent.isNotBlank() && (toolSteps.isNotEmpty() || finalContent.length > 260)) {
                             val verdict = repository.runIntentCriticCheck(
                                 persona = persona,
                                 userQuery = latestQuery,
@@ -357,11 +372,14 @@ class ChatGenerationManager(
                                 }
                             }
                         }
+                        if (isCompanionTurn && finalContent.isNotBlank()) {
+                            finalContent = QiYiRepository.cleanCompanionReply(finalContent)
+                        }
                         val elapsedMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
                         val finalReasoning = reasoningBuilder.toString().trim()
                         if (finalContent.isNotEmpty() || finalReasoning.isNotEmpty()) {
                             val matchedSticker = if (repository.settings.value.stickerEnabled) {
-                                StickerCatalog.matchSticker(latestQuery, finalContent)?.id.orEmpty()
+                                repository.matchStickerForPersona(persona.id, latestQuery, finalContent)
                             } else {
                                 ""
                             }
@@ -386,7 +404,7 @@ class ChatGenerationManager(
                                     toolTrace = toolSteps.joinToString("\n")
                                 )
                             }
-                            if (latestPlan.steps.isNotEmpty()) {
+                            if (latestPlan.steps.isNotEmpty() && !repository.isVaultConversation(convId)) {
                                 repository.saveMessagePlan(
                                     savedMsgId,
                                     AgentPlanStore.finalizeCompletedPlan(latestPlan)

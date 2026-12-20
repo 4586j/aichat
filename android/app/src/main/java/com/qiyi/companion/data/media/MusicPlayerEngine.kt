@@ -35,6 +35,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import com.qiyi.companion.data.network.QiYiHttp
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -253,7 +254,7 @@ private data class CachedMusicStorePayload(
  * surviving app restarts so clickable song cards in chat history keep working.
  */
 class MusicCandidateStore(private val appFilesDir: File?) {
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = com.qiyi.companion.data.QiYiJson.Loose
     private val batches = LinkedHashMap<String, CachedMusicBatch>()
     private val tracksById = HashMap<String, MusicTrackEntity>()
     private var loadedFromDisk = false
@@ -327,12 +328,12 @@ class MusicCandidateStore(private val appFilesDir: File?) {
  * - Pre-checked OkHttp disk-cached audio streaming with clear error messages (404/401/JSON)
  */
 class RemoteMusicClient(
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+    private val httpClient: OkHttpClient = QiYiHttp.newBuilder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
         .build()
 ) {
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = com.qiyi.companion.data.QiYiJson.Loose
 
     suspend fun searchServerLibrary(
         baseUrl: String,

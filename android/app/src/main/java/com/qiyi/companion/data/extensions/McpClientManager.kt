@@ -266,7 +266,7 @@ class McpClientManager(
     }
 
     companion object {
-        private val json = Json { ignoreUnknownKeys = true }
+        private val json = com.qiyi.companion.data.QiYiJson.Loose
 
         fun sanitizeIdentifier(raw: String, fallback: String, maxLen: Int): String {
             val cleaned = raw.trim()

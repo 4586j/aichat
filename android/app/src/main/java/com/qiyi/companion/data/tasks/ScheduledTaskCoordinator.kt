@@ -10,7 +10,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
-import kotlinx.serialization.json.Json
+import com.qiyi.companion.data.QiYiJson
 import java.io.File
 
 @Serializable
@@ -52,10 +52,7 @@ class ScheduledTaskCoordinator(
     private val stateFile: File? = null,
     private val clock: () -> Long = { System.currentTimeMillis() }
 ) {
-    private val json = Json {
-        ignoreUnknownKeys = true
-        encodeDefaults = true
-    }
+    private val json = QiYiJson.WithDefaults
     private val guard = Mutex()
     private val inFlight = LinkedHashSet<String>()
     private val states = LinkedHashMap<String, TaskExecutionState>().apply {

@@ -6,7 +6,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.json.Json
+import com.qiyi.companion.data.QiYiJson
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -36,17 +36,30 @@ data class SshCommandRecord(
  * with automatic password/token masking.
  */
 class SshCommandHistoryStore(context: Context) {
-    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val json = Json {
-        ignoreUnknownKeys = true
-        encodeDefaults = true
-    }
+    private val appContext = context.applicationContext ?: context
+    private val prefs by lazy { appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
+    private val json = QiYiJson.WithDefaults
+    private val loadLock = Any()
+    @Volatile
+    private var loaded = false
 
-    private val _records = MutableStateFlow(readInternal())
+    private val _records = MutableStateFlow<List<SshCommandRecord>>(emptyList())
     val records: StateFlow<List<SshCommandRecord>> = _records.asStateFlow()
 
-    fun listForHost(hostId: String): List<SshCommandRecord> =
-        _records.value.filter { it.hostId == hostId }
+    fun ensureLoaded() {
+        if (loaded) return
+        synchronized(loadLock) {
+            if (!loaded) {
+                _records.value = readInternal()
+                loaded = true
+            }
+        }
+    }
+
+    fun listForHost(hostId: String): List<SshCommandRecord> {
+        ensureLoaded()
+        return _records.value.filter { it.hostId == hostId }
+    }
 
     fun record(
         hostId: String,
@@ -59,6 +72,7 @@ class SshCommandHistoryStore(context: Context) {
         stdout: String,
         stderr: String
     ): SshCommandRecord {
+        ensureLoaded()
         val maskedCmd = maskSecretsInCommand(command.trim())
         val item = SshCommandRecord(
             id = "sshlog_" + UUID.randomUUID().toString().replace("-", "").take(10),
@@ -80,6 +94,7 @@ class SshCommandHistoryStore(context: Context) {
     }
 
     fun togglePin(recordId: String): Boolean {
+        ensureLoaded()
         var newPinned = false
         val updated = _records.value.map { r ->
             if (r.id == recordId) {
@@ -92,10 +107,12 @@ class SshCommandHistoryStore(context: Context) {
     }
 
     fun deleteRecord(recordId: String) {
+        ensureLoaded()
         writeInternal(_records.value.filterNot { it.id == recordId })
     }
 
     fun clearForHost(hostId: String) {
+        ensureLoaded()
         writeInternal(_records.value.filterNot { it.hostId == hostId && !it.pinned })
     }
 

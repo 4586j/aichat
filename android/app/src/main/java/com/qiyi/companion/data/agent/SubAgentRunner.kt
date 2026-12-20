@@ -86,6 +86,26 @@ class SubAgentRunner(
 
     companion object {
         const val TOOL_NAME = "delegate_subagent"
+        const val COMPANION_HELPER_TOOL_NAME = "ask_agent_helper"
+
+        fun companionHelperToolDefinition(): JsonObject = buildJsonObject {
+            put("type", "function")
+            put("function", buildJsonObject {
+                put("name", COMPANION_HELPER_TOOL_NAME)
+                put(
+                    "description",
+                    "【后台只读 Agent 子代理】仅当用户在陪伴聊天中明确需要联网查天气/资讯、翻查本地书阁笔记、检索历史记录或做复杂数据统计时调用。普通闲聊与情绪倾诉禁止调用；拿到结果后请用你自己的陪伴性格与微信气泡节奏自然转述。"
+                )
+                put("parameters", buildJsonObject {
+                    put("type", "object")
+                    put("properties", buildJsonObject {
+                        put("goal", buildJsonObject { put("type", "string"); put("description", "需要后台只读小助理查证或整理的明确单句目标（勿夹带多余私聊寒暄）") })
+                        put("context", buildJsonObject { put("type", "string"); put("description", "可选，补充背景或约束") })
+                    })
+                    put("required", buildJsonArray { add(JsonPrimitive("goal")) })
+                })
+            })
+        }
 
         fun toolDefinition(): JsonObject = buildJsonObject {
             put("type", "function")

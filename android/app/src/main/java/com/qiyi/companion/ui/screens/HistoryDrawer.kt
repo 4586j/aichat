@@ -139,10 +139,24 @@ fun HistoryDrawerContent(
         }
     }
 
-    val singleChatsByPersona = remember(allConversations, pinnedIds) {
-        allConversations.filter { !it.isGroup && !it.id.startsWith("ssh_ops_") }
+    var historyModeFilter by remember(settings.chatMode) { mutableStateOf(settings.chatMode) }
+    val isChatModeFilter = historyModeFilter == QiYiRepository.MODE_CHAT
+    val visiblePersonas = remember(personas, historyModeFilter) {
+        if (isChatModeFilter) personas else personas.filterNot { viewModel.isVaultPersona(it.id) }
+    }
+    val singleChatsByPersona = remember(allConversations, pinnedIds, historyModeFilter) {
+        allConversations.filter { conv ->
+            !conv.isGroup && !conv.id.startsWith("ssh_ops_") && if (isChatModeFilter) {
+                conv.mode == QiYiRepository.MODE_CHAT || viewModel.isVaultPersona(conv.personaId)
+            } else {
+                conv.mode != QiYiRepository.MODE_CHAT && !viewModel.isVaultPersona(conv.personaId)
+            }
+        }
             .sortedWith(compareByDescending<ConversationEntity> { it.id in pinnedIds }.thenByDescending { it.updatedAt })
             .groupBy { it.personaId }
+    }
+    val modeConversationCount = remember(singleChatsByPersona) {
+        singleChatsByPersona.values.sumOf { it.size }
     }
     val groupChats = remember(allConversations, pinnedIds) {
         allConversations.filter { it.isGroup }
@@ -179,7 +193,7 @@ fun HistoryDrawerContent(
                     color = garden.ink
                 )
                 Text(
-                    text = "共 ${allConversations.size} 段会话 · 点击目录折叠/展开",
+                    text = "${if (isChatModeFilter) "陪伴模式" else "Agent 模式"} · 共 $modeConversationCount 段单聊",
                     style = MaterialTheme.typography.labelSmall,
                     color = garden.muted
                 )
@@ -215,6 +229,27 @@ fun HistoryDrawerContent(
                 .height(2.dp)
                 .background(garden.cinnabar)
         )
+
+        // Mode Filter Strip inside History Drawer (陪伴 | Agent)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 10.dp, end = 10.dp, top = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            FilterChip(
+                selected = isChatModeFilter,
+                onClick = { historyModeFilter = QiYiRepository.MODE_CHAT },
+                label = { Text("陪伴聊天", style = MaterialTheme.typography.labelSmall) },
+                modifier = Modifier.weight(1f)
+            )
+            FilterChip(
+                selected = !isChatModeFilter,
+                onClick = { historyModeFilter = QiYiRepository.MODE_AGENT },
+                label = { Text("Agent 任务", style = MaterialTheme.typography.labelSmall) },
+                modifier = Modifier.weight(1f)
+            )
+        }
 
         // Global History Search Bar
         OutlinedTextField(
@@ -393,7 +428,7 @@ fun HistoryDrawerContent(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
             // 1. Persona Folders
-            items(personas, key = { "folder_${it.id}" }) { role: PersonaEntity ->
+            items(visiblePersonas, key = { "folder_${historyModeFilter}_${it.id}" }) { role: PersonaEntity ->
                 val convs = singleChatsByPersona[role.id].orEmpty()
                 val expanded = expandedFolders[role.id] ?: true
 
@@ -410,7 +445,9 @@ fun HistoryDrawerContent(
                     },
                     onToggleExpand = { expandedFolders[role.id] = !expanded },
                     onCreateNew = {
+                        viewModel.switchChatMode(historyModeFilter)
                         viewModel.selectPersona(role.id)
+                        viewModel.startNewConversation()
                         onSelectConversationDone()
                     }
                 ) {

@@ -42,7 +42,7 @@ data class CustomThemeTokens(
  * and synchronized Mini-App CSS variables.
  */
 object CustomThemeCodec {
-    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val json = com.qiyi.companion.data.QiYiJson.WithDefaults
 
     val defaultLightTokens = CustomThemeTokens()
     val defaultDarkTokens = CustomThemeTokens(

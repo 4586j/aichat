@@ -2,7 +2,7 @@ package com.qiyi.companion.data.card
 
 import com.qiyi.companion.data.db.PersonaEntity
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
+import com.qiyi.companion.data.QiYiJson
 import java.time.Instant
 import java.util.UUID
 
@@ -39,11 +39,7 @@ data class PersonaCardMemory(
  * 100% compatible with PC QiYi `lib/backup.mjs` persona card JSON format.
  */
 object PersonaCardCodec {
-    private val json = Json {
-        ignoreUnknownKeys = true
-        prettyPrint = true
-        encodeDefaults = true
-    }
+    private val json = QiYiJson.Pretty
 
     fun encode(persona: PersonaEntity): String {
         val card = PersonaCardPayload(

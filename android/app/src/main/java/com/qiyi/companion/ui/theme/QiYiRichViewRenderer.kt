@@ -162,7 +162,7 @@ sealed interface QiYiViewSpec {
  * Pure-Kotlin fault-tolerant parser for `qiyi-view` declarative JSON visualizations.
  */
 object QiYiViewSpecParser {
-    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+    private val json = com.qiyi.companion.data.QiYiJson.Lenient
 
     fun parse(rawJson: String): QiYiViewSpec? {
         val clean = rawJson.trim()

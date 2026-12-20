@@ -17,6 +17,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
+import com.qiyi.companion.data.network.QiYiHttp
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -58,15 +59,18 @@ class LanSyncEngine(
     private val diaryStore: DiaryJournalStore,
     private val importDocumentFn: suspend (title: String, rawContent: String, sourceName: String) -> Unit
 ) {
-    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val json = Json { ignoreUnknownKeys = true }
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .build()
+    private val appContext = context.applicationContext ?: context
+    private val prefs by lazy { appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
+    private val json = com.qiyi.companion.data.QiYiJson.Loose
+    private val http by lazy {
+        QiYiHttp.newBuilder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
 
     fun getSavedPcUrl(): String = prefs.getString(KEY_PC_URL, "http://192.168.1.100:4317").orEmpty()
 
@@ -288,7 +292,7 @@ class LanSyncEngine(
 
         fun parsePcBackupJsonStrict(rawJson: String): ParsedPcBackupSnapshot {
             val root = runCatching {
-                Json { ignoreUnknownKeys = true }.parseToJsonElement(rawJson.trim()) as? JsonObject
+                com.qiyi.companion.data.QiYiJson.Loose.parseToJsonElement(rawJson.trim()) as? JsonObject
             }.getOrNull() ?: throw IllegalArgumentException("目标服务未返回有效的栖忆 JSON 备份格式。")
             val format = root["format"]?.jsonPrimitive?.contentOrNull.orEmpty().lowercase()
             val data = (root["data"] as? JsonObject) ?: root
@@ -303,7 +307,7 @@ class LanSyncEngine(
 
         fun parsePcBackupJson(rawJson: String): ParsedPcBackupSnapshot {
             val root = runCatching {
-                Json { ignoreUnknownKeys = true }.parseToJsonElement(rawJson).jsonObject
+                com.qiyi.companion.data.QiYiJson.Loose.parseToJsonElement(rawJson).jsonObject
             }.getOrNull() ?: return ParsedPcBackupSnapshot(emptyList(), emptyList(), emptyList())
 
             val data = (root["data"] as? JsonObject) ?: root

@@ -113,7 +113,8 @@ data class BackupConversation(
     val compactedUpToMessageId: Long = 0L,
     val compactedAt: Long = 0L,
     val createdAt: Long = 0L,
-    val updatedAt: Long = 0L
+    val updatedAt: Long = 0L,
+    val mode: String = "agent"
 )
 
 @Serializable
@@ -451,7 +452,8 @@ object BackupCodec {
                     it.compactedUpToMessageId,
                     it.compactedAt,
                     it.createdAt,
-                    it.updatedAt
+                    it.updatedAt,
+                    it.mode
                 )
             },
             messages = payload.messages.map {
@@ -623,7 +625,8 @@ object BackupCodec {
                     it.compactedUpToMessageId,
                     it.compactedAt,
                     it.createdAt,
-                    it.updatedAt
+                    it.updatedAt,
+                    it.mode
                 )
             },
             messages = envelope.messages.map {

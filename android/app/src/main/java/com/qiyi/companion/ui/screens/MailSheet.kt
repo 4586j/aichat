@@ -16,7 +16,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -121,7 +121,7 @@ fun MailDraftSheet(
                         .onFailure { viewModel.notify("未检测到可用邮件客户端，内容已保存到本地草稿箱。") }
                 },
                 icon = {
-                    Icon(Icons.Default.Send, contentDescription = null, tint = garden.paperCard, modifier = Modifier.size(14.dp))
+                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, tint = garden.paperCard, modifier = Modifier.size(14.dp))
                 }
             )
         }

@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
+import com.qiyi.companion.data.network.QiYiHttp
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
@@ -26,7 +27,7 @@ data class ClippedWebPage(
  * Fetches a web page URL and extracts clean readable Markdown/text paragraphs.
  */
 class WebClipper(
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+    private val httpClient: OkHttpClient = QiYiHttp.newBuilder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)

@@ -80,7 +80,7 @@ object QiYiPackCodec {
     private const val MAX_PACK_ENTRIES = 250
     private const val MAX_PACK_BYTES = 8 * 1024 * 1024
 
-    private val json = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
+    private val json = com.qiyi.companion.data.QiYiJson.Pretty
 
     fun exportPackZip(
         packName: String,

@@ -66,5 +66,6 @@ node ./node_modules/playwright/cli.js test tests/user-journey-simulation.spec.mj
 ```
 
 - **两级测试门禁**：子任务开发期仅跑相关模块专项测试，无需每次跑全量；特性全部子任务收官交付前，必须跑全量单元测试与真实用户全链路模拟测试。
+- **按改动范围选测（风险分级）**：涉及安全/密室/审批/工具白名单、Prompt 拼接与外部输入隔离、网络流式/TTS/并发锁、文本清洗/检索排序、或 Agent/陪伴人设逻辑改动时，须对照 [CONSTRAINTS.md](CONSTRAINTS.md) 的「改动范围 → 测试方法选型矩阵」补选对应专项方法（模糊/负向、间接注入、混沌故障注入、蜕变/属性测试；大改或发版前按需叠加源码变异、轨迹/RAG/裁判或红队评测），严禁仅凭常规单测放行高风险改动。
 - **测试产物清理与数据保护**：Playwright 测试后须清理 `test-reports/`、`test-results/`、`playwright-report/` 及 `data/` 下非必要测试快照（如 `data/pet-scale-review/`、`data/pet-*.png`、`data/pet-cadence-profile.jsonl`）；**严禁误删** `data/agent.sqlite`（含 `-wal`/`-shm`）、`data/model-key.local`、`data/music-cache/`。
 - **Git 协同与推送**：开发前运行 `git status` 检查工作区；特性收官全量验证通过后按 Conventional Commits（`feat(...)`/`fix(...)`/`docs(...)` 等）提交，并推送至 `git push origin main`。

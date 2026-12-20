@@ -17,7 +17,7 @@ private data class KnowledgeTagStoreData(
  * 2. Per-conversation scoped knowledge retrieval tags (empty = search entire library)
  */
 class KnowledgeTagStore(private val storeFile: File? = null) {
-    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val json = com.qiyi.companion.data.QiYiJson.WithDefaults
     private val lock = Any()
     private var state: KnowledgeTagStoreData = load()
 

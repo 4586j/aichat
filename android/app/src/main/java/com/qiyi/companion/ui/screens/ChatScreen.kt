@@ -8,6 +8,7 @@ import android.speech.RecognizerIntent
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.qiyi.companion.data.QiYiRepository
+import com.qiyi.companion.data.media.CloudTtsProtocol
 import com.qiyi.companion.data.media.GardenCardImageExporter
 import com.qiyi.companion.data.media.VoiceAssistantEngine
 import com.qiyi.companion.data.chat.ChatDraft
@@ -19,7 +20,13 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -85,7 +92,7 @@ import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.ShortText
+import androidx.compose.material.icons.automirrored.filled.ShortText
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material3.AlertDialog
@@ -108,6 +115,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.foundation.gestures.scrollBy
@@ -123,10 +131,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -161,6 +172,8 @@ import com.qiyi.companion.data.media.AvatarImageHelper
 import com.qiyi.companion.data.media.musicSourceLabel
 import com.qiyi.companion.data.media.StickerCard
 import com.qiyi.companion.data.media.StickerCatalog
+import com.qiyi.companion.data.media.VaultStickerCard
+import com.qiyi.companion.data.vault.VaultSticker
 import com.qiyi.companion.data.network.AgentPlanState
 import com.qiyi.companion.data.usage.UsageAnalytics
 import com.qiyi.companion.ui.QiYiViewModel
@@ -178,6 +191,8 @@ import com.qiyi.companion.ui.theme.LocalGardenColors
 import com.qiyi.companion.ui.theme.SeasonalComposerCornerOverlay
 import com.qiyi.companion.ui.theme.SeasonalComposerTopStrip
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
@@ -212,17 +227,25 @@ fun ChatScreen(
     val highlightedMessageId by viewModel.highlightedMessageId.collectAsStateWithLifecycle()
     val messageVersionSummaries by viewModel.messageVersionSummaries.collectAsStateWithLifecycle()
     val messageRunMetrics by viewModel.messageRunMetrics.collectAsStateWithLifecycle()
-    val currentStream by viewModel.streaming.collectAsStateWithLifecycle()
-    val streaming = if (currentStream.conversationId == activeConversationId) currentStream else StreamingState()
+    val isStreamingActive by remember(viewModel, activeConversationId) {
+        viewModel.streaming
+            .map { it.isStreaming && it.conversationId == activeConversationId }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
     val quotaCheckpoint by viewModel.quotaCheckpoint.collectAsStateWithLifecycle()
     val drafts by viewModel.drafts.collectAsStateWithLifecycle()
     val draftsReady by viewModel.draftsReady.collectAsStateWithLifecycle()
     val preparingTurns by viewModel.preparingTurns.collectAsStateWithLifecycle()
-    val draftKey = ChatDraft.key(activeConversationId, activePersonaId)
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val isCompanionMode = viewModel.isCompanionModeActive(activeConversation, activePersonaId)
+    val draftKey = ChatDraft.key(
+        activeConversationId,
+        activePersonaId,
+        if (viewModel.isVaultPersona(activePersonaId)) QiYiRepository.MODE_CHAT else settings.chatMode
+    )
     val draft = drafts[draftKey]?.text.orEmpty()
     val draftAttachments = drafts[draftKey]?.attachments.orEmpty()
     val canEdit = draftsReady && activePersonaId != null && draftKey !in preparingTurns
-    val settings by viewModel.settings.collectAsStateWithLifecycle()
     val contextUsage by viewModel.contextUsage.collectAsStateWithLifecycle()
     val isCompacting by viewModel.isCompacting.collectAsStateWithLifecycle()
     val pendingApprovals by viewModel.pendingApprovals.collectAsStateWithLifecycle()
@@ -286,6 +309,38 @@ fun ChatScreen(
     val isRecordingAudio by voiceEngine.isRecordingAudio.collectAsStateWithLifecycle()
     var isTranscribingAudio by remember { mutableStateOf(false) }
     val speakingMessageId by voiceEngine.speakingMessageId.collectAsStateWithLifecycle()
+    val ttsPlayingKey by viewModel.ttsPlayingKey.collectAsStateWithLifecycle()
+    val ttsLoadingKey by viewModel.ttsLoadingKey.collectAsStateWithLifecycle()
+
+    var autoPlayInitialized by remember(activeConversationId) { mutableStateOf(false) }
+    var lastAutoPlayedMessageId by remember(activeConversationId) { mutableStateOf<Long?>(null) }
+    LaunchedEffect(activeConversationId, messages.lastOrNull()?.id, isStreamingActive, settings.ttsAutoPlay, settings.hasTtsApiKey) {
+        val lastMsg = messages.lastOrNull()
+        if (!autoPlayInitialized) {
+            lastAutoPlayedMessageId = lastMsg?.id
+            autoPlayInitialized = true
+            return@LaunchedEffect
+        }
+        if (isStreamingActive || lastMsg == null) return@LaunchedEffect
+        if (lastMsg.role == "assistant" && lastMsg.id != lastAutoPlayedMessageId) {
+            lastAutoPlayedMessageId = lastMsg.id
+            if (settings.ttsAutoPlay && settings.hasTtsApiKey && CloudTtsProtocol.sanitizeTextForSpeech(lastMsg.content).isNotEmpty()) {
+                val segs = if (lastMsg.content.contains("|||")) {
+                    lastMsg.content.split(Regex("""\s*\|\|\|\s*""")).map { it.trim() }.filter { it.isNotEmpty() }
+                } else {
+                    listOf(lastMsg.content)
+                }
+                val firstVoiceIdx = segs.indexOfFirst { CloudTtsProtocol.sanitizeTextForSpeech(it).isNotEmpty() }
+                val autoKey = if (settings.ttsVoiceMode == "voice_only" && firstVoiceIdx >= 0) "msg:${lastMsg.id}:$firstVoiceIdx" else "msg:${lastMsg.id}"
+                val autoText = if (settings.ttsVoiceMode == "voice_only" && firstVoiceIdx >= 0) segs[firstVoiceIdx] else lastMsg.content
+                viewModel.playCloudTts(
+                    key = autoKey,
+                    rawText = autoText,
+                    personaId = lastMsg.senderPersonaId ?: activePersona?.id
+                )
+            }
+        }
+    }
 
     val speechActivityLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -529,7 +584,9 @@ fun ChatScreen(
     val listState = androidx.compose.runtime.key(draftKey) { rememberLazyListState() }
     var followLatest by remember(draftKey) { mutableStateOf(true) }
     val dragging by listState.interactionSource.collectIsDraggedAsState()
-    val showScrollToBottom = (!followLatest && listState.canScrollForward) || hasNewer
+    val showScrollToBottom by remember(listState, hasNewer) {
+        derivedStateOf { (!followLatest && listState.canScrollForward) || hasNewer }
+    }
     LaunchedEffect(listState, dragging, hasNewer, highlightedMessageId) {
         if (dragging) followLatest = false
         else snapshotFlow { listState.canScrollForward }.collect { more ->
@@ -584,7 +641,7 @@ fun ChatScreen(
             .background(garden.paper)
             .imePadding()
     ) {
-        // 1. Compact Floating iOS-Squircle Persona Picker + 当前状态 + 群聊 Strip
+        // 1. Compact Floating iOS-Squircle Persona Picker + 陪伴/Agent Mode Switch + Utility Strip
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
@@ -594,10 +651,14 @@ fun ChatScreen(
             shadowElevation = 0.8.dp,
             border = BorderStroke(0.7.dp, garden.lineSoft)
         ) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -733,25 +794,85 @@ fun ChatScreen(
                 }
 
                 Spacer(Modifier.width(8.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                // Two-segment Mode Switch: 陪伴 | Agent
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = garden.paperDeep.copy(alpha = 0.72f),
+                    border = BorderStroke(0.7.dp, garden.lineSoft)
                 ) {
-                    GardenWindowButton(
-                        text = "模型",
-                        primary = showModelSwitchSheet,
-                        onClick = { showModelSwitchSheet = true }
-                    )
-                    GardenWindowButton(
-                        text = "状态",
-                        primary = showChatStateDrawer,
-                        onClick = { showChatStateDrawer = !showChatStateDrawer }
-                    )
-                    GardenWindowButton(
-                        text = "群聊",
-                        onClick = onOpenGroupDialog
-                    )
+                    Row(
+                        modifier = Modifier.padding(2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        val chatActive = !isGroup && isCompanionMode
+                        val agentActive = !isGroup && !isCompanionMode
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable {
+                                    tickHaptic()
+                                    viewModel.switchChatMode(QiYiRepository.MODE_CHAT)
+                                },
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (chatActive) garden.bamboo else Color.Transparent
+                        ) {
+                            Text(
+                                text = "陪伴",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (chatActive) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (chatActive) garden.paperCard else garden.muted,
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp)
+                            )
+                        }
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable {
+                                    tickHaptic()
+                                    viewModel.switchChatMode(QiYiRepository.MODE_AGENT)
+                                },
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (agentActive) garden.bamboo else Color.Transparent
+                        ) {
+                            Text(
+                                text = "Agent",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (agentActive) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (agentActive) garden.paperCard else garden.muted,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
                 }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                GardenWindowButton(
+                    text = if (settings.ttsVoiceMode == "voice_only") "纯语音" else "语音",
+                    primary = settings.ttsVoiceMode == "voice_only",
+                    onClick = { viewModel.toggleVoiceMode() }
+                )
+                GardenWindowButton(
+                    text = "模型",
+                    primary = showModelSwitchSheet,
+                    onClick = { showModelSwitchSheet = true }
+                )
+                GardenWindowButton(
+                    text = "状态",
+                    primary = showChatStateDrawer,
+                    onClick = { showChatStateDrawer = !showChatStateDrawer }
+                )
+                GardenWindowButton(
+                    text = "群聊",
+                    onClick = onOpenGroupDialog
+                )
+            }
             }
         }
 
@@ -768,7 +889,11 @@ fun ChatScreen(
             val activeFeatures = buildList {
                 if (settings.musicEnabled) add("音乐")
                 if (settings.stickerEnabled) add("表情")
-                if (settings.toolsEnabled) add("工具")
+                if (isCompanionMode) {
+                    if (settings.companionHelperEnabled) add("陪伴小助手")
+                } else if (settings.toolsEnabled) {
+                    add("工具")
+                }
             }.ifEmpty { listOf("纯对话") }
 
             Surface(
@@ -934,7 +1059,56 @@ fun ChatScreen(
 
                     HorizontalDivider(color = garden.lineSoft, modifier = Modifier.padding(horizontal = 10.dp))
 
-                    // Section C: Reply Linkage
+                    // Section C: Reply Linkage (+ Companion Helper toggle in Companion Mode)
+                    if (isCompanionMode) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { viewModel.setCompanionHelperEnabled(!settings.companionHelperEnabled) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "陪伴小助手（听歌 · 算账 · 后台查资料）",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = garden.ink,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = if (viewModel.isVaultPersona(activePersona?.id)) {
+                                        "密室仅开纯本地离线轻工具，严禁联网"
+                                    } else {
+                                        "顺手办生活小事，遇查询自动派只读子代理"
+                                    },
+                                    fontSize = 10.sp,
+                                    color = garden.muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (settings.companionHelperEnabled) garden.bambooSoft else garden.paperDeep,
+                                border = BorderStroke(
+                                    0.7.dp,
+                                    if (settings.companionHelperEnabled) garden.bamboo.copy(alpha = 0.5f) else garden.lineSoft
+                                )
+                            ) {
+                                Text(
+                                    text = if (settings.companionHelperEnabled) "已开启" else "已关闭",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (settings.companionHelperEnabled) garden.bamboo else garden.muted,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = garden.lineSoft, modifier = Modifier.padding(horizontal = 10.dp))
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1100,7 +1274,7 @@ fun ChatScreen(
                         ) { Text("查看更早的消息", color = garden.bamboo) }
                     }
                 }
-                if (windowReady && messages.isEmpty() && !streaming.isStreaming) {
+                if (windowReady && messages.isEmpty() && !isStreamingActive) {
                     item(key = "welcome") {
                         val followUpCard = remember(
                             memories,
@@ -1127,6 +1301,7 @@ fun ChatScreen(
                             persona = activePersona,
                             effectiveModel = effectiveModel,
                             isGroup = isGroup,
+                            isCompanionVault = isCompanionMode,
                             followUpCard = if (isGroup) null else followUpCard,
                             onDismissFollowUp = { viewModel.dismissFollowUpToday() },
                             onOpenQuickSetup = { showQuickSetupWizard = true },
@@ -1135,25 +1310,38 @@ fun ChatScreen(
                     }
                 }
 
-                items(messages, key = { it.id }) { msg ->
+                items(
+                    items = messages,
+                    key = { it.id },
+                    contentType = { msg ->
+                        when {
+                            msg.role == "user" -> "user"
+                            settings.ttsVoiceMode == "voice_only" && msg.role == "assistant" -> "assistant_voice"
+                            else -> "assistant"
+                        }
+                    }
+                ) { msg ->
                     val senderRole = msg.senderPersonaId?.let { personaMap[it] } ?: activePersona
                     val isHighlighted = highlightedMessageId == msg.id
-                    val highlightBg by animateColorAsState(
-                        targetValue = if (isHighlighted) garden.bambooSoft.copy(alpha = 0.55f) else Color.Transparent,
-                        label = "searchJumpHighlightBg"
-                    )
-                    val highlightBorder by animateColorAsState(
-                        targetValue = if (isHighlighted) garden.bamboo.copy(alpha = 0.7f) else Color.Transparent,
-                        label = "searchJumpHighlightBorder"
-                    )
-                    Box(
-                        modifier = Modifier
+                    val boxModifier = if (isHighlighted) {
+                        val highlightBg by animateColorAsState(
+                            targetValue = garden.bambooSoft.copy(alpha = 0.55f),
+                            label = "searchJumpHighlightBg"
+                        )
+                        val highlightBorder by animateColorAsState(
+                            targetValue = garden.bamboo.copy(alpha = 0.7f),
+                            label = "searchJumpHighlightBorder"
+                        )
+                        Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(16.dp))
                             .background(highlightBg)
-                            .border(if (isHighlighted) 1.dp else 0.dp, highlightBorder, RoundedCornerShape(16.dp))
-                            .padding(if (isHighlighted) 6.dp else 0.dp)
-                    ) {
+                            .border(1.dp, highlightBorder, RoundedCornerShape(16.dp))
+                            .padding(6.dp)
+                    } else {
+                        Modifier.fillMaxWidth()
+                    }
+                    Box(modifier = boxModifier) {
                     MessageBubble(
                         message = msg,
                         speakerName = msg.senderName?.ifBlank { null } ?: senderRole?.name ?: "望舒",
@@ -1163,7 +1351,9 @@ fun ChatScreen(
                         onRemember = { viewModel.rememberFromChat(msg.content) },
                         onShowMemories = { ids -> recalled = (msg.senderPersonaId ?: activeConversation?.personaId) to ids },
                         onCopy = {
-                            val cleanCopy = DocumentExporter.stripActionTagsForDisplay(msg.content).ifBlank { msg.content }
+                            val cleanCopy = DocumentExporter.stripActionTagsForDisplay(msg.content)
+                                .ifBlank { msg.content }
+                                .replace(Regex("""\s*\|\|\|\s*"""), "\n")
                             clipboard.setText(AnnotatedString(cleanCopy))
                             viewModel.notify("已复制到剪贴板")
                         },
@@ -1172,7 +1362,7 @@ fun ChatScreen(
                         runMetrics = messageRunMetrics[msg.id],
                         onSwitchVersion = { delta -> viewModel.switchMessageVersion(msg.id, delta) },
                         onRetry = if (msg.role == "user" && msg.id == messages.lastOrNull()?.id &&
-                            !streaming.isStreaming && draftKey !in preparingTurns && quotaCheckpoint == null
+                            !isStreamingActive && draftKey !in preparingTurns && quotaCheckpoint == null
                         ) ({ viewModel.retryLastQuestion(msg) }) else null,
                         onWriteMail = {
                             val title = activeConversation?.title?.ifBlank { "栖忆对谈摘录" } ?: "栖忆对谈摘录"
@@ -1198,6 +1388,7 @@ fun ChatScreen(
                         currentPlayingTrackId = musicState.currentTrack?.id,
                         isMusicPlaying = musicState.isPlaying,
                         resolveMusicBatch = { batchId -> viewModel.resolveMusicPickBatch(batchId) },
+                        resolveVaultSticker = { id -> viewModel.findVaultSticker(id) },
                         onPlayMusicCandidate = { track, batch -> viewModel.playCandidateTrack(track, batch) },
                         resolveMessagePlan = { msgId -> viewModel.getMessagePlan(msgId) },
                         onSaveExport = { safeFilename ->
@@ -1219,9 +1410,30 @@ fun ChatScreen(
                                 viewModel.notify("未找到导出文件：$safeFilename")
                             }
                         },
-                        isSpeaking = speakingMessageId == msg.id,
+                        isSpeaking = speakingMessageId == msg.id || ttsPlayingKey == "msg:${msg.id}" || ttsLoadingKey == "msg:${msg.id}",
                         onToggleSpeak = {
-                            voiceEngine.toggleSpeak(msg.id, msg.content) { err -> viewModel.notify(err) }
+                            if (settings.hasTtsApiKey) {
+                                voiceEngine.stopSpeaking()
+                                viewModel.playCloudTts(
+                                    key = "msg:${msg.id}",
+                                    rawText = msg.content,
+                                    personaId = msg.senderPersonaId ?: senderRole?.id ?: activePersona?.id
+                                )
+                            } else {
+                                voiceEngine.toggleSpeak(msg.id, msg.content) { err -> viewModel.notify(err) }
+                            }
+                        },
+                        voiceMode = settings.ttsVoiceMode,
+                        ttsPlayingKey = ttsPlayingKey,
+                        ttsLoadingKey = ttsLoadingKey,
+                        hideReasoning = isCompanionMode || viewModel.isVaultPersona(msg.senderPersonaId ?: senderRole?.id ?: activePersona?.id),
+                        onPlayCloudTtsSegment = { segKey, segText ->
+                            voiceEngine.stopSpeaking()
+                            viewModel.playCloudTts(
+                                key = segKey,
+                                rawText = segText,
+                                personaId = msg.senderPersonaId ?: senderRole?.id ?: activePersona?.id
+                            )
                         },
                         onArchiveToKnowledge = { viewModel.archiveMessageToKnowledge(msg) },
                         onEditResend = { editingUserMessage = msg },
@@ -1289,10 +1501,12 @@ fun ChatScreen(
                     }
                 }
 
-                if (streaming.isStreaming) {
+                if (isStreamingActive) {
                     item(key = "streaming") {
-                        StreamingBubble(
-                            streaming = streaming,
+                        LiveStreamingBubbleSlot(
+                            viewModel = viewModel,
+                            activeConversationId = activeConversationId,
+                            hideReasoning = isCompanionMode || viewModel.isVaultPersona(activePersona?.id),
                             onStop = { viewModel.stopGeneration() }
                         )
                     }
@@ -1382,7 +1596,7 @@ fun ChatScreen(
         )
         val sendBgColor by animateColorAsState(
             targetValue = when {
-                streaming.isStreaming -> garden.cinnabar
+                isStreamingActive -> garden.cinnabar
                 canSend -> garden.bamboo
                 else -> garden.paperDeep
             },
@@ -1620,7 +1834,11 @@ fun ChatScreen(
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     Text(
-                                        text = if (isGroup) "在群聊中发言，可用 @角色名 点名回复…" else "问问${activePersona?.name ?: "望舒"}，或聊聊今天的想法…",
+                                        text = when {
+                                            isGroup -> "在群聊中发言，可用 @角色名 点名回复…"
+                                            isCompanionMode -> "和${activePersona?.name ?: "望舒"}说点什么…"
+                                            else -> "向${activePersona?.name ?: "望舒"}下达任务，支持工具、联网与书阁检索…"
+                                        },
                                         style = MaterialTheme.typography.bodyMedium.copy(
                                             fontSize = 15.5.sp,
                                             lineHeight = 23.sp
@@ -1628,7 +1846,11 @@ fun ChatScreen(
                                         color = garden.muted
                                     )
                                     Text(
-                                        text = "对话保存在本地 · 换行继续写，轻触右下角发送",
+                                        text = if (isCompanionMode) {
+                                            "陪伴模式 · 对话保存在本地，无任务工具干扰"
+                                        } else {
+                                            "Agent 模式 · 支持多步工具调用与审批"
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = garden.muted.copy(alpha = 0.66f)
                                     )
@@ -1766,13 +1988,14 @@ fun ChatScreen(
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
                                         Icon(
-                                            imageVector = Icons.Default.ShortText,
+                                            imageVector = Icons.AutoMirrored.Filled.ShortText,
                                             contentDescription = "快捷短语",
                                             modifier = Modifier.size(17.dp),
                                             tint = garden.ink
                                         )
                                     }
                                 }
+                                if (!isCompanionMode) {
                                 Surface(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(999.dp))
@@ -1803,6 +2026,7 @@ fun ChatScreen(
                                         )
                                     }
                                 }
+                                }
                             }
 
                             Row(
@@ -1829,9 +2053,9 @@ fun ChatScreen(
                                     modifier = Modifier
                                         .size(40.dp)
                                         .clip(CircleShape)
-                                        .clickable(enabled = streaming.isStreaming || canSend) {
+                                        .clickable(enabled = isStreamingActive || canSend) {
                                             tickHaptic()
-                                            if (streaming.isStreaming) {
+                                            if (isStreamingActive) {
                                                 viewModel.stopGeneration()
                                             } else {
                                                 viewModel.sendDraft(draftKey)
@@ -1839,10 +2063,10 @@ fun ChatScreen(
                                         },
                                     shape = CircleShape,
                                     color = sendBgColor,
-                                    shadowElevation = if (streaming.isStreaming || canSend) 2.dp else 0.dp
+                                    shadowElevation = if (isStreamingActive || canSend) 2.dp else 0.dp
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
-                                        if (streaming.isStreaming) {
+                                        if (isStreamingActive) {
                                             Icon(
                                                 imageVector = Icons.Default.Stop,
                                                 contentDescription = "停止生成",
@@ -2751,17 +2975,27 @@ private fun WelcomeCard(
     persona: PersonaEntity?,
     effectiveModel: String,
     isGroup: Boolean,
+    isCompanionVault: Boolean = false,
     followUpCard: CompanionFollowUpCard? = null,
     onDismissFollowUp: () -> Unit = {},
     onOpenQuickSetup: () -> Unit = {},
     onSelectPrompt: (String) -> Unit = {}
 ) {
     val garden = LocalGardenColors.current
-    val starterPrompts = remember(isGroup) {
-        if (isGroup) {
-            listOf("大家来聊聊今天的灵感", "帮我从不同角度分析一件事", "一起头脑风暴个方案")
+    val starterPrompts = remember(isGroup, isCompanionVault) {
+        when {
+            isCompanionVault -> emptyList()
+            isGroup -> listOf("大家来聊聊今天的灵感", "帮我从不同角度分析一件事", "一起头脑风暴个方案")
+            else -> listOf("帮我理清一个复杂方案", "联网查最新资讯并总结", "帮我检索书阁里的笔记", "写一个实用的小应用")
+        }
+    }
+    val greetingBubbles = remember(persona?.greeting, isCompanionVault) {
+        val raw = persona?.greeting.orEmpty().trim()
+        if (isCompanionVault) {
+            val parts = raw.split(Regex("""\s*\|\|\|\s*""")).map { it.trim() }.filter { it.isNotEmpty() }
+            if (parts.isNotEmpty()) parts else listOf("今天想聊点什么呀？")
         } else {
-            listOf("帮我理清一件事", "陪我随便聊聊近况", "写一段简洁有温度的话", "帮我检索书阁里的笔记")
+            emptyList()
         }
     }
 
@@ -2778,30 +3012,62 @@ private fun WelcomeCard(
         )
         Spacer(Modifier.height(16.dp))
         Text(
-            text = if (isGroup) "多角色雅集群聊" else "你好，我是${persona?.name ?: "望舒"}",
+            text = when {
+                isGroup -> "多角色雅集群聊"
+                isCompanionVault -> persona?.name ?: "私密空间"
+                else -> "${persona?.name ?: "望舒"} · Agent 助理"
+            },
             fontFamily = FontFamily.Serif,
             fontWeight = FontWeight.Bold,
             fontSize = 25.sp,
             lineHeight = 32.sp,
             color = garden.ink
         )
-        Spacer(Modifier.height(6.dp))
-        Text(
-            text = if (isGroup) {
-                "每位角色都将使用各自的人设与专属模型回应，可用 @角色名 点名发言。"
-            } else {
-                persona?.greeting.orEmpty().ifBlank { "今天想聊点什么？可以随口聊聊近况，也可以一起把一件事理清楚。" }
-            },
-            style = MaterialTheme.typography.bodyMedium.copy(
-                fontSize = 15.sp,
-                lineHeight = 23.sp
-            ),
-            color = garden.muted
-        )
+        Spacer(Modifier.height(10.dp))
+        if (greetingBubbles.isNotEmpty()) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(7.dp),
+                horizontalAlignment = Alignment.Start
+            ) {
+                greetingBubbles.forEach { bubbleText ->
+                    Surface(
+                        modifier = Modifier.widthIn(max = 280.dp),
+                        shape = RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp, bottomEnd = 14.dp, bottomStart = 4.dp),
+                        color = garden.paperCard,
+                        border = BorderStroke(0.7.dp, garden.lineSoft)
+                    ) {
+                        Text(
+                            text = bubbleText,
+                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, lineHeight = 22.sp),
+                            color = garden.text,
+                            modifier = Modifier.padding(horizontal = 13.dp, vertical = 9.dp)
+                        )
+                    }
+                }
+            }
+        } else {
+            Text(
+                text = if (isGroup) {
+                    "每位角色都将使用各自的人设与专属模型回应，可用 @角色名 点名发言。"
+                } else {
+                    persona?.greeting.orEmpty().ifBlank { "今天想聊点什么？可以随口聊聊近况，也可以一起把一件事理清楚。" }
+                },
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    fontSize = 15.sp,
+                    lineHeight = 23.sp
+                ),
+                color = garden.muted
+            )
+        }
 
-        Spacer(Modifier.height(20.dp))
+        if (starterPrompts.isNotEmpty()) {
+            Spacer(Modifier.height(20.dp))
+        } else {
+            Spacer(Modifier.height(12.dp))
+        }
 
-        // Gemini-style quick starter prompt chips
+        // Gemini-style quick starter prompt chips (hidden for private companion vault personas)
+        if (starterPrompts.isNotEmpty()) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             starterPrompts.chunked(2).forEach { rowItems ->
                 Row(
@@ -2830,6 +3096,7 @@ private fun WelcomeCard(
                     }
                 }
             }
+        }
         }
 
         if (followUpCard != null) {
@@ -2922,12 +3189,18 @@ private fun MessageBubble(
     currentPlayingTrackId: String? = null,
     isMusicPlaying: Boolean = false,
     resolveMusicBatch: (String) -> List<MusicTrackEntity> = { emptyList() },
+    resolveVaultSticker: (String) -> VaultSticker? = { null },
     onPlayMusicCandidate: (MusicTrackEntity, List<MusicTrackEntity>) -> Unit = { _, _ -> },
     resolveMessagePlan: (Long) -> AgentPlanState? = { null },
     onSaveExport: (String) -> Unit = {},
     onShareExport: (String) -> Unit = {},
     isSpeaking: Boolean = false,
     onToggleSpeak: () -> Unit = {},
+    voiceMode: String = "normal",
+    ttsPlayingKey: String? = null,
+    ttsLoadingKey: String? = null,
+    hideReasoning: Boolean = false,
+    onPlayCloudTtsSegment: (String, String) -> Unit = { _, _ -> },
     onArchiveToKnowledge: () -> Unit = {},
     onEditResend: () -> Unit = {},
     onShareCardImage: () -> Unit = {}
@@ -3077,18 +3350,25 @@ private fun MessageBubble(
                 val stepCount = remember(message.toolTrace) {
                     message.toolTrace.lines().count { it.isNotBlank() }
                 }
+                val hasSubAgent = remember(message.toolTrace) {
+                    message.toolTrace.contains("ask_agent_helper")
+                }
                 ReasoningBlock(
                     reasoning = message.toolTrace,
                     expanded = toolExpanded,
                     onToggle = { toolExpanded = !toolExpanded },
-                    title = "工具调用过程 · ${stepCount} 步",
-                    icon = Icons.Default.Build,
-                    accentColor = garden.gold
+                    title = if (hideReasoning) {
+                        if (hasSubAgent) "后台小助理已核查 · 点开查看" else "顺手协助了 ${stepCount} 项 · 点开核对"
+                    } else {
+                        "工具调用过程 · ${stepCount} 步"
+                    },
+                    icon = if (hideReasoning) Icons.Default.AutoAwesome else Icons.Default.Build,
+                    accentColor = if (hideReasoning) garden.bamboo else garden.gold
                 )
                 Spacer(Modifier.height(8.dp))
             }
 
-            if (message.reasoning.isNotBlank()) {
+            if (!hideReasoning && message.reasoning.isNotBlank()) {
                 ReasoningBlock(
                     reasoning = message.reasoning,
                     expanded = reasoningExpanded,
@@ -3099,29 +3379,111 @@ private fun MessageBubble(
                 Spacer(Modifier.height(8.dp))
             }
 
-            // Full-width unboxed typography straight on the warm Xuan-paper canvas
+            // Full-width unboxed typography straight on the warm Xuan-paper canvas (or stacked WeChat bubbles when using `|||`)
             val displayMarkdown = remember(message.content) {
                 DocumentExporter.stripActionTagsForDisplay(message.content).ifBlank { message.content }
             }
-            SelectionContainer(modifier = Modifier.fillMaxWidth()) {
+            val companionBubbles = remember(displayMarkdown) {
+                if (displayMarkdown.contains("|||")) {
+                    displayMarkdown.split(Regex("""\s*\|\|\|\s*""")).map { it.trim() }.filter { it.isNotEmpty() }
+                } else {
+                    emptyList()
+                }
+            }
+            val voiceSegments = remember(displayMarkdown, companionBubbles) {
+                if (companionBubbles.isNotEmpty()) companionBubbles else listOf(displayMarkdown)
+            }
+            val useWechatVoiceBars = voiceMode == "voice_only" &&
+                CloudTtsProtocol.sanitizeTextForSpeech(displayMarkdown).isNotEmpty()
+
+            if (useWechatVoiceBars) {
                 val clipboard = LocalClipboardManager.current
-                GardenMarkdownText(
-                    markdown = displayMarkdown,
-                    textColor = garden.text,
-                    isOnDarkBubble = false,
-                    onCopyCode = { code ->
-                        clipboard.setText(AnnotatedString(code))
-                    },
-                    onCopyText = onCopyRichText,
-                    onSaveHtmlAsMiniApp = onSaveHtmlAsMiniApp
-                )
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalAlignment = Alignment.Start
+                ) {
+                    voiceSegments.forEachIndexed { idx, segText ->
+                        val segKey = "msg:${message.id}:$idx"
+                        if (CloudTtsProtocol.sanitizeTextForSpeech(segText).isEmpty()) {
+                            GardenMarkdownText(
+                                markdown = segText,
+                                textColor = garden.text,
+                                isOnDarkBubble = false,
+                                onCopyCode = { code -> clipboard.setText(AnnotatedString(code)) },
+                                onCopyText = onCopyRichText,
+                                onSaveHtmlAsMiniApp = onSaveHtmlAsMiniApp
+                            )
+                        } else {
+                            WechatVoiceBarItem(
+                                segKey = segKey,
+                                text = segText,
+                                isDark = isDark,
+                                isPlaying = ttsPlayingKey == segKey,
+                                isLoading = ttsLoadingKey == segKey,
+                                onTogglePlay = { onPlayCloudTtsSegment(segKey, segText) },
+                                onCopyCode = { code -> clipboard.setText(AnnotatedString(code)) },
+                                onCopyRichText = onCopyRichText,
+                                onSaveHtmlAsMiniApp = onSaveHtmlAsMiniApp
+                            )
+                        }
+                    }
+                }
+            } else {
+                SelectionContainer(modifier = Modifier.fillMaxWidth()) {
+                    val clipboard = LocalClipboardManager.current
+                    if (companionBubbles.size > 1) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalAlignment = Alignment.Start
+                        ) {
+                            companionBubbles.forEach { part ->
+                                Surface(
+                                    modifier = Modifier.widthIn(max = 312.dp),
+                                    shape = RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp, bottomEnd = 14.dp, bottomStart = 4.dp),
+                                    color = garden.paperCard,
+                                    border = BorderStroke(0.7.dp, garden.lineSoft)
+                                ) {
+                                    Box(modifier = Modifier.padding(horizontal = 13.dp, vertical = 9.dp)) {
+                                        GardenMarkdownText(
+                                            markdown = part,
+                                            textColor = garden.text,
+                                            isOnDarkBubble = false,
+                                            onCopyCode = { code -> clipboard.setText(AnnotatedString(code)) },
+                                            onCopyText = onCopyRichText,
+                                            onSaveHtmlAsMiniApp = onSaveHtmlAsMiniApp
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        GardenMarkdownText(
+                            markdown = companionBubbles.firstOrNull() ?: displayMarkdown,
+                            textColor = garden.text,
+                            isOnDarkBubble = false,
+                            onCopyCode = { code ->
+                                clipboard.setText(AnnotatedString(code))
+                            },
+                            onCopyText = onCopyRichText,
+                            onSaveHtmlAsMiniApp = onSaveHtmlAsMiniApp
+                        )
+                    }
+                }
             }
 
             if (message.stickerId.isNotBlank()) {
-                val sticker = StickerCatalog.findById(message.stickerId)
-                if (sticker != null) {
+                val vaultSticker = resolveVaultSticker(message.stickerId)
+                if (vaultSticker != null) {
                     Spacer(Modifier.height(8.dp))
-                    StickerCard(sticker = sticker, size = 76.dp)
+                    VaultStickerCard(sticker = vaultSticker, size = 104.dp)
+                } else {
+                    val sticker = StickerCatalog.findById(message.stickerId)
+                    if (sticker != null) {
+                        Spacer(Modifier.height(8.dp))
+                        StickerCard(sticker = sticker, size = 76.dp)
+                    }
                 }
             }
 
@@ -3415,8 +3777,23 @@ private fun MessageBubble(
 }
 
 @Composable
+private fun LiveStreamingBubbleSlot(
+    viewModel: QiYiViewModel,
+    activeConversationId: String?,
+    hideReasoning: Boolean = false,
+    onStop: () -> Unit
+) {
+    val currentStream by viewModel.streaming.collectAsStateWithLifecycle()
+    val streaming = if (currentStream.conversationId == activeConversationId) currentStream else StreamingState()
+    if (streaming.isStreaming) {
+        StreamingBubble(streaming = streaming, hideReasoning = hideReasoning, onStop = onStop)
+    }
+}
+
+@Composable
 private fun StreamingBubble(
     streaming: StreamingState,
+    hideReasoning: Boolean = false,
     onStop: () -> Unit
 ) {
     val garden = LocalGardenColors.current
@@ -3448,7 +3825,11 @@ private fun StreamingBubble(
                 color = garden.bambooSoft
             ) {
                 Text(
-                    text = streaming.statusHint.ifBlank { if (streaming.content.isBlank()) "思考中…" else "回应中…" },
+                    text = if (hideReasoning) {
+                        if (streaming.statusHint.startsWith("正在帮你")) streaming.statusHint else "对方正在输入…"
+                    } else {
+                        streaming.statusHint.ifBlank { if (streaming.content.isBlank()) "思考中…" else "回应中…" }
+                    },
                     fontSize = 10.5.sp,
                     fontWeight = FontWeight.Medium,
                     color = garden.bamboo,
@@ -3457,7 +3838,7 @@ private fun StreamingBubble(
             }
         }
 
-        if (streaming.plan.steps.isNotEmpty()) {
+        if (!hideReasoning && streaming.plan.steps.isNotEmpty()) {
             AgentPlanCard(
                 plan = streaming.plan,
                 collapsible = true,
@@ -3466,7 +3847,7 @@ private fun StreamingBubble(
             Spacer(Modifier.height(8.dp))
         }
 
-        if (streaming.toolTrace.isNotBlank()) {
+        if (!hideReasoning && streaming.toolTrace.isNotBlank()) {
             val stepCount = streaming.toolTrace.lines().count { it.isNotBlank() }
             ReasoningBlock(
                 reasoning = streaming.toolTrace,
@@ -3479,7 +3860,7 @@ private fun StreamingBubble(
             Spacer(Modifier.height(8.dp))
         }
 
-        if (streaming.reasoning.isNotBlank()) {
+        if (!hideReasoning && streaming.reasoning.isNotBlank()) {
             ReasoningBlock(
                 reasoning = streaming.reasoning,
                 expanded = reasoningExpanded,
@@ -3491,15 +3872,48 @@ private fun StreamingBubble(
         }
 
         if (streaming.content.isNotBlank()) {
-            GardenMarkdownText(
-                markdown = streaming.content,
-                textColor = garden.text,
-                isOnDarkBubble = false,
-                isStreaming = true
-            )
+            val streamParts = remember(streaming.content) {
+                if (streaming.content.contains("|||")) {
+                    streaming.content.split(Regex("""\s*\|\|\|\s*""")).map { it.trim() }.filter { it.isNotEmpty() }
+                } else {
+                    emptyList()
+                }
+            }
+            if (streamParts.size > 1) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalAlignment = Alignment.Start
+                ) {
+                    streamParts.forEach { part ->
+                        Surface(
+                            modifier = Modifier.widthIn(max = 312.dp),
+                            shape = RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp, bottomEnd = 14.dp, bottomStart = 4.dp),
+                            color = garden.paperCard,
+                            border = BorderStroke(0.7.dp, garden.lineSoft)
+                        ) {
+                            Box(modifier = Modifier.padding(horizontal = 13.dp, vertical = 9.dp)) {
+                                GardenMarkdownText(
+                                    markdown = part,
+                                    textColor = garden.text,
+                                    isOnDarkBubble = false,
+                                    isStreaming = true
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                GardenMarkdownText(
+                    markdown = streamParts.firstOrNull() ?: streaming.content,
+                    textColor = garden.text,
+                    isOnDarkBubble = false,
+                    isStreaming = true
+                )
+            }
         } else {
             Text(
-                text = streaming.statusHint.ifBlank { "正在组织回复…" },
+                text = if (hideReasoning) "对方正在输入…" else streaming.statusHint.ifBlank { "正在组织回复…" },
                 style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, lineHeight = 24.sp),
                 color = garden.muted
             )
@@ -4053,3 +4467,142 @@ private fun UserQuestionCard(
         }
     }
 }
+
+@Composable
+private fun WechatVoiceBarItem(
+    segKey: String,
+    text: String,
+    isDark: Boolean,
+    isPlaying: Boolean,
+    isLoading: Boolean,
+    onTogglePlay: () -> Unit,
+    onCopyCode: (String) -> Unit,
+    onCopyRichText: (String, String) -> Unit,
+    onSaveHtmlAsMiniApp: (String, String) -> Unit
+) {
+    val garden = LocalGardenColors.current
+    var showTranscript by remember(segKey) { mutableStateOf(false) }
+    val seconds = remember(text) { CloudTtsProtocol.estimateVoiceSeconds(text) }
+    val barWidthDp = remember(seconds) {
+        (104f + seconds.coerceAtMost(30) * 5.2f).coerceAtMost(248f).dp
+    }
+    val bubbleBg = if (isDark) Color(0xFF2F6B3E) else Color(0xFF95EC69)
+    val bubbleBorder = if (isDark) Color(0x5595EC69) else Color(0x382D7620)
+    val bubbleInk = if (isDark) Color(0xFFEAF7EA) else Color(0xFF172713)
+
+    val wavePhase = if (isPlaying) {
+        val transition = rememberInfiniteTransition(label = "wechat_voice_wave")
+        transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 3f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1050),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "wave_step"
+        ).value
+    } else {
+        3f
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+        horizontalAlignment = Alignment.Start
+    ) {
+        Surface(
+            modifier = Modifier
+                .width(barWidthDp)
+                .widthIn(min = 100.dp, max = 256.dp)
+                .clip(RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp, bottomEnd = 12.dp, bottomStart = 4.dp))
+                .clickable(onClick = onTogglePlay),
+            shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp, bottomEnd = 12.dp, bottomStart = 4.dp),
+            color = bubbleBg,
+            border = BorderStroke(if (isPlaying) 1.4.dp else 0.8.dp, if (isPlaying) garden.bamboo else bubbleBorder),
+            shadowElevation = if (isPlaying) 2.dp else 0.5.dp
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Canvas(modifier = Modifier.size(18.dp)) {
+                    val centerY = size.height / 2f
+                    val dotX = size.width * 0.22f
+                    drawCircle(
+                        color = bubbleInk,
+                        radius = size.minDimension * 0.085f,
+                        center = Offset(dotX, centerY)
+                    )
+                    val arc1Alpha = if (!isPlaying || wavePhase >= 0.8f) 1f else 0.22f
+                    val arc2Alpha = if (!isPlaying || wavePhase >= 1.8f) 1f else 0.22f
+                    val r1 = size.minDimension * 0.28f
+                    drawArc(
+                        color = bubbleInk.copy(alpha = arc1Alpha),
+                        startAngle = -42f,
+                        sweepAngle = 84f,
+                        useCenter = false,
+                        topLeft = Offset(dotX - r1, centerY - r1),
+                        size = Size(r1 * 2f, r1 * 2f),
+                        style = Stroke(width = 1.9.dp.toPx(), cap = StrokeCap.Round)
+                    )
+                    val r2 = size.minDimension * 0.47f
+                    drawArc(
+                        color = bubbleInk.copy(alpha = arc2Alpha),
+                        startAngle = -42f,
+                        sweepAngle = 84f,
+                        useCenter = false,
+                        topLeft = Offset(dotX - r2, centerY - r2),
+                        size = Size(r2 * 2f, r2 * 2f),
+                        style = Stroke(width = 1.9.dp.toPx(), cap = StrokeCap.Round)
+                    )
+                }
+                Text(
+                    text = if (isLoading) "合成中…" else "${seconds}″",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = bubbleInk
+                )
+            }
+        }
+
+        Surface(
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .clickable { showTranscript = !showTranscript },
+            shape = RoundedCornerShape(999.dp),
+            color = garden.paperCard,
+            border = BorderStroke(0.7.dp, garden.lineSoft)
+        ) {
+            Text(
+                text = if (showTranscript) "收起文字" else "转文字",
+                style = MaterialTheme.typography.labelSmall,
+                color = garden.muted,
+                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+            )
+        }
+
+        AnimatedVisibility(visible = showTranscript) {
+            Surface(
+                modifier = Modifier.widthIn(max = 316.dp),
+                shape = RoundedCornerShape(10.dp),
+                color = garden.paperCard,
+                border = BorderStroke(0.7.dp, garden.lineSoft)
+            ) {
+                Box(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    SelectionContainer {
+                        GardenMarkdownText(
+                            markdown = text,
+                            textColor = garden.text,
+                            isOnDarkBubble = false,
+                            onCopyCode = onCopyCode,
+                            onCopyText = onCopyRichText,
+                            onSaveHtmlAsMiniApp = onSaveHtmlAsMiniApp
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+

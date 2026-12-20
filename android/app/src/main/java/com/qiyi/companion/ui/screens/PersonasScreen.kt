@@ -56,6 +56,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.qiyi.companion.data.db.PersonaEntity
 import com.qiyi.companion.data.media.AvatarImageHelper
 import com.qiyi.companion.ui.QiYiViewModel
+import com.qiyi.companion.ui.theme.GardenConfirmDialog
+import com.qiyi.companion.ui.theme.GardenFormField
 import com.qiyi.companion.ui.theme.GardenSealAvatar
 import com.qiyi.companion.ui.theme.GardenTagPill
 import com.qiyi.companion.ui.theme.GardenWindowButton
@@ -234,6 +236,19 @@ fun PersonasScreen(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                 )
                             }
+                            if (role.voiceId.isNotBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = garden.bambooSoft
+                                ) {
+                                    Text(
+                                        text = "专属音色",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = garden.bamboo,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
                             if (role.tone.isNotBlank()) {
                                 Text(
                                     text = role.tone,
@@ -311,7 +326,7 @@ fun PersonasScreen(
             isFetchingModels = isFetchingModels,
             onFetchModels = { viewModel.fetchModels() },
             onDismiss = { showEditorDialog = false },
-            onSave = { name, desc, tone, greeting, prompt, avatar, model ->
+            onSave = { name, desc, tone, greeting, prompt, avatar, model, voiceId ->
                 viewModel.savePersona(
                     existingId = editingPersona?.id,
                     name = name,
@@ -320,7 +335,8 @@ fun PersonasScreen(
                     greeting = greeting,
                     systemPrompt = prompt,
                     avatar = avatar,
-                    model = model
+                    model = model,
+                    voiceId = voiceId
                 ) {
                     showEditorDialog = false
                 }
@@ -329,25 +345,11 @@ fun PersonasScreen(
     }
 
     deletingPersona?.let { target ->
-        AlertDialog(
-            onDismissRequest = { deletingPersona = null },
-            title = { Text("删除角色「${target.name}」？") },
-            text = { Text("该角色及其本地对话记录将被一并移除，此操作无法撤销。") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        viewModel.deletePersona(target)
-                        deletingPersona = null
-                    }
-                ) {
-                    Text("确认删除", color = MaterialTheme.colorScheme.error)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { deletingPersona = null }) {
-                    Text("取消")
-                }
-            }
+        GardenConfirmDialog(
+            title = "删除角色「${target.name}」？",
+            message = "该角色及其本地对话记录将被一并移除，此操作无法撤销。",
+            onConfirm = { viewModel.deletePersona(target); deletingPersona = null },
+            onDismiss = { deletingPersona = null }
         )
     }
 }
@@ -359,7 +361,7 @@ private fun PersonaEditorDialog(
     isFetchingModels: Boolean,
     onFetchModels: () -> Unit,
     onDismiss: () -> Unit,
-    onSave: (name: String, desc: String, tone: String, greeting: String, prompt: String, avatar: String, model: String) -> Unit
+    onSave: (name: String, desc: String, tone: String, greeting: String, prompt: String, avatar: String, model: String, voiceId: String) -> Unit
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
@@ -370,6 +372,7 @@ private fun PersonaEditorDialog(
     var systemPrompt by remember(initial) { mutableStateOf(initial?.systemPrompt.orEmpty()) }
     var avatar by remember(initial) { mutableStateOf(initial?.avatar.orEmpty().ifBlank { "🌿" }) }
     var model by remember(initial) { mutableStateOf(initial?.model.orEmpty()) }
+    var voiceId by remember(initial) { mutableStateOf(initial?.voiceId.orEmpty()) }
 
     val avatarPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
@@ -422,49 +425,13 @@ private fun PersonaEditorDialog(
                         )
                     }
                 }
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("角色名称 *") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = description,
-                    onValueChange = { description = it },
-                    label = { Text("一句话简介") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = tone,
-                    onValueChange = { tone = it },
-                    label = { Text("说话语气") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = greeting,
-                    onValueChange = { greeting = it },
-                    label = { Text("开场白") },
-                    maxLines = 3,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = systemPrompt,
-                    onValueChange = { systemPrompt = it },
-                    label = { Text("人设提示词 (System Prompt) *") },
-                    minLines = 3,
-                    maxLines = 6,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = model,
-                    onValueChange = { model = it },
-                    label = { Text("专属模型（留空则跟随默认模型）") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                GardenFormField(value = name, onValueChange = { name = it }, label = "角色名称 *")
+                GardenFormField(value = description, onValueChange = { description = it }, label = "一句话简介")
+                GardenFormField(value = tone, onValueChange = { tone = it }, label = "说话语气")
+                GardenFormField(value = greeting, onValueChange = { greeting = it }, label = "开场白", singleLine = false, maxLines = 3)
+                GardenFormField(value = systemPrompt, onValueChange = { systemPrompt = it }, label = "人设提示词 (System Prompt) *", singleLine = false, minLines = 3, maxLines = 6)
+                GardenFormField(value = model, onValueChange = { model = it }, label = "专属模型（留空则跟随默认模型）")
+                GardenFormField(value = voiceId, onValueChange = { voiceId = it }, label = "专属复刻音色 ID (voiceId · 选填)", placeholder = "硅基流动 speech:xxx / MiniMax voice_id / Fish reference_id")
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -497,7 +464,7 @@ private fun PersonaEditorDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onSave(name, description, tone, greeting, systemPrompt, avatar, model) },
+                onClick = { onSave(name, description, tone, greeting, systemPrompt, avatar, model, voiceId) },
                 enabled = name.isNotBlank() && systemPrompt.isNotBlank()
             ) {
                 Text("保存")

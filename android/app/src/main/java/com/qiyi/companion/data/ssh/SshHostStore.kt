@@ -7,7 +7,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.json.Json
+import com.qiyi.companion.data.QiYiJson
 import java.util.UUID
 
 @Serializable
@@ -42,18 +42,33 @@ class SshHostStore(
     context: Context,
     private val prefs: SecurePreferences
 ) {
-    private val storePrefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val json = Json {
-        ignoreUnknownKeys = true
-        encodeDefaults = true
-    }
+    private val appContext = context.applicationContext ?: context
+    private val storePrefs by lazy { appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
+    private val json = QiYiJson.WithDefaults
+    private val loadLock = Any()
+    @Volatile
+    private var loaded = false
 
-    private val _hosts = MutableStateFlow(readHostsInternal())
+    private val _hosts = MutableStateFlow<List<SshHostProfile>>(emptyList())
     val hosts: StateFlow<List<SshHostProfile>> = _hosts.asStateFlow()
 
-    fun listHosts(): List<SshHostProfile> = _hosts.value
+    fun ensureLoaded() {
+        if (loaded) return
+        synchronized(loadLock) {
+            if (!loaded) {
+                _hosts.value = readHostsInternal()
+                loaded = true
+            }
+        }
+    }
+
+    fun listHosts(): List<SshHostProfile> {
+        ensureLoaded()
+        return _hosts.value
+    }
 
     fun findHost(idOrAlias: String): SshHostProfile? {
+        ensureLoaded()
         val needle = idOrAlias.trim()
         if (needle.isEmpty()) return null
         return _hosts.value.firstOrNull { it.id == needle }
@@ -74,6 +89,7 @@ class SshHostStore(
         privateKey: String? = null,
         passphrase: String? = null
     ): SshHostProfile {
+        ensureLoaded()
         val cleanHost = host.trim()
         require(cleanHost.isNotEmpty()) { "主机地址不能为空。" }
         val cleanUser = username.trim().ifEmpty { "root" }
@@ -127,6 +143,7 @@ class SshHostStore(
     }
 
     fun deleteHost(hostId: String) {
+        ensureLoaded()
         prefs.deleteSshSecret(passwordSecretKey(hostId))
         prefs.deleteSshSecret(privateKeySecretKey(hostId))
         prefs.deleteSshSecret(passphraseSecretKey(hostId))
@@ -135,6 +152,7 @@ class SshHostStore(
     }
 
     fun updateTrustedFingerprint(hostId: String, fingerprint: String) {
+        ensureLoaded()
         val updated = _hosts.value.map {
             if (it.id == hostId) it.copy(trustedFingerprint = fingerprint, lastConnectedAt = System.currentTimeMillis())
             else it
@@ -143,6 +161,7 @@ class SshHostStore(
     }
 
     fun markConnected(hostId: String) {
+        ensureLoaded()
         val updated = _hosts.value.map {
             if (it.id == hostId) it.copy(lastConnectedAt = System.currentTimeMillis()) else it
         }
@@ -150,6 +169,7 @@ class SshHostStore(
     }
 
     fun resetTrustedFingerprint(hostId: String) {
+        ensureLoaded()
         val updated = _hosts.value.map {
             if (it.id == hostId) it.copy(trustedFingerprint = "") else it
         }

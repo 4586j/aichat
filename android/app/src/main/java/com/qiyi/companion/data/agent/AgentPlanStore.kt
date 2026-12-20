@@ -32,7 +32,7 @@ private data class PersistedPlansPayload(
  * keyed by `MessageEntity.id` (`message_plans_cache.json`, LRU capped at 100 messages).
  */
 class AgentPlanStore(private val appFilesDir: File?) {
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = com.qiyi.companion.data.QiYiJson.Loose
     private val cache = LinkedHashMap<Long, AgentPlanState>()
     private var loaded = false
 

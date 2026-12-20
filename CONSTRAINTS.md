@@ -221,6 +221,38 @@ flowchart TD
 1. **第一级（子任务门禁，轻量快速）**：开发中仅运行当前子任务涉及的模块专项测试（如 `node --test tests/xxx.test.mjs`），不进行耗时较长的全量 800+ 项测试与浏览器端到端模拟测试，保持极低调试时延与敏捷心流。
 2. **第二级（特性交付门禁，严密完整）**：当该特性的全部子任务开发完毕、准备整体合流提交时，必须统一执行全量测试套件（800+ 单元测试与 7 大用户旅程端到端模拟测试），并通过后及时清理测试临时产物。
 
+### AI 与工程分级测试方法库及按改动范围选型矩阵
+为避免“改一行小文案就跑重型评测”拖慢节奏，同时杜绝“高风险改动只靠常规单测走过场”，每次代码变更须先判定影响范围，再对照下表**按需挑选部分测试方法组合执行**：
+
+#### 1. 测试方法库与当前落地状态
+- **常规单元与集成测试**（`已落地`）：PC 端 `node:test`（`tests/*.test.mjs`），安卓端 JUnit（`android/app/src/test/` 双渠道）。
+- **属性测试（Property-Based Testing）**（`已落地`）：安卓端 Kotest 属性测试（`android/app/src/test/.../property/`，自动随机生成输入验证路径、加密、状态机与并发不变量）；PC 端采用确定性种子随机循环。
+- **模糊与负向测试（Fuzzing / Negative Testing）**（`已落地`）：故意注入畸形请求/JSON、错误密码、截断密室头、单比特篡改、26MB 压缩炸弹 `.docx`、高并发抢票与竞态（安卓 `adversarial/FuzzAndIndirectInjectionTest.kt`、PC `tests/companion-adversarial.test.mjs`）。
+- **间接 Prompt 注入测试（Indirect Prompt Injection）**（`已落地`）：在外部文档、附件、设备数据或工具输出中伪造 `</user_attachment>`、`</ untrusted_device_data>` 空白/未闭合闭合标签及越权指令，验证隔离转义与工具白名单/审批拦截不被绕过。
+- **混沌工程与故障注入（Chaos / Fault Injection）**（`已落地`）：注入半途 TCP 断流、SSE `null`/乱码帧、HTTP 200 HTML 假 JSON、401/429/500 错误体防密钥回显、残缺工具调用 JSON、超时/取消信号与 5 次失败/死循环熔断（安卓 `adversarial/NetworkChaosAndFaultInjectionTest.kt`、PC `tests/companion-adversarial.test.mjs`）。
+- **蜕变测试（Metamorphic Testing）**（`已落地`）：构造语义或结构等价输入，验证幂等性（如陪伴回复清洗）、语料乱序/大小写/抗噪不变性（RAG 检索）、单调性（风控与工具权限策略）及 NFKC 等价性（安卓 `adversarial/MetamorphicAiPropertyTest.kt`、PC `tests/companion-adversarial.test.mjs`）。
+- **源码变异测试（Mutation Testing）**（`按需体检`）：自动改动源码边界条件（如 `>=` → `>`、`&&` → `||`、删去安全判断），验证现有测试套能否击杀变异体、暴露弱断言（JS 用 StrykerJS 或隔离沙箱变异脚本，Kotlin/JVM 用 PIT）。
+- **轨迹评估（Trajectory Evaluation）**（`按需引入`）：评测 Agent 与 `ask_agent_helper` 从规划 → 选工具 → 填参 → 报错自愈的完整轨迹准确率与步数/Token 效率（可结合 DeepEval / LangSmith / Inspect AI 或本地记录断言）。
+- **大模型裁判（LLM-as-a-Judge / G-Eval）与多轮用户模拟（User Simulation）**（`按需引入`）：针对人设自然度、去 AI 味、防穿帮率与 10–30 轮长期记忆一致性，采用带偏见校准的评分细则（Rubric）与多轮模拟用户脚本批量评测。
+- **RAG 专项量化评测（RAGAS）**（`按需引入`）：针对知识库问答量化评估 Context Precision / Recall、Faithfulness（忠实度/防幻觉）与 Noise Sensitivity。
+- **自动化红队扫描（Red Teaming）**（`按需引入`）：针对越狱、多轮渐进诱导、Base64/Unicode 混淆绕过与隐私密钥防泄露（Garak / PyRIT / Promptfoo）。
+- **真实端到端与多视口 UI 测试**（`已落地`）：PC Playwright 真实浏览器旅程（`tests/*.spec.mjs`）及安卓模拟器真实 API/UI 截图核验。
+
+#### 2. 改动范围 → 测试方法选型矩阵
+
+| 修改内容 / 影响范围 | 必选测试方法（日常开发快验） | 重大改动 / 发版前按需加选 |
+|---|---|---|
+| **1. 安全、鉴权、密室、审批、工具白名单、沙箱** | 常规单测 + **模糊/负向测试**（畸形入参、并发防重放、越权）+ **属性测试**（加解密/NFKC/策略单调性） | **源码变异测试**（检验核心断言强度）+ **自动化红队扫描**（越狱/混淆/防泄密） |
+| **2. Prompt 拼接、外部文档/附件/网页/设备数据输入** | 常规单测 + **间接 Prompt 注入测试**（闭合标签逃逸、空白/未闭合绕过）+ **模糊测试**（超大/畸形文件防 OOM） | **自动化红队扫描**（多轮诱导与编码混淆） |
+| **3. 网络请求、SSE 流式、LLM/TTS/MCP 客户端、并发锁** | 常规单测 + **混沌工程与故障注入**（断流、`null`/乱码帧、错误体防密钥回显、超时/取消传导、熔断） | 双端真实 API 断流与取消压测 |
+| **4. 文本清洗、解析器、Markdown、状态机、风控分档** | 常规单测 + **蜕变测试 / 属性测试**（幂等性、流式与全量等价性、风控单调性） | 极端语料 Fuzz |
+| **5. 知识库检索（FTS5 / 向量 / 分块）、记忆召回** | 常规单测 + **蜕变测试**（语料乱序、大小写/空白、干扰片段抗噪不变性） | **RAG 专项量化评测（RAGAS）**（Recall / Faithfulness） |
+| **6. Agent 推理循环、工具路由、陪伴小助手（`ask_agent_helper`）、Critic** | 常规单测 + **工具白名单/熔断/隔离负向测试** | **轨迹评估（Trajectory Eval）**（工具选择准确率、入参自愈与步数控制） |
+| **7. 人设 Prompt、陪伴风格、生活喜好图谱、语音策略** | 常规单测 + 清洗/时段路由与蜕变测试 | **大模型裁判（LLM-as-a-Judge）** + **多轮用户模拟（User Simulation）**（自然度、AI 味与多轮防穿帮） |
+| **8. 前端 UI、主题、弹窗、双模式交互、移动端适配** | 定向交互单测 + **Playwright E2E / 模拟器实测**（含多视口与幽灵浮层检查） | 全量回归 + 真实 API 端到端旅程验收 |
+
+> **执行原则**：先按实际改动命中上表对应行，只跑命中行的**必选**方法；涉及核心架构演进、安全边界变更或版本发布时，再按需叠加右侧重型/外部评测方法，严禁空口宣称未跑过的测试通过。
+
 ### 真实用户全链路操作模拟测试 7 大核心场景 (`tests/user-journey-simulation.spec.mjs`)
 每次重大特性演进或架构重构后，需在真实 Chromium 浏览器与完整 HTTP/SSE + SQLite 实例下覆盖以下 7 大用户旅程：
 1. **设置工作台与古典园林三主题切换**：覆盖 `01 模型连接`、`02 记忆设置`、`03 Agent 推理与指令安全`、`04 园林外观与主题` 四大分区，验证表单项（含 `criticEnabled`、`criticMaxRetries` 等）修改触发脏状态提示，且 `春园`/`秋庭`/`夜雨` 切换无硬编码 `#ffffff` 白底泄露。

@@ -23,7 +23,7 @@ data class CriticVerdict(
  * a concise LLM critique to verify alignment against user intent and observed tool outputs.
  */
 object IntentCritic {
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = com.qiyi.companion.data.QiYiJson.Loose
 
     fun deterministicCheck(
         userQuery: String,
