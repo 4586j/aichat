@@ -924,3 +924,134 @@ html[data-garden-theme="night"] {
 
 
 
+
+/* Slash Command Quick-Picker, Hint Bar & /btw Ephemeral Card */
+.slash-palette {
+  margin-bottom: 8px;
+  padding: 6px;
+  max-height: 260px;
+  overflow-y: auto;
+  border-radius: 12px;
+  background: var(--paper-card);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow, 0 8px 24px rgba(0, 0, 0, 0.12));
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.slash-palette[hidden] { display: none; }
+.slash-group-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 6px 8px 2px;
+  letter-spacing: 0.04em;
+}
+.slash-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+.slash-item:hover,
+.slash-item.is-selected {
+  background: var(--paper-soft, var(--bg-soft));
+  border-color: var(--bamboo);
+}
+.slash-item-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.slash-cmd {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--bamboo);
+}
+.slash-alias {
+  font-size: 12px;
+  color: var(--muted);
+}
+.slash-desc {
+  font-size: 12px;
+  color: var(--ink-soft, var(--muted));
+}
+.slash-hint-bar {
+  margin-bottom: 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--paper-card);
+  border: 1px solid var(--line);
+  color: var(--ink-soft, var(--muted));
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.slash-hint-bar[hidden] { display: none; }
+.slash-hint-badge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--paper-soft, var(--bg-soft));
+  border: 1px solid var(--bamboo);
+  color: var(--bamboo);
+  font-weight: 600;
+  font-size: 11.5px;
+}
+.btw-floating-card {
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--paper-card);
+  border: 1px solid var(--bamboo);
+  color: var(--ink);
+  box-shadow: var(--shadow, 0 6px 18px rgba(0, 0, 0, 0.1));
+}
+.btw-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.btw-card-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--paper-soft, var(--bg-soft));
+  color: var(--bamboo);
+  white-space: nowrap;
+}
+.btw-card-q {
+  font-size: 12.5px;
+  color: var(--muted);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.btw-close-btn {
+  background: transparent;
+  border: none;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+.btw-card-body {
+  font-size: 13.5px;
+  line-height: 1.55;
+  max-height: 220px;
+  overflow-y: auto;
+}

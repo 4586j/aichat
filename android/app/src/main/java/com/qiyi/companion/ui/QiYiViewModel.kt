@@ -110,6 +110,13 @@ data class QuotaCheckpointState(
     val reason: String
 )
 
+data class BtwCardState(
+    val question: String,
+    val answer: String = "",
+    val loading: Boolean = false,
+    val error: String = ""
+)
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class QiYiViewModel(
     private val repository: QiYiRepository,
@@ -123,6 +130,12 @@ class QiYiViewModel(
     val musicPositionMs: StateFlow<Long> = musicPlayer.playbackPositionMs
     val ttsPlayingKey: StateFlow<String?> = cloudTtsPlayer.playingKey
     val ttsLoadingKey: StateFlow<String?> = cloudTtsPlayer.loadingKey
+    private val _btwCardState = MutableStateFlow<BtwCardState?>(null)
+    val btwCardState: StateFlow<BtwCardState?> = _btwCardState.asStateFlow()
+
+    fun dismissBtwCard() {
+        _btwCardState.value = null
+    }
 
     private fun <T> kotlinx.coroutines.flow.Flow<T>.uiState(initial: T): StateFlow<T> =
         stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), initial)
@@ -642,6 +655,84 @@ class QiYiViewModel(
         val activeCid = _activeConversationId.value
         val selectedPersona = _activePersonaId.value
         if (text.isEmpty() && attachments.isEmpty()) return
+
+        // Instant / ephemeral client-side slash commands (/btw, /remember, /fork, /compact)
+        val parsedSlash = if (attachments.isEmpty()) {
+            com.qiyi.companion.data.agent.SubAgentRunner.parseSlashCommand(text)
+        } else null
+        if (parsedSlash != null && parsedSlash.id in setOf("btw", "remember", "fork", "compact")) {
+            when (parsedSlash.id) {
+                "btw" -> {
+                    if (parsedSlash.arg.isBlank()) {
+                        notify("用法：/btw <旁白问题>（阅后即焚，不写入聊天记录）")
+                        return
+                    }
+                    if (consumeDraft) updateDraftText("")
+                    _btwCardState.value = BtwCardState(question = parsedSlash.arg, loading = true)
+                    viewModelScope.launch {
+                        runCatching { repository.askBtw(activeCid, selectedPersona, parsedSlash.arg) }
+                            .onSuccess { ans ->
+                                _btwCardState.value = BtwCardState(question = parsedSlash.arg, answer = ans, loading = false)
+                            }
+                            .onFailure { err ->
+                                _btwCardState.value = BtwCardState(question = parsedSlash.arg, loading = false, error = err.message ?: "旁白提问失败。")
+                            }
+                    }
+                    return
+                }
+                "remember" -> {
+                    val pid = activeConversation.value?.personaId ?: selectedPersona
+                    if (pid == null) {
+                        notify("请先选择一位角色。")
+                        return
+                    }
+                    if (repository.isVaultPersona(pid)) {
+                        notify("密室模式为本地离线隐私空间，不支持写入主库长期记忆。")
+                        return
+                    }
+                    if (parsedSlash.arg.isBlank()) {
+                        notify("用法：/remember <内容>（或 /记住 共享：<通用档案>）")
+                        return
+                    }
+                    val currentMode = activeConversation.value?.mode ?: settings.value.chatMode
+                    val parsedMem = com.qiyi.companion.data.knowledge.MemoryLogicEngine.parseRememberScopePrefix(
+                        rawArg = parsedSlash.arg,
+                        isVault = false,
+                        conversationMode = currentMode
+                    )
+                    val scopeLabel = when (parsedMem.scope) {
+                        com.qiyi.companion.data.knowledge.MemoryLogicEngine.SCOPE_SHARED -> "全局共享记忆"
+                        com.qiyi.companion.data.knowledge.MemoryLogicEngine.SCOPE_AGENT -> "Agent 工作记忆"
+                        else -> "角色专属记忆"
+                    }
+                    if (consumeDraft) updateDraftText("")
+                    launchAction("写入长期记忆失败。", { notify("已写入$scopeLabel：${parsedMem.content.take(28)}") }) {
+                        repository.saveMemory(null, pid, "fact", parsedMem.content, 4, false, scope = parsedMem.scope)
+                    }
+                    return
+                }
+                "fork" -> {
+                    val lastMsgId = messageWindow.value.messages.lastOrNull()?.id
+                    if (activeCid == null || lastMsgId == null) {
+                        notify("当前还没有可分叉的对话。")
+                        return
+                    }
+                    if (consumeDraft) updateDraftText("")
+                    branchFromMessage(lastMsgId)
+                    return
+                }
+                "compact" -> {
+                    if (activeCid == null) {
+                        notify("当前还没有可压缩的对话。")
+                        return
+                    }
+                    if (consumeDraft) updateDraftText("")
+                    compactActiveConversation(useAi = true, keepRecentCount = 4)
+                    return
+                }
+            }
+        }
+
         if (generationManager.isGenerating(activeCid)) return notify("当前对话正在回复中，请先停止生成。")
         if (!draftStore.tryBegin(key)) return notify("正在准备对话，请稍候。")
 
@@ -1671,6 +1762,11 @@ class QiYiViewModel(
         toolsEnabled: Boolean? = null
     ) {
         repository.setLinkageFlags(musicEnabled, stickerEnabled, toolsEnabled)
+    }
+
+    fun setAgentSystemPrompt(prompt: String) {
+        repository.setAgentSystemPrompt(prompt)
+        notify(if (prompt.trim().isEmpty()) "已恢复内置 Agent 干活提示词" else "已保存 Agent 专属提示词")
     }
 
     fun setCompanionHelperEnabled(enabled: Boolean) {

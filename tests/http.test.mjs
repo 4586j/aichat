@@ -156,7 +156,7 @@ test('HTTP routes create conversation, knowledge, memories, chat and delete docu
   const imported = await request(app, '/api/documents', { method: 'POST', json: { name: 'tea.txt', data: base64('Jasmine tea is aromatic.') } });
   assert.equal(imported.status, 200);
   const documentId = imported.data.document.id;
-  const memory = await request(app, '/api/memories', { method: 'POST', json: { personaId, content: 'Prefers jasmine tea' } });
+  const memory = await request(app, '/api/memories', { method: 'POST', json: { personaId, content: 'Prefers jasmine tea', scope: 'shared' } });
   assert.equal(memory.status, 200);
   const conversation = await request(app, '/api/conversations', { method: 'POST', json: { personaId } });
   assert.equal(conversation.status, 200);

@@ -163,8 +163,103 @@ const state = {
   selectedMessageIds: new Set(),
   bookmarkRole: 'all',
   activeCanvas: null,
-  availableModels: []
+  availableModels: [],
+  slashSelectedIndex: 0,
+  btwCard: null
 };
+const PC_SLASH_COMMANDS = [
+  { id: 'subagent', group: '工具与调研', cmd: '/subagent', alias: '/调研', desc: '并行拉起 1～3 路只读隔离子代理查证汇总', hint: '输入调研目标，用 | 分隔最多 3 路并行 · 例：/调研 方案A | 方案B', needsNonVault: true, needsHelperOrAgent: true },
+  { id: 'kb', group: '工具与调研', cmd: '/kb', alias: '/书阁', desc: '强制先检索本地书阁再作答', hint: '输入关键词或问题 · 例：/书阁 上下文压缩机制' },
+  { id: 'calc', group: '工具与调研', cmd: '/calc', alias: '/算', desc: '强制走确定性数学沙箱计算器，禁止心算', hint: '输入数学表达式 · 例：/算 (238.5 + 18) / 3' },
+  { id: 'time', group: '工具与调研', cmd: '/time', alias: '/时间', desc: '获取本地精确时间或做日期推算', hint: '留空返回当前精确时间，或输入日期问题 · 例：/时间 距离国庆还有几天' },
+  { id: 'music', group: '工具与调研', cmd: '/music', alias: '/点歌', desc: '强制直达点歌检索', hint: '输入歌名或歌手 · 例：/点歌 周杰伦 晴天', needsMusic: true },
+  { id: 'btw', group: '思维与对话', cmd: '/btw', alias: '/顺便', desc: '无痕旁白快问，带当前上下文但不写入聊天记录', hint: '输入旁白问题，阅后即焚不污染主线 · 例：/顺便 刚刚说的 RRF 是啥' },
+  { id: 'grill', group: '思维与对话', cmd: '/grill', alias: '/追问', desc: '深度反向追问，每次抛 1～2 个关键问题理清边界', hint: '输入你的想法或待决策方案 · 例：/追问 我想重构这套缓存层' },
+  { id: 'plan', group: '思维与对话', cmd: '/plan', alias: '/规划', desc: '只规划不动手：先出分步方案，本轮严禁写操作', hint: '输入任务目标 · 例：/规划 给导出模块加上进度条', agentOnly: true },
+  { id: 'remember', group: '记忆与会话', cmd: '/remember', alias: '/记住', desc: '直接写入当前人设长期记忆（零 Token 消耗）', hint: '输入要记住的偏好或事实 · 例：/记住 我喝奶茶固定三分糖去冰', needsNonVault: true },
+  { id: 'fork', group: '记忆与会话', cmd: '/fork', alias: '/分支', desc: '从当前会话分叉一条平行新对话，保留原线不动', hint: '直接按 Enter 即可分叉当前对话', needsConversation: true }
+];
+function availablePcSlashCommands() {
+  const activeConv = currentConversation();
+  const isGroup = isGroupConversation(activeConv);
+  const personaId = state.personaId;
+  const vault = isVaultPersona(personaId);
+  const isCompanion = !isGroup && (vault || (activeConv ? conversationModeOf(activeConv) === 'chat' : state.chatMode === 'chat'));
+  const helperEnabled = state.data?.settings?.companionHelperEnabled !== false;
+  const musicEnabled = Boolean(state.data?.media?.settings?.musicEnabled);
+  const hasConversation = Boolean(state.conversationId);
+  return PC_SLASH_COMMANDS.filter(item => {
+    if (item.needsNonVault && vault) return false;
+    if (item.agentOnly && (isCompanion || isGroup)) return false;
+    if (item.needsHelperOrAgent && isCompanion && !helperEnabled) return false;
+    if (item.needsMusic && !musicEnabled) return false;
+    if (item.needsConversation && !hasConversation) return false;
+    return true;
+  });
+}
+function matchPcSlashQuery(raw) {
+  const trimmed = String(raw || '').trimStart();
+  if (!trimmed.startsWith('/')) return { mode: 'none', items: [], active: null };
+  const avail = availablePcSlashCommands();
+  const spaceIdx = trimmed.search(/[\s\n]/);
+  if (spaceIdx === -1) {
+    const q = trimmed.slice(1).toLowerCase();
+    const items = avail.filter(item =>
+      !q ||
+      item.cmd.slice(1).toLowerCase().includes(q) ||
+      item.alias.slice(1).toLowerCase().includes(q) ||
+      item.desc.toLowerCase().includes(q)
+    );
+    return { mode: items.length ? 'palette' : 'none', items, active: null };
+  }
+  const token = trimmed.slice(0, spaceIdx).toLowerCase();
+  const active = avail.find(item => item.cmd.toLowerCase() === token || item.alias.toLowerCase() === token) || null;
+  return { mode: active ? 'hint' : 'none', items: [], active };
+}
+function renderSlashOverlayMarkup(draftText) {
+  const m = matchPcSlashQuery(draftText);
+  if (m.mode === 'palette') {
+    const idx = Math.min(Math.max(0, state.slashSelectedIndex), m.items.length - 1);
+    state.slashSelectedIndex = idx;
+    let lastGroup = '';
+    const rows = m.items.map((item, i) => {
+      const groupHtml = item.group !== lastGroup
+        ? `<div class="slash-group-label">${e(item.group)}</div>`
+        : '';
+      lastGroup = item.group;
+      return `${groupHtml}<button type="button" class="slash-item${i === idx ? ' is-selected' : ''}" data-action="pick-slash-cmd" data-id="${e(item.cmd)}" role="option" aria-selected="${i === idx ? 'true' : 'false'}"><span class="slash-item-head"><code class="slash-cmd">${e(item.cmd)}</code><span class="slash-alias">${e(item.alias)}</span></span><span class="slash-desc">${e(item.desc)}</span></button>`;
+    }).join('');
+    return `<div id="slash-palette" class="slash-palette" role="listbox" aria-label="快捷指令选择">${rows}</div><div id="slash-hint-bar" class="slash-hint-bar" hidden></div>`;
+  }
+  if (m.mode === 'hint' && m.active) {
+    return `<div id="slash-palette" class="slash-palette" hidden></div><div id="slash-hint-bar" class="slash-hint-bar"><span class="slash-hint-badge">${e(m.active.cmd)}</span><span>${e(m.active.hint)}</span></div>`;
+  }
+  return `<div id="slash-palette" class="slash-palette" hidden></div><div id="slash-hint-bar" class="slash-hint-bar" hidden></div>`;
+}
+function renderBtwCardMarkup() {
+  const card = state.btwCard;
+  if (!card) return '';
+  return `<div id="btw-floating-card" class="btw-floating-card" role="status" aria-live="polite"><div class="btw-card-head"><span class="btw-card-badge">/btw 无痕旁白</span><span class="btw-card-q">${e(card.question)}</span><button type="button" class="btw-close-btn" data-action="close-btw-card" aria-label="关闭无痕旁白">×</button></div><div class="btw-card-body">${card.loading ? '<span class="muted">正在无痕快答（不会写入聊天记录）…</span>' : card.error ? `<span class="error-inline">${e(card.error)}</span>` : `<div class="plain-text">${e(card.answer)}</div>`}</div></div>`;
+}
+function syncSlashCommandUi() {
+  const host = document.getElementById('slash-overlay-host');
+  const input = document.getElementById('chat-input');
+  if (!host || !input) return;
+  host.innerHTML = renderSlashOverlayMarkup(input.value);
+}
+function applySlashCommand(cmdToken) {
+  const input = document.getElementById('chat-input');
+  if (!input) return;
+  const nextVal = cmdToken === '/fork' ? '/fork' : `${cmdToken} `;
+  input.value = nextVal;
+  const key = currentDraftKey();
+  state.drafts.set(key, nextVal);
+  state.draftVersions.set(key, (state.draftVersions.get(key) || 0) + 1);
+  state.slashSelectedIndex = 0;
+  syncSlashCommandUi();
+  input.focus();
+  input.setSelectionRange(nextVal.length, nextVal.length);
+}
 const main = $('#main');
 const dialog = $('#editor-dialog');
 let dialogState = null;
@@ -821,6 +916,7 @@ function initializeSettingsDraft() {
     agentSecurityLevel: settings.agentSecurityLevel ?? 'standard',
     criticEnabled: settings.criticEnabled ?? true,
     criticMaxRetries: settings.criticMaxRetries ?? 1,
+    agentSystemPrompt: settings.agentSystemPrompt ?? '',
     userAvatar: settings.userAvatar ?? ''
   };
 }
@@ -2336,7 +2432,7 @@ function renderChat() {
         <button type="button" id="chat-composer-show" class="chat-composer-show" data-action="show-composer"${state.composerHidden ? '' : ' hidden'} aria-controls="composer-wrap" aria-expanded="${state.composerHidden ? 'false' : 'true'}" aria-label="展开输入框" title="展开并固定输入框"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg></button>
       </div>
       ${state.conversationId ? renderResumableBanner((state.data?.resumableRuns || []).find(r => r.conversationId === state.conversationId)) : ''}
-      <div id="composer-wrap" class="composer-wrap${state.composerHidden ? ' is-collapsed' : ''}"${state.composerHidden ? ' hidden' : ''}>${errorHTML(state.chatErrors.get(key))}<div class="composer-paperweight"><div class="composer-pw-left"><span>${isGroup && state.narratorMode ? '发送旁白' : companion ? '私聊消息' : 'Agent 指令'}</span><label class="composer-attach-label" title="添加文件或图片附件">${icon('plus')}<span>添加文件</span><input id="chat-file-input" type="file" multiple accept=".txt,.md,.json,.csv,.py,.js,.ts,.html,.css,.sql,.yaml,.yml,.xml,.c,.cpp,.h,.java,.rs,.go,.sh,.bat,.ps1,.log,.docx,.pdf,image/*" style="display:none"></label>${companion ? '' : `<button type="button" class="composer-narrator-btn" data-action="open-chat-url-clip" title="抓取公开网页正文作为本条附件">${icon('external')}<span>添加网址</span></button>`}${isGroup ? `<button type="button" id="composer-narrator-toggle" class="composer-narrator-btn${state.narratorMode ? ' is-active' : ''}" data-action="toggle-narrator" aria-pressed="${state.narratorMode ? 'true' : 'false'}" title="切换为发送场景变化或舞台旁白">旁白模式</button>` : ''}</div><div class="composer-pw-right"><span class="keyboard-hint">Enter 发送 · Shift + Enter 换行</span><span class="touch-hint">换行继续写，轻触发送</span><span id="chat-composer-pin-tag" class="composer-pin-tag"${!state.composerHidden && state.composerPinned ? '' : ' hidden'} title="已固定，滚动消息时不会自动隐藏">已固定</span><button type="button" id="chat-composer-hide" class="composer-hide-btn" data-action="hide-composer" aria-controls="composer-wrap" aria-expanded="${state.composerHidden ? 'false' : 'true'}" aria-label="隐藏输入框" title="隐藏输入框"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg><span>隐藏</span></button></div></div><form id="chat-form" class="composer${isGroup && state.narratorMode ? ' is-narrator' : ''}"><div id="composer-attachments" class="composer-attachments">${renderAttachmentChips(currentAttachments())}</div><label class="sr-only" for="chat-input">${isGroup ? '向群聊发送消息或旁白' : '发送给当前角色的消息'}</label><textarea id="chat-input" name="content" rows="2" maxlength="8000" placeholder="${isGroup ? (state.narratorMode ? '写一段舞台旁白或场景变化（例如：檐外骤雨响起，茶香微散…）' : '在群聊发言，可用 @角色名 指定某个伙伴回应…') : companion ? `和${e(persona?.name || '伙伴')}说点什么…` : `向 ${e(persona?.name || 'Agent')} 下达任务，支持工具调用、检索与文件分析…`}"${disabled(!persona || loading)}>${e(state.drafts.get(key) || '')}</textarea><div class="composer-bottom"><span class="composer-hint">${isGroup ? '群聊内容不会自动写入长期记忆，可手动保存单条' : companion ? '陪伴聊天保存在本地 · 无任务工具干扰' : 'Agent 模式 · 自动按需调用本地工具与知识库'}</span><div class="composer-actions-row">${isGroup && !sendingHere ? `<button type="button" id="group-continue-btn" class="button small btn-scroll" data-action="continue-group-scene"${disabled(loading || Boolean(loadError) || Boolean(state.sending))} title="自己不发言，让角色们顺着当前剧情继续聊一轮">${icon('play')}<span>继续聊</span></button>` : ''}${sendingHere ? `<button class="button small" type="button" data-action="stop-chat"${disabled(state.sending.stopping)}>${state.sending.stopping ? '正在停止…' : '停止生成'}</button>` : `<button class="button primary small" type="submit"${disabled(!persona || loading || Boolean(loadError) || Boolean(state.sending))}>${icon('send')}${state.sending ? '等待回复' : (isGroup && state.narratorMode ? '发旁白' : '发送')}</button>`}</div></div></form></div>
+      <div id="composer-wrap" class="composer-wrap${state.composerHidden ? ' is-collapsed' : ''}"${state.composerHidden ? ' hidden' : ''}>${renderBtwCardMarkup()}<div id="slash-overlay-host">${renderSlashOverlayMarkup(state.drafts.get(key) || '')}</div>${errorHTML(state.chatErrors.get(key))}<div class="composer-paperweight"><div class="composer-pw-left"><span>${isGroup && state.narratorMode ? '发送旁白' : companion ? '私聊消息' : 'Agent 指令'}</span><button type="button" id="composer-slash-btn" class="composer-narrator-btn" data-action="trigger-slash-picker" title="快捷指令（也可直接输入 / 唤起）"><span>/ 指令</span></button><label class="composer-attach-label" title="添加文件或图片附件">${icon('plus')}<span>添加文件</span><input id="chat-file-input" type="file" multiple accept=".txt,.md,.json,.csv,.py,.js,.ts,.html,.css,.sql,.yaml,.yml,.xml,.c,.cpp,.h,.java,.rs,.go,.sh,.bat,.ps1,.log,.docx,.pdf,image/*" style="display:none"></label>${companion ? '' : `<button type="button" class="composer-narrator-btn" data-action="open-chat-url-clip" title="抓取公开网页正文作为本条附件">${icon('external')}<span>添加网址</span></button>`}${isGroup ? `<button type="button" id="composer-narrator-toggle" class="composer-narrator-btn${state.narratorMode ? ' is-active' : ''}" data-action="toggle-narrator" aria-pressed="${state.narratorMode ? 'true' : 'false'}" title="切换为发送场景变化或舞台旁白">旁白模式</button>` : ''}</div><div class="composer-pw-right"><span class="keyboard-hint">Enter 发送 · Shift + Enter 换行</span><span class="touch-hint">换行继续写，轻触发送</span><span id="chat-composer-pin-tag" class="composer-pin-tag"${!state.composerHidden && state.composerPinned ? '' : ' hidden'} title="已固定，滚动消息时不会自动隐藏">已固定</span><button type="button" id="chat-composer-hide" class="composer-hide-btn" data-action="hide-composer" aria-controls="composer-wrap" aria-expanded="${state.composerHidden ? 'false' : 'true'}" aria-label="隐藏输入框" title="隐藏输入框"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg><span>隐藏</span></button></div></div><form id="chat-form" class="composer${isGroup && state.narratorMode ? ' is-narrator' : ''}"><div id="composer-attachments" class="composer-attachments">${renderAttachmentChips(currentAttachments())}</div><label class="sr-only" for="chat-input">${isGroup ? '向群聊发送消息或旁白' : '发送给当前角色的消息'}</label><textarea id="chat-input" name="content" rows="2" maxlength="8000" placeholder="${isGroup ? (state.narratorMode ? '写一段舞台旁白或场景变化（例如：檐外骤雨响起，茶香微散…）' : '在群聊发言，可用 @角色名 指定某个伙伴回应…') : companion ? `和${e(persona?.name || '伙伴')}说点什么…` : `向 ${e(persona?.name || 'Agent')} 下达任务，支持工具调用、检索与文件分析…`}"${disabled(!persona || loading)}>${e(state.drafts.get(key) || '')}</textarea><div class="composer-bottom"><span class="composer-hint">${isGroup ? '群聊内容不会自动写入长期记忆，可手动保存单条' : companion ? '陪伴聊天保存在本地 · 无任务工具干扰' : 'Agent 模式 · 自动按需调用本地工具与知识库'}</span><div class="composer-actions-row">${isGroup && !sendingHere ? `<button type="button" id="group-continue-btn" class="button small btn-scroll" data-action="continue-group-scene"${disabled(loading || Boolean(loadError) || Boolean(state.sending))} title="自己不发言，让角色们顺着当前剧情继续聊一轮">${icon('play')}<span>继续聊</span></button>` : ''}${sendingHere ? `<button class="button small" type="button" data-action="stop-chat"${disabled(state.sending.stopping)}>${state.sending.stopping ? '正在停止…' : '停止生成'}</button>` : `<button class="button primary small" type="submit"${disabled(!persona || loading || Boolean(loadError) || Boolean(state.sending))}>${icon('send')}${state.sending ? '等待回复' : (isGroup && state.narratorMode ? '发旁白' : '发送')}</button>`}</div></div></form></div>
     </section><aside class="chat-aside"${state.activeCanvas ? ' hidden' : ''} aria-label="当前角色与会话信息">
       ${isGroup ? `
         <section class="card card-begonia persona-summary is-group-summary">${gardenLattice}<div class="eyebrow">当前群聊 · ${members.length} 人</div><div class="persona-head-row"><span class="avatar is-group-avatar" aria-hidden="true">群</span><div><h2>${e(title || '情景群聊')}</h2><span class="seal-stamp-red persona-tone">最多 ${e(activeConv.maxAutoTurns || 3)} 人接话</span></div></div><p class="plain-text" title="${e(description)}">${e(description.length > 90 ? description.slice(0,90) + '…' : description)}</p><div class="group-aside-members">${members.map(m => `<span class="pill">${e(m.name)}</span>`).join('')}</div><div style="margin-top:8px">${button('群聊设置', 'edit-group-chat', { kind: 'small btn-scroll' })}</div></section>
@@ -2558,6 +2654,59 @@ async function executeChatTurn({ continueScene = false, targetPersonaId = null }
   const content = continueScene ? '' : (rawDraft.trim() || (initialAttachments.length ? `请查看并分析附件：${initialAttachments.map(a => a.name).join('、')}` : ''));
   if (!continueScene && !content) { $('#chat-input')?.focus(); return; }
   if (continueScene && !isGroup) return;
+
+  // Instant / ephemeral client-side slash commands (/btw, /remember, /fork)
+  if (!continueScene && content.startsWith('/')) {
+    const sm = content.match(/^(\/\S+)(?:\s+([\s\S]*))?$/u);
+    const tok = sm ? sm[1].toLowerCase() : '';
+    const arg = sm ? String(sm[2] || '').trim() : '';
+    if (tok === '/btw' || tok === '/顺便') {
+      if (!arg) { toast('用法：/btw <旁白问题>（阅后即焚，不写入聊天记录）', 'info'); return; }
+      state.drafts.delete(key);
+      state.btwCard = { question: arg, answer: '', loading: true, error: '' };
+      renderPage();
+      try {
+        const res = await api('/chat/btw', 'POST', { conversationId: state.conversationId, personaId: state.personaId, question: arg });
+        state.btwCard = { question: arg, answer: res.answer || '（暂无回复）', loading: false, error: '' };
+      } catch (err) {
+        state.btwCard = { question: arg, answer: '', loading: false, error: err.message || '旁白提问失败。' };
+      }
+      renderPage();
+      return;
+    }
+    if (tok === '/remember' || tok === '/记住') {
+      if (isVaultPersona(state.personaId)) { toast('密室模式为本地离线隐私空间，不支持写入主库长期记忆。', 'error'); return; }
+      if (!arg) { toast('用法：/remember <内容>（或 /记住 共享：<通用档案>）', 'info'); return; }
+      const sharedMatch = arg.match(/^(?:共享|全局|shared|global)\s*[:：]\s*([\s\S]+)$/iu);
+      const agentMatch = arg.match(/^(?:agent|工作|工作台)\s*[:：]\s*([\s\S]+)$/iu);
+      const activeMode = activeConv ? conversationModeOf(activeConv) : state.chatMode;
+      const scope = sharedMatch ? 'shared' : agentMatch ? 'agent' : (activeMode === 'agent' ? 'agent' : 'persona');
+      const memContent = (sharedMatch ? sharedMatch[1] : agentMatch ? agentMatch[1] : arg).trim();
+      const scopeLabel = scope === 'shared' ? '全局共享记忆' : scope === 'agent' ? 'Agent 工作记忆' : '角色专属记忆';
+      try {
+        await api('/memories', 'POST', { personaId: state.personaId, content: memContent, category: 'fact', scope, importance: 0.85, pinned: false });
+        state.drafts.delete(key);
+        toast(`已写入${scopeLabel}：${memContent.slice(0, 32)}`, 'success');
+        await refreshData({ silent: true });
+        renderPage();
+      } catch (err) { toast(err.message || '写入记忆失败。', 'error'); }
+      return;
+    }
+    if (tok === '/fork' || tok === '/分支') {
+      if (!state.conversationId) { toast('当前还没有可分叉的对话。', 'info'); return; }
+      try {
+        const { conversation } = await api(`/conversations/${endpointId(state.conversationId)}/branch`, 'POST', {});
+        state.drafts.delete(key);
+        if (conversation?.id) {
+          state.conversationId = conversation.id;
+          await refreshData({ silent: true });
+          await loadConversation(conversation.id);
+          toast('已从当前对话分叉出新会话，原线保持不变。', 'success');
+        }
+      } catch (err) { toast(err.message || '分叉会话失败。', 'error'); }
+      return;
+    }
+  }
   if (!state.data.settings.model && !(isGroup ? groupMembers(activeConv).length && groupMembers(activeConv).every(m => m.model) : currentPersona()?.model)) {
     state.setupPrompts.add(key);
     state.chatErrors.delete(key);
@@ -2940,15 +3089,25 @@ function openGraphExtraction() {
 function renderMemories() {
   if (state.memoryView === 'graph') return renderGraphPage();
   if (state.memoryView === 'bookmarks') return renderBookmarksPage();
-  const memories = state.data.memories.filter(m => (state.memoryRole === 'all' || m.personaId === state.memoryRole) && (state.memoryStatus === 'all' || m.status === state.memoryStatus)).sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || String(b.reinforcedAt || b.createdAt).localeCompare(String(a.reinforcedAt || a.createdAt)));
+  const memories = state.data.memories.filter(m => {
+    const scope = m.scope || 'persona';
+    const roleMatch = state.memoryRole === 'all'
+      || (state.memoryRole === '__shared__' ? scope === 'shared'
+        : state.memoryRole === '__agent__' ? scope === 'agent'
+        : m.personaId === state.memoryRole && scope === 'persona');
+    return roleMatch && (state.memoryStatus === 'all' || m.status === state.memoryStatus);
+  }).sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || String(b.reinforcedAt || b.createdAt).localeCompare(String(a.reinforcedAt || a.createdAt)));
   return `${heading('记忆', '查看、编辑和整理每个角色保存的记忆。', '记忆管理', `${button('整理维护', 'maintain-memories', { iconName: 'leaf', busy: state.busy.has('maintain') })}${button('手动总结', 'summarize-memories', { iconName: 'spark', busy: !state.data.personas.length })}${button('添加记忆', 'create-memory', { kind: 'primary', iconName: 'plus', busy: !state.data.personas.length })}`)}
     ${memoryViewSwitch()}
     <div class="notice memory-note">${icon('info')}<p>固定记忆不参与自动遗忘；新建或最近确认不足 7 天的条目受保护。低保留分数的旧记忆可被归档，而非删除。归档后不再注入对话，恢复或编辑会刷新确认时间。</p></div>
     ${errorHTML(state.data.settings.lastMemoryError ? `最近一次自动总结未完成：${state.data.settings.lastMemoryError}` : '')}
-    <div class="card filter-bar"><div class="field"><label for="memory-role">所属角色</label><select id="memory-role">${personaOptions(state.memoryRole, { all: true })}</select></div><div class="field"><label for="memory-status">记忆状态</label><select id="memory-status"><option value="active"${selected(state.memoryStatus, 'active')}>活跃记忆</option><option value="archived"${selected(state.memoryStatus, 'archived')}>已归档</option><option value="all"${selected(state.memoryStatus, 'all')}>全部状态</option></select></div><span class="filter-count">当前筛选 · ${memories.length} 条记忆</span></div>
+    <div class="card filter-bar"><div class="field"><label for="memory-role">记忆作用域 / 角色</label><select id="memory-role"><option value="all"${selected(state.memoryRole, 'all')}>全部作用域</option><option value="__shared__"${selected(state.memoryRole, '__shared__')}>全局共享（所有人设 + Agent）</option><option value="__agent__"${selected(state.memoryRole, '__agent__')}>Agent 独立工作记忆</option>${(state.data?.personas || []).map(p => `<option value="${e(p.id)}"${selected(state.memoryRole, p.id)}>${e(p.name)} · 角色专属</option>`).join('')}</select></div><div class="field"><label for="memory-status">记忆状态</label><select id="memory-status"><option value="active"${selected(state.memoryStatus, 'active')}>活跃记忆</option><option value="archived"${selected(state.memoryStatus, 'archived')}>已归档</option><option value="all"${selected(state.memoryStatus, 'all')}>全部状态</option></select></div><span class="filter-count">当前筛选 · ${memories.length} 条记忆</span></div>
     ${memories.length ? `<div class="memory-grid">${memories.map(m => {
       const busy = state.busy.has(`memory:${m.id}`);
-      return `<article class="card memory-card ${m.status === 'archived' ? 'archived' : ''}"><div class="memory-top"><span class="pill">${e(CATEGORIES[m.category] || m.category)}</span>${m.pinned ? '<span class="pill success">固定保留</span>' : ''}${m.status === 'archived' ? '<span class="pill warning">已归档</span>' : ''}<span class="memory-persona">${e(personaName(m.personaId))}</span></div><p class="memory-content plain-text">${e(m.content)}</p><div class="memory-metrics"><span>保留分数 <strong>${e(decimal(m.score))}</strong></span><span>重要性 <strong>${e(decimal(m.importance))}</strong></span><span>置信度 <strong>${e(decimal(m.confidence))}</strong></span></div><details class="memory-detail" data-detail="memory-${e(m.id)}"><summary>来源与记忆轨迹</summary><p class="plain-text">来源：${e(text(m.source) || '未提供')}<br>提及 ${number(m.mentions)} 次 · 引用 ${number(m.accessCount)} 次<br>创建：${e(date(m.createdAt))}<br>最近确认：${e(date(m.reinforcedAt))}<br>最近访问：${e(date(m.lastAccessedAt))}</p></details><div class="card-actions">${button('编辑', 'edit-memory', { id: m.id, kind: 'subtle small', iconName: 'edit', busy })}${button(m.pinned ? '取消固定' : '固定', 'pin-memory', { id: m.id, kind: 'subtle small', iconName: 'pin', busy })}${button(m.status === 'active' ? '归档' : '恢复', 'archive-memory', { id: m.id, kind: 'subtle small', iconName: m.status === 'active' ? 'archive' : 'refresh', busy })}<span class="spacer"></span><button type="button" class="icon-button" data-action="delete-memory" data-id="${e(m.id)}" aria-label="永久删除记忆" title="永久删除"${disabled(busy)}>${icon('trash')}</button></div></article>`;
+      const mScope = m.scope || 'persona';
+      const scopeTag = mScope === 'shared' ? '<span class="pill success">全局共享</span>' : mScope === 'agent' ? '<span class="pill">Agent 工作</span>' : '<span class="pill">角色专属</span>';
+      const supersededTag = m.supersededBy ? '<span class="pill warning">已被新记忆覆盖</span>' : '';
+      return `<article class="card memory-card ${m.status === 'archived' || m.supersededBy ? 'archived' : ''}"><div class="memory-top"><span class="pill">${e(CATEGORIES[m.category] || m.category)}</span>${scopeTag}${m.pinned ? '<span class="pill success">固定保留</span>' : ''}${supersededTag}${m.status === 'archived' ? '<span class="pill warning">已归档</span>' : ''}<span class="memory-persona">${e(mScope === 'shared' ? '全局共享' : mScope === 'agent' ? '栖忆 Agent' : personaName(m.personaId))}</span></div><p class="memory-content plain-text">${e(m.content)}</p><div class="memory-metrics"><span>保留分数 <strong>${e(decimal(m.score))}</strong></span><span>重要性 <strong>${e(decimal(m.importance))}</strong></span><span>置信度 <strong>${e(decimal(m.confidence))}</strong></span></div><details class="memory-detail" data-detail="memory-${e(m.id)}"><summary>来源与记忆轨迹</summary><p class="plain-text">来源：${e(text(m.source) || '未提供')}<br>提及 ${number(m.mentions)} 次 · 引用 ${number(m.accessCount)} 次<br>创建：${e(date(m.createdAt))}<br>最近确认：${e(date(m.reinforcedAt))}<br>最近访问：${e(date(m.lastAccessedAt))}</p></details><div class="card-actions">${button('编辑', 'edit-memory', { id: m.id, kind: 'subtle small', iconName: 'edit', busy })}${button(m.pinned ? '取消固定' : '固定', 'pin-memory', { id: m.id, kind: 'subtle small', iconName: 'pin', busy })}${button(m.status === 'active' ? '归档' : '恢复', 'archive-memory', { id: m.id, kind: 'subtle small', iconName: m.status === 'active' ? 'archive' : 'refresh', busy })}<span class="spacer"></span><button type="button" class="icon-button" data-action="delete-memory" data-id="${e(m.id)}" aria-label="永久删除记忆" title="永久删除"${disabled(busy)}>${icon('trash')}</button></div></article>`;
     }).join('')}</div>` : `<div class="card">${empty('leaf', state.memoryStatus === 'archived' ? '这里还没有归档的记忆' : '记忆会在对话中慢慢生长', state.memoryStatus === 'archived' ? '日后淡忘的条目会留在这里，随时可以恢复。' : '你可以手动添加重要的信息，也可以在对话后使用总结，让模型提炼值得保留的内容。')}</div>`}`;
 }
 async function updateMemory(id, patch) {
@@ -3036,6 +3195,7 @@ function settingsDirtyFromDraft() {
     || ['memoryMessageThreshold','memoryIntervalHours','memoryBudget','agentMaxSteps','agentDuplicateThreshold','agentFailureThreshold','criticMaxRetries'].some(key=>Number(state.settingsDraft[key])!==state.data.settings[key])
     || state.settingsDraft.agentSecurityLevel !== (state.data.settings.agentSecurityLevel ?? 'standard')
     || (state.settingsDraft.criticEnabled === true || state.settingsDraft.criticEnabled === 'true') !== (state.data.settings.criticEnabled ?? true)
+    || (state.settingsDraft.agentSystemPrompt ?? '') !== (state.data.settings.agentSystemPrompt ?? '')
     || (state.settingsDraft.userAvatar ?? '') !== (state.data.settings.userAvatar ?? '');
 }
 function syncUserAvatarSettingsUI() {
@@ -3076,7 +3236,7 @@ function renderSettings() {
   return `${heading('设置', '配置模型、记忆、回复、媒体与邮件服务。', '应用设置', '<button type="button" class="button" data-guide-action="open">配置指南</button>')}${guidesUI.renderEntry()}
     <div class="settings-grid"><form id="settings-form"><section class="card settings-card"><h2><span class="section-number">01</span>模型连接</h2><div class="field"><label for="settings-baseUrl">Base URL <span>OpenAI 兼容服务地址</span></label><input id="settings-baseUrl" type="url" name="baseUrl" required maxlength="500" value="${e(s.baseUrl)}" placeholder="例如：https://api.openai.com/v1" autocomplete="off" spellcheck="false"><small>填写服务文档指定的基础地址，通常以 /v1 结尾。也支持本机部署的兼容服务。</small></div><div class="field"><label for="settings-model">模型名称</label><div class="field-row" style="align-items:center;gap:8px"><input id="settings-model" name="model" maxlength="160" list="settings-model-list" value="${e(s.model)}" placeholder="填写或选择服务商提供的模型 ID" autocomplete="off" spellcheck="false"><datalist id="settings-model-list">${state.availableModels.map(m => `<option value="${e(m)}"></option>`).join('')}</datalist>${button('获取可用模型', 'fetch-settings-models', { kind: 'small btn-scroll', iconName: 'refresh' })}</div></div><div class="field"><label for="settings-intentMode">聊天理解模式</label><select id="settings-intentMode" name="intentMode"><option value="legacy"${selected(s.intentMode, 'legacy')}>兼容模式</option><option value="semantic"${selected(s.intentMode, 'semantic')}>语义模式（试用）</option></select><small>语义模式先分析意图并检索，再生成回答，每轮通常调用模型两次。可随时切回兼容模式。</small></div><div class="field"><label for="settings-musicToolMode">点歌调用方式</label><select id="settings-musicToolMode" name="musicToolMode" aria-describedby="settings-musicToolMode-hint"><option value="tags"${selected(s.musicToolMode, 'tags')}>文本标签（兼容模式）</option><option value="native"${selected(s.musicToolMode, 'native')}>原生工具调用</option></select><small id="settings-musicToolMode-hint">默认使用文本标签，保留现有服务商行为。原生模式需模型支持 tools，每次点歌最多一次检索、两次模型请求；服务错误不会自动切换重试。歌曲始终点击才播放；普通连接测试不验证工具能力。</small></div><div class="field"><label for="settings-apiKey">API Key <span>${apiKeySet ? '服务端已有密钥，不会下发到页面' : '服务端尚无密钥，本地模型可不需要'}</span></label><input id="settings-apiKey" type="password" name="apiKey" maxlength="2000" value="${e(s.apiKey)}" placeholder="留空保留当前密钥" autocomplete="new-password" spellcheck="false"${disabled(s.clearApiKey)}><small id="settings-key-hint" class="${s.clearApiKey?'inline-error':''}">${e(keyIntentHint())}</small></div><label class="checkbox-label"><input id="settings-clearApiKey" name="clearApiKey" type="checkbox"${checked(s.clearApiKey)}>清除本机模型密钥（保存后生效）</label>${notice('空白密钥表示保持原值；清除后不会再使用环境变量中的模型 Key。', '', 'lock')}<div class="card-actions">${button('保存模型配置', 'save-model-settings', { iconName: 'check', busy: state.testBusy || state.settingsSaving })}${button(modelTestLabel(), modelSettingsDirty()?'save-test-settings':'test-settings', { iconName: 'play', busy: state.testBusy || state.settingsSaving, extra:'id="settings-model-test"' })}<span id="settings-model-test-hint" class="micro muted">${e(modelTestHint())}</span></div>${state.testResult ? `<div id="settings-model-result" class="${state.testResult.ok ? 'inline-success' : 'inline-error'}" role="status">${e(state.testResult.message || (state.testResult.ok ? '连接测试成功。' : '连接测试失败。'))}</div>` : ''}</section>
       <section class="card settings-card"><h2><span class="section-number">02</span>记忆设置</h2><div class="field-row"><div class="field"><label for="settings-memoryMessageThreshold">总结消息阈值 <span>条</span></label><input id="settings-memoryMessageThreshold" type="number" name="memoryMessageThreshold" required min="2" max="200" step="1" value="${e(s.memoryMessageThreshold)}"><small>会话中未总结的新消息达到该值时触发。</small></div><div class="field"><label for="settings-memoryIntervalHours">总结时间间隔 <span>小时</span></label><input id="settings-memoryIntervalHours" type="number" name="memoryIntervalHours" required min="1" max="720" step="1" value="${e(s.memoryIntervalHours)}"><small>有新消息且距上次总结达到该间隔时触发。</small></div></div><div class="field"><label for="settings-memoryBudget">每个角色的活跃记忆预算 <span>条</span></label><input id="settings-memoryBudget" type="number" name="memoryBudget" required min="10" max="5000" step="1" value="${e(s.memoryBudget)}"><small>超过预算时优先归档低分记忆。固定或处于保护期的条目可能使数量暂时超出预算，不会强制删除。</small></div></section>
-      <section class="card settings-card"><h2><span class="section-number">03</span>Agent 推理与指令安全</h2><div class="field-row"><div class="field"><label for="settings-agentMaxSteps">最大推理思考轮数 <span>(0-100 轮)</span></label><input id="settings-agentMaxSteps" type="number" name="agentMaxSteps" required min="0" max="100" step="1" value="${e(s.agentMaxSteps ?? 20)}"><small>设置为 0 则关闭多轮循环推演；1～100 允许复杂任务深入思考与多步工具调用。</small></div><div class="field"><label for="settings-agentSecurityLevel">指令安全检测级别</label><select id="settings-agentSecurityLevel" name="agentSecurityLevel"><option value="standard"${selected(s.agentSecurityLevel, 'standard')}>标准模式（敏感/破坏性操作需同意）</option><option value="strict"${selected(s.agentSecurityLevel, 'strict')}>严格模式（所有工具调用均需确认）</option><option value="loose"${selected(s.agentSecurityLevel, 'loose')}>宽松模式（仅高危系统指令需确认）</option></select><small>写文件、删文档、执行终端命令等指令在实际运行前需人工审批确认。</small></div></div><div class="field-row"><div class="field"><label for="settings-agentDuplicateThreshold">连续调用熔断阈值 <span>次</span></label><input id="settings-agentDuplicateThreshold" type="number" name="agentDuplicateThreshold" required min="1" max="20" step="1" value="${e(s.agentDuplicateThreshold ?? 5)}"><small>检测到连续 5 次执行相同参数工具时触发熔断，防止陷入逻辑死循环。</small></div><div class="field"><label for="settings-agentFailureThreshold">连续失败阻断阈值 <span>次</span></label><input id="settings-agentFailureThreshold" type="number" name="agentFailureThreshold" required min="1" max="20" step="1" value="${e(s.agentFailureThreshold ?? 5)}"><small>工具调用连续异常 5 次时阻断重试，强制总结回答避免资源消耗。</small></div></div><div class="field-row"><div class="field"><label for="settings-criticEnabled">回答意图对齐审核器</label><select id="settings-criticEnabled" name="criticEnabled"><option value="true"${selected(String(s.criticEnabled ?? true), 'true')}>开启（回答后核验意图，未通过时自动反思）</option><option value="false"${selected(String(s.criticEnabled ?? true), 'false')}>关闭（直接输出候选回答，响应速度优先）</option></select><small>由独立 Critic 审核模型比对用户意图与工具事实，确保多目标任务不遗漏、数值准确。</small></div><div class="field"><label for="settings-criticMaxRetries">审核未通过时最大反思轮数 <span>(0-2 轮)</span></label><input id="settings-criticMaxRetries" type="number" name="criticMaxRetries" required min="0" max="2" step="1" value="${e(s.criticMaxRetries ?? 1)}"><small>审核判定不符合用户预期时，注入改进建议要求模型重思的上限轮数。</small></div></div></section>
+      <section class="card settings-card"><h2><span class="section-number">03</span>Agent 推理与指令安全</h2><div class="field-row"><div class="field"><label for="settings-agentMaxSteps">最大推理思考轮数 <span>(0-100 轮)</span></label><input id="settings-agentMaxSteps" type="number" name="agentMaxSteps" required min="0" max="100" step="1" value="${e(s.agentMaxSteps ?? 20)}"><small>设置为 0 则关闭多轮循环推演；1～100 允许复杂任务深入思考与多步工具调用。</small></div><div class="field"><label for="settings-agentSecurityLevel">指令安全检测级别</label><select id="settings-agentSecurityLevel" name="agentSecurityLevel"><option value="standard"${selected(s.agentSecurityLevel, 'standard')}>标准模式（敏感/破坏性操作需同意）</option><option value="strict"${selected(s.agentSecurityLevel, 'strict')}>严格模式（所有工具调用均需确认）</option><option value="loose"${selected(s.agentSecurityLevel, 'loose')}>宽松模式（仅高危系统指令需确认）</option></select><small>写文件、删文档、执行终端命令等指令在实际运行前需人工审批确认。</small></div></div><div class="field-row"><div class="field"><label for="settings-agentDuplicateThreshold">连续调用熔断阈值 <span>次</span></label><input id="settings-agentDuplicateThreshold" type="number" name="agentDuplicateThreshold" required min="1" max="20" step="1" value="${e(s.agentDuplicateThreshold ?? 5)}"><small>检测到连续 5 次执行相同参数工具时触发熔断，防止陷入逻辑死循环。</small></div><div class="field"><label for="settings-agentFailureThreshold">连续失败阻断阈值 <span>次</span></label><input id="settings-agentFailureThreshold" type="number" name="agentFailureThreshold" required min="1" max="20" step="1" value="${e(s.agentFailureThreshold ?? 5)}"><small>工具调用连续异常 5 次时阻断重试，强制总结回答避免资源消耗。</small></div></div><div class="field-row"><div class="field"><label for="settings-criticEnabled">回答意图对齐审核器</label><select id="settings-criticEnabled" name="criticEnabled"><option value="true"${selected(String(s.criticEnabled ?? true), 'true')}>开启（回答后核验意图，未通过时自动反思）</option><option value="false"${selected(String(s.criticEnabled ?? true), 'false')}>关闭（直接输出候选回答，响应速度优先）</option></select><small>由独立 Critic 审核模型比对用户意图与工具事实，确保多目标任务不遗漏、数值准确。</small></div><div class="field"><label for="settings-criticMaxRetries">审核未通过时最大反思轮数 <span>(0-2 轮)</span></label><input id="settings-criticMaxRetries" type="number" name="criticMaxRetries" required min="0" max="2" step="1" value="${e(s.criticMaxRetries ?? 1)}"><small>审核判定不符合用户预期时，注入改进建议要求模型重思的上限轮数。</small></div></div><div class="field" style="margin-top:12px"><label for="settings-agentSystemPrompt">Agent 专属工作提示词 <span>选填 · 单聊 Agent 模式不再受陪伴人设语气影响</span></label><textarea id="settings-agentSystemPrompt" name="agentSystemPrompt" rows="3" maxlength="2000" placeholder="留空即使用内置「栖忆 Agent」高效干活提示词；也可补充你的固定工作偏好（例如：结论先行、代码给最小改动、先列风险点）">${e(s.agentSystemPrompt ?? '')}</textarea><small>仅作用于单聊「Agent」模式，陪伴模式与群聊仍保持各自人设不变。</small></div></section>
       <section class="card settings-card garden-controls garden-appearance-card" aria-label="外观与主题设置"><h2><span class="section-number">04</span>园林外观与主题</h2><div class="field"><label>界面风格 <span>可在新版园林与原有界面之间随时切换</span></label><div class="theme-options ui-style-options" role="group" aria-label="界面风格"><button type="button" class="button small inspector-btn btn-scroll" data-ui-style-select="v4" aria-pressed="true">新园林（v4）</button><button type="button" class="button small inspector-btn btn-scroll" data-ui-style-select="classic" aria-pressed="false">原有风格</button></div><small>「新园林（v4）」采用花窗隔扇、多宝阁看板、折扇工具栏与器物气泡；「原有风格」完整保留原版界面。</small></div><div class="field"><label>界面主题 <span>春园 / 秋庭 / 夜雨三套配色</span></label><div class="theme-options garden-theme-cards" role="group" aria-label="界面主题"><button type="button" class="button small inspector-btn btn-leaf theme-card-btn" data-garden-theme-select="spring" aria-pressed="true"><span class="theme-mini-window" aria-hidden="true"><svg viewBox="0 0 64 64"><rect width="64" height="64" fill="#d9e8e0"/><circle cx="48" cy="16" r="6" fill="#f7e7c2"/><path d="M0 44 Q18 28 36 37 T64 33 L64 64 L0 64 Z" fill="#2d5f53"/><circle cx="48" cy="26" r="2.8" fill="#d96b64"/></svg></span><span>春园</span></button><button type="button" class="button small inspector-btn btn-leaf theme-card-btn" data-garden-theme-select="autumn" aria-pressed="false"><span class="theme-mini-window" aria-hidden="true"><svg viewBox="0 0 64 64"><rect width="64" height="64" fill="#f5e3c6"/><circle cx="46" cy="16" r="7" fill="#e69d52"/><path d="M0 44 Q20 28 38 37 T64 33 L64 64 L0 64 Z" fill="#8f452c"/><circle cx="16" cy="22" r="4.5" fill="#c4442f"/></svg></span><span>秋庭</span></button><button type="button" class="button small inspector-btn btn-leaf theme-card-btn" data-garden-theme-select="night" aria-pressed="false"><span class="theme-mini-window" aria-hidden="true"><svg viewBox="0 0 64 64"><rect width="64" height="64" fill="#171d1e"/><circle cx="45" cy="16" r="7" fill="#f3dfb2"/><ellipse cx="17" cy="20" rx="4.5" ry="5.5" fill="#c74636" stroke="#efd298" stroke-width="0.8"/><path d="M0 46 Q20 34 38 41 T64 37 L64 64 L0 64 Z" fill="#2c5953"/></svg></span><span>夜雨</span></button></div><small>春园为暖宣青绿日间；秋庭为霜枫暖金傍晚；夜雨为黑漆螺钿暗色护眼。</small></div><div class="field"><label>动态与显示</label><div class="inspector-controls garden-setting-actions"><button type="button" class="button small inspector-btn btn-scroll" data-garden-action="scenes" aria-pressed="true">场景动画</button><button type="button" class="button small inspector-btn btn-scroll" data-garden-action="focus" aria-pressed="false">专注模式</button><button type="button" class="button small inspector-btn btn-scroll" data-garden-action="entrance">重播入场</button></div><small>控制场景动效播放与暂停；开启「专注模式」可隐藏侧边装饰并拓宽对话阅读区。</small></div></section>
       <section id="settings-user-avatar" class="card settings-card" aria-label="我的头像设置"><h2><span class="section-number">05</span>我的头像</h2><div class="field"><label for="settings-user-avatar-file">在对话和顶部栏显示你的头像 <span>支持本地图片、表情或留空显示「我」</span></label><div class="persona-avatar-editor"><div id="settings-user-avatar-preview" class="persona-avatar-preview-box">${renderUserAvatar('avatar-preview-lg', s.userAvatar)}</div><div class="persona-avatar-controls"><div class="persona-avatar-actions"><label class="button small file-select" for="settings-user-avatar-file">${icon('upload')}<span>上传图片</span><input id="settings-user-avatar-file" class="sr-only" type="file" accept="image/png,image/jpeg,image/webp,image/gif" aria-label="上传我的头像图片"></label><button type="button" class="button small" data-action="clear-user-avatar">恢复默认</button>${button('保存头像', 'save-user-avatar', { kind: 'small primary', iconName: 'check', busy: state.testBusy || state.settingsSaving })}</div><div class="persona-avatar-presets" role="group" aria-label="快捷用户头像">${USER_AVATAR_PRESETS.map(emoji => `<button type="button" class="avatar-preset-chip${(s.userAvatar || '') === emoji ? ' is-selected' : ''}" data-action="pick-user-avatar" data-id="${e(emoji)}" aria-pressed="${(s.userAvatar || '') === emoji ? 'true' : 'false'}" title="设为 ${e(emoji)} 头像">${e(emoji)}</button>`).join('')}</div></div></div><small>点击对话中的自己头像或右上角个人头像，都会直接来到这里。</small></div></section>
       ${errorHTML(state.settingsError)}<div class="settings-actions"><span class="muted">${state.settingsDirty ? '有尚未保存的修改；模型可在上方单独保存并测试' : '配置来自本地服务'}</span><button type="submit" class="button primary"${disabled(state.settingsSaving || state.testBusy)}>${state.settingsSaving ? '<span class="spinner"></span>' : icon('check')}${state.settingsSaving ? '正在保存…' : '保存设置'}</button></div></form>
@@ -3156,6 +3316,7 @@ async function saveSettings({modelOnly=false,avatarOnly=false,notify=true}={}) {
           agentSecurityLevel: draft.agentSecurityLevel,
           criticEnabled: draft.criticEnabled === true || draft.criticEnabled === 'true',
           criticMaxRetries: Number(draft.criticMaxRetries ?? 1),
+          agentSystemPrompt: String(draft.agentSystemPrompt ?? '').trim(),
           userAvatar: draft.userAvatar ?? ''
         } : {})
       };
@@ -3451,6 +3612,7 @@ function openMemoryEditor(memory, defaultPersonaId = '') {
     ${field('memory-content', '记忆内容', `<textarea id="memory-content" name="content" class="large-textarea" required maxlength="1000" rows="4" placeholder="记录一个清晰、具体、可确认的信息…">${e(draft.content)}</textarea>`, '最多 1000 个字符。')}
     ${field('memory-triples', '图谱关系（可选）', `<textarea id="memory-triples" name="triples" rows="3" maxlength="1800" placeholder="用户 | 喜欢 | 茉莉茶&#10;茉莉茶 | 属于 | 花茶">${e(triplesText)}</textarea>`, '每行：主体 | 关系 | 客体，最多 8 行；手动填写不调用模型。只改内容而未改关系时，旧关系将失效，需重新提取。新记忆留空表示待提取；清空已有关系表示确认无关系。')}
     ${field('memory-category', '类别', `<select id="memory-category" name="category">${Object.entries(categories).map(([value, label]) => `<option value="${e(value)}"${selected(value, draft.category)}>${e(label)}</option>`).join('')}</select>`)}
+    ${field('memory-scope', '记忆作用域', `<select id="memory-scope" name="scope"><option value="persona"${selected('persona', draft.scope || 'persona')}>角色专属（仅当前角色陪伴/群聊可读）</option><option value="shared"${selected('shared', draft.scope || 'persona')}>全局共享（普通角色与 Agent 通用）</option><option value="agent"${selected('agent', draft.scope || 'persona')}>Agent 独立工作记忆（仅干活模式可读）</option></select>`, '密室人设自动锁定为密室独立记忆，不与主库互通。')}
     <div class="field-row">${field('memory-importance', '重要性 · 0 至 1', `<input id="memory-importance" name="importance" type="number" min="0" max="1" step="any" required value="${e(draft.importance)}">`)}${field('memory-confidence', '置信度 · 0 至 1', `<input id="memory-confidence" name="confidence" type="number" min="0" max="1" step="any" required value="${e(draft.confidence)}">`)}</div>
     ${field('memory-source', '来源 / 依据（由系统记录）', `<textarea id="memory-source" readonly rows="2">${e(draft.source === 'manual' ? '手动添加' : text(draft.source))}</textarea>`, '来源是原始记录，不会随内容编辑被覆盖。')}
     <label class="checkbox-label"><input id="memory-pinned" name="pinned" type="checkbox"${checked(draft.pinned)}>固定保留，不参与自动遗忘</label>${memory ? notice('保存修改会刷新最近确认时间。归档状态不会因编辑自动改变，可在列表中恢复。') : ''}`, memory ? '保存记忆' : '添加记忆', { type: 'memory', id: memory?.id, personaId: draft.personaId, triplesText, triples: draft.triples || [] });
@@ -3556,7 +3718,7 @@ async function submitDialog() {
       resetComposerState();
       successMessage = config.id ? '群聊设置已保存。' : `已进入群聊「${conversation.title}」。`;
     } else if (config.type === 'memory') {
-      const payload = { personaId: values.personaId || config.personaId, content: values.content.trim(), category: values.category, importance: Number(values.importance), confidence: Number(values.confidence), pinned: values.pinned === 'on' };
+      const payload = { personaId: values.personaId || config.personaId, content: values.content.trim(), category: values.category, scope: values.scope || 'persona', importance: Number(values.importance), confidence: Number(values.confidence), pinned: values.pinned === 'on' };
       if (!payload.content) throw new Error('记忆内容不能为空。');
       if (values.triples.trim() !== config.triplesText.trim()) {
         const lines = values.triples.split('\n').filter(line => line.trim());
@@ -4461,6 +4623,29 @@ document.addEventListener('click', async event => {
         state.activeCanvas = null;
         renderPage();
         break;
+      case 'trigger-slash-picker': {
+        const input = $('#chat-input');
+        if (input) {
+          if (!input.value.trimStart().startsWith('/')) {
+            input.value = '/';
+            const key = currentDraftKey();
+            state.drafts.set(key, '/');
+            state.draftVersions.set(key, (state.draftVersions.get(key) || 0) + 1);
+          }
+          state.slashSelectedIndex = 0;
+          syncSlashCommandUi();
+          input.focus();
+          input.setSelectionRange(input.value.length, input.value.length);
+        }
+        break;
+      }
+      case 'pick-slash-cmd':
+        applySlashCommand(id);
+        break;
+      case 'close-btw-card':
+        state.btwCard = null;
+        renderPage();
+        break;
       case 'memory-view-graph':
         state.memoryView = 'graph';
         state.graph.personaId = state.memoryRole !== 'all' ? state.memoryRole : state.graph.personaId || state.personaId;
@@ -4571,6 +4756,8 @@ document.addEventListener('input', event => {
   }
   if (target.id === 'chat-input') {
     const key=currentDraftKey();state.drafts.set(key,target.value);state.draftVersions.set(key,(state.draftVersions.get(key)||0)+1);
+    state.slashSelectedIndex = 0;
+    syncSlashCommandUi();
   }
   else if (target.id === 'analysis-target') state.analysis.target = target.value;
   else if (target.id === 'persona-name') syncPersonaAvatarPreview();
@@ -4660,6 +4847,16 @@ document.addEventListener('change', event => {
 });
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape') {
+    const slashPalette = document.getElementById('slash-palette');
+    if (slashPalette && !slashPalette.hidden) {
+      slashPalette.hidden = true;
+      return;
+    }
+    if (state.btwCard) {
+      state.btwCard = null;
+      renderPage();
+      return;
+    }
     const pickerDropdown = document.getElementById('persona-picker-dropdown');
     if (pickerDropdown?.classList.contains('is-active')) {
       pickerDropdown.classList.remove('is-active');
@@ -4691,6 +4888,24 @@ document.addEventListener('keydown', event => {
   } else if (event.target.closest('.persona-picker-item') && (event.key === 'Enter' || event.key === ' ')) {
     event.preventDefault();
     event.target.closest('.persona-picker-item').click();
+  }
+  if (event.target.id === 'chat-input') {
+    const slashPalette = document.getElementById('slash-palette');
+    if (slashPalette && !slashPalette.hidden) {
+      const items = [...slashPalette.querySelectorAll('.slash-item')];
+      if (items.length && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+        event.preventDefault();
+        state.slashSelectedIndex = (state.slashSelectedIndex + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+        syncSlashCommandUi();
+        return;
+      }
+      if (items.length && (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey && !event.isComposing))) {
+        event.preventDefault();
+        const chosen = items[Math.min(state.slashSelectedIndex, items.length - 1)]?.dataset?.id;
+        if (chosen) applySlashCommand(chosen);
+        return;
+      }
+    }
   }
   if (event.target.id === 'chat-input' && event.key === 'Enter' && !window.matchMedia('(pointer: coarse)').matches && !event.shiftKey && !event.isComposing && event.keyCode !== 229 && !event.ctrlKey && !event.metaKey && !event.altKey) {
     event.preventDefault();

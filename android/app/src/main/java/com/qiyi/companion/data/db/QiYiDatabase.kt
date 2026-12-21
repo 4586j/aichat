@@ -37,7 +37,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CustomThemeEntity::class,
         ExtensionRevisionEntity::class
     ],
-    version = 17,
+    version = 18,
     exportSchema = true
 )
 abstract class QiYiDatabase : RoomDatabase() {
@@ -539,6 +539,16 @@ abstract class QiYiDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_17_18 = object : Migration(17, 18) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `memories` ADD COLUMN `scope` TEXT NOT NULL DEFAULT 'persona'")
+                db.execSQL("ALTER TABLE `memories` ADD COLUMN `supersededBy` TEXT")
+                db.execSQL("ALTER TABLE `memories` ADD COLUMN `validFrom` INTEGER")
+                db.execSQL("ALTER TABLE `memories` ADD COLUMN `validUntil` INTEGER")
+                db.execSQL("UPDATE `memories` SET `scope` = 'shared' WHERE `personaId` IS NULL")
+            }
+        }
+
         fun getInstance(context: Context): QiYiDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -562,7 +572,8 @@ abstract class QiYiDatabase : RoomDatabase() {
                         MIGRATION_13_14,
                         MIGRATION_14_15,
                         MIGRATION_15_16,
-                        MIGRATION_16_17
+                        MIGRATION_16_17,
+                        MIGRATION_17_18
                     )
                     .build()
                     .also { instance = it }

@@ -5,7 +5,7 @@ import { fixture, base64, errorStatus, addPersona, addConversation, addMessages,
 for (const [name, response] of [['transport failure', new TypeError('offline')], ['blank reply', '  '], ['provider error', new Response('private', { status: 500 })]]) {
   test(`chat ${name} writes no messages and touches no recalled memories`, async t => {
     const { api, store, personaId } = fixture(t, [response, 'retry worked']);
-    const memory = api.saveMemory({ personaId, content: 'jasmine tea' }).memory;
+    const memory = api.saveMemory({ personaId, content: 'jasmine tea', scope: 'shared' }).memory;
     const conversationId = addConversation(api, personaId);
     const before = api.getConversation(conversationId);
     await assert.rejects(api.sendMessage(conversationId, { content: 'jasmine tea' }), errorStatus(502));
@@ -24,7 +24,7 @@ for (const [name, response] of [['transport failure', new TypeError('offline')],
 test('successful chat persists paired messages, citations, selected memories and ordered history', async t => {
   const { api, store, personaId, calls } = fixture(t, ['茉莉花茶有花香。[1]', '第二次回答。[1]']);
   const other = addPersona(api);
-  const own = api.saveMemory({ personaId, content: '用户喜欢 jasmine 茉莉花茶' }).memory;
+  const own = api.saveMemory({ personaId, content: '用户喜欢 jasmine 茉莉花茶', scope: 'shared' }).memory;
   const foreign = api.saveMemory({ personaId: other, content: '另一个角色喜欢 jasmine 茉莉花茶' }).memory;
   const unused = api.saveMemory({ personaId, content: '用户喜欢足球' }).memory;
   const { document } = await api.importDocument({ name: 'tea.txt', data: base64('jasmine 茉莉花茶有花香。') });

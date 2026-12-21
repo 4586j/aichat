@@ -10,8 +10,10 @@ import {
   COMPANION_HELPER_TOOL_NAME,
   COMPANION_LIGHT_TOOLS,
   COMPANION_SUBAGENT_READONLY_TOOLS,
+  DELEGATE_SUBAGENT_TOOL_NAME,
   detectLifestyleIntent,
   normalizeConversationMode,
+  parseSlashCommand,
 } from '../lib/companion-mode.mjs';
 import {
   encryptVaultPayloadV2,
@@ -612,4 +614,84 @@ test('Metamorphic: Vault ID 全半角 NFKC 哈希等价性与安全分档单调�
   // 精确时钟边界：17:29 为下午茶与饮品，17:30 (hm === 1050) 切换为晚饭正餐
   assert.equal(detectLifestyleIntent('好饿吃啥', new Date(2026, 11, 20, 17, 29))?.targetSlot, '下午茶与饮品');
   assert.equal(detectLifestyleIntent('好饿吃啥', new Date(2026, 11, 20, 17, 30))?.targetSlot, '晚饭正餐');
+});
+
+test('Slash Commands: 指令解析边界、3 路并发上限、/calc 零幻觉、/btw 无痕不入库与密室硬拦截', async () => {
+  // 1. 解析器边界与多分支 3 路截断
+  assert.equal(parseSlashCommand('普通聊天'), null);
+  assert.equal(parseSlashCommand('/unknown 123'), null);
+  assert.equal(parseSlashCommand(''), null);
+  const multi = parseSlashCommand('  /调研 方案A | 方案B ； 方案C ; 方案D  ');
+  assert.equal(multi?.id, 'subagent');
+  assert.deepEqual(multi?.branches, ['方案A', '方案B', '方案C']);
+  assert.equal(parseSlashCommand('/BTW 顺便问一句')?.id, 'btw');
+  assert.equal(parseSlashCommand('/追问 这个设计有没有坑')?.id, 'grill');
+  assert.equal(parseSlashCommand('/规划 做一个导出模块')?.id, 'plan');
+
+  // 2. 确定性执行：/calc 零模型调用、/subagent 2 路并发、/btw 无痕不入库、密室拦截 /subagent
+  let fetchCount = 0;
+  const fakeFetch = async (_url, init) => {
+    fetchCount++;
+    const body = JSON.parse(init.body);
+    const sys = body.messages?.[0]?.content || '';
+    if (sys.includes('独立只读后台 Agent 子代理')) {
+      const userGoal = body.messages?.[1]?.content || '';
+      return new Response(JSON.stringify({
+        choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: `已核查：${userGoal}` } }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (sys.includes('无痕旁白快答助手')) {
+      return new Response(JSON.stringify({
+        choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'RRF 是倒数排名融合算法。' } }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({
+      choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: '综合两路调研结果如下：两者均已核实。' } }],
+    }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+
+  const store = createStore(':memory:');
+  try {
+    const api = createService(store, {
+      fetchImpl: fakeFetch,
+      apiKey: 'test-key',
+      baseUrl: 'https://api.example.com/v1',
+      model: 'mock-model',
+    });
+    api.updateSettings({ baseUrl: 'https://api.example.com/v1', model: 'mock-model', criticEnabled: false, companionHelperEnabled: true });
+    const personaId = api.bootstrap().personas[0].id;
+    const { conversation: agentConv } = api.createConversation({ personaId, mode: 'agent', title: '斜杠测试' });
+
+    // /calc 直接走确定性沙箱，0 次模型请求
+    const calcRes = await api.sendMessage(agentConv.id, { content: '/算 (238.5 + 18) / 3' });
+    assert.equal(fetchCount, 0);
+    assert.ok(calcRes.message.content.includes('85.5'));
+
+    // /subagent 2 路并发子代理 + 主模型汇总（共 3 次模型请求，且 agentTrace 记录 2 个 delegate_subagent 步骤）
+    const subRes = await api.sendMessage(agentConv.id, { content: '/调研 核查模块A | 核查模块B' });
+    assert.equal(fetchCount, 3);
+    assert.equal(subRes.message.responseBehavior?.agentTrace?.steps?.length, 2);
+    assert.equal(subRes.message.responseBehavior?.agentTrace?.steps?.[0]?.tool, DELEGATE_SUBAGENT_TOOL_NAME);
+
+    // /btw 无痕快答：读取上下文但绝不向 messages 表写入任何新行
+    const beforeMsgCount = store.get('SELECT COUNT(*) AS c FROM messages WHERE conversationId=?', agentConv.id).c;
+    const btwRes = await api.askBtw({ conversationId: agentConv.id, personaId, question: '什么是 RRF？' });
+    const afterMsgCount = store.get('SELECT COUNT(*) AS c FROM messages WHERE conversationId=?', agentConv.id).c;
+    assert.equal(btwRes.ephemeral, true);
+    assert.ok(btwRes.answer.includes('RRF'));
+    assert.equal(afterMsgCount, beforeMsgCount, '/btw 绝不能污染主对话 messages 表');
+
+    // 密室人设硬拦截 /subagent，0 次模型调用
+    const beforeVaultFetch = fetchCount;
+    store.run(
+      'INSERT INTO personas (id, name, description, systemPrompt, tone, greeting, createdAt) VALUES (?,?,?,?,?,?,?)',
+      'vault-persona-slash-block', '密室', 'd', 's', '温柔', 'hi', new Date().toISOString()
+    );
+    const { conversation: vaultConv } = api.createConversation({ personaId: 'vault-persona-slash-block', mode: 'chat', title: '密室拦截' });
+    const vaultRes = await api.sendMessage(vaultConv.id, { content: '/subagent 查一下外网' });
+    assert.equal(fetchCount, beforeVaultFetch);
+    assert.ok(vaultRes.message.content.includes('密室模式为本地离线隐私空间'));
+  } finally {
+    store.close();
+  }
 });

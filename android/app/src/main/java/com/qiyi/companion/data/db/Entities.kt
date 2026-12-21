@@ -161,7 +161,11 @@ data class MemoryEntity(
     val importance: Int = 3, // 1..5
     val isPinned: Boolean = false,
     val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val scope: String = "persona", // "shared" | "persona" | "agent"
+    val supersededBy: String? = null,
+    val validFrom: Long? = null,
+    val validUntil: Long? = null
 )
 
 @Entity(tableName = "music_tracks")

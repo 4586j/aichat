@@ -255,6 +255,7 @@ fun ChatScreen(
     val miniApps by viewModel.miniApps.collectAsStateWithLifecycle()
     val memories by viewModel.memories.collectAsStateWithLifecycle()
     val musicState by viewModel.musicState.collectAsStateWithLifecycle()
+    val btwCard by viewModel.btwCardState.collectAsStateWithLifecycle()
     val activeApprovals = remember(pendingApprovals, activeConversationId) {
         pendingApprovals.values
             .filter { activeConversationId == null || it.conversationId == activeConversationId }
@@ -1609,45 +1610,261 @@ fun ChatScreen(
                 .background(garden.paper)
                 .padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 10.dp)
         ) {
-            // /slug Skill Quick Completion Pills
+            // /btw Ephemeral Side-Question Card (never persisted to chat history)
+            if (btwCard != null && !composerCollapsed) {
+                val card = btwCard!!
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 6.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    color = garden.paperCard,
+                    border = BorderStroke(1.dp, garden.bamboo.copy(alpha = 0.5f)),
+                    shadowElevation = 2.dp
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = garden.bambooSoft
+                            ) {
+                                Text(
+                                    text = "/btw 无痕旁白",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = garden.bambooDark,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                )
+                            }
+                            Text(
+                                text = card.question,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = garden.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "关闭无痕旁白",
+                                tint = garden.muted,
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .clickable { viewModel.dismissBtwCard() }
+                            )
+                        }
+                        when {
+                            card.loading -> Text(
+                                text = "正在无痕快答（不会写入聊天记录）…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = garden.muted
+                            )
+                            card.error.isNotBlank() -> Text(
+                                text = card.error,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                            else -> Text(
+                                text = card.answer,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = garden.ink,
+                                modifier = Modifier
+                                    .heightIn(max = 160.dp)
+                                    .verticalScroll(rememberScrollState())
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Built-in Slash Commands + /slug Skill Quick Completion & Dynamic Usage Hint Bar
+            val isVaultNow = viewModel.isVaultPersona(activePersonaId)
+            val availableBuiltInCmds = remember(
+                isVaultNow,
+                isCompanionMode,
+                settings.companionHelperEnabled,
+                settings.musicEnabled,
+                settings.webSearchProvider,
+                activeConversationId
+            ) {
+                com.qiyi.companion.data.agent.SubAgentRunner.availableSlashCommands(
+                    isVault = isVaultNow,
+                    isCompanion = isCompanionMode,
+                    companionHelperEnabled = settings.companionHelperEnabled,
+                    musicEnabled = settings.musicEnabled,
+                    webSearchEnabled = settings.webSearchProvider != "disabled",
+                    hasConversation = activeConversationId != null
+                )
+            }
             val enabledSkills = remember(agentSkills) { agentSkills.filter { it.enabled } }
-            val matchingSlashSkills = remember(draft, enabledSkills) {
-                val trimmed = draft.trimStart()
-                if (trimmed.startsWith("/") && !trimmed.contains(" ") && !trimmed.contains("\n")) {
-                    val q = trimmed.removePrefix("/").lowercase()
+            val trimmedDraft = draft.trimStart()
+            val slashSpaceIdx = remember(trimmedDraft) { trimmedDraft.indexOfFirst { it == ' ' || it == '\n' } }
+            val isSlashPicking = trimmedDraft.startsWith("/") && slashSpaceIdx == -1
+            val activeSlashDef = remember(trimmedDraft, slashSpaceIdx, availableBuiltInCmds) {
+                if (trimmedDraft.startsWith("/") && slashSpaceIdx > 0) {
+                    val tok = trimmedDraft.substring(0, slashSpaceIdx).lowercase()
+                    availableBuiltInCmds.firstOrNull { it.cmd.lowercase() == tok || it.alias.lowercase() == tok }
+                } else null
+            }
+            val matchingBuiltInCmds = remember(trimmedDraft, isSlashPicking, availableBuiltInCmds) {
+                if (!isSlashPicking) emptyList()
+                else {
+                    val q = trimmedDraft.removePrefix("/").lowercase()
+                    availableBuiltInCmds.filter {
+                        q.isEmpty() ||
+                            it.cmd.removePrefix("/").contains(q, ignoreCase = true) ||
+                            it.alias.removePrefix("/").contains(q, ignoreCase = true) ||
+                            it.desc.contains(q, ignoreCase = true)
+                    }
+                }
+            }
+            val matchingSlashSkills = remember(trimmedDraft, isSlashPicking, enabledSkills) {
+                if (!isSlashPicking) emptyList()
+                else {
+                    val q = trimmedDraft.removePrefix("/").lowercase()
                     enabledSkills.filter {
                         q.isEmpty() || it.slug.contains(q, ignoreCase = true) || it.name.contains(q, ignoreCase = true)
                     }.take(6)
-                } else {
-                    emptyList()
                 }
             }
-            if (matchingSlashSkills.isNotEmpty() && !composerCollapsed) {
-                Row(
+            if ((matchingBuiltInCmds.isNotEmpty() || matchingSlashSkills.isNotEmpty()) && !composerCollapsed) {
+                Surface(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
                         .padding(bottom = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    shape = RoundedCornerShape(14.dp),
+                    color = garden.paperCard,
+                    border = BorderStroke(0.8.dp, garden.lineSoft),
+                    shadowElevation = 3.dp
                 ) {
-                    matchingSlashSkills.forEach { skill ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 220.dp)
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        var lastGroup = ""
+                        matchingBuiltInCmds.forEach { def ->
+                            if (def.group != lastGroup) {
+                                lastGroup = def.group
+                                Text(
+                                    text = def.group,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = garden.muted,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(start = 6.dp, top = 4.dp, bottom = 2.dp)
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        val filled = if (def.noArgRequired) def.cmd else "${def.cmd} "
+                                        viewModel.updateDraftText(filled)
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "${def.cmd} · ${def.alias}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = garden.bambooDark,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1
+                                )
+                                Text(
+                                    text = def.desc,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = garden.muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                        if (matchingSlashSkills.isNotEmpty()) {
+                            Text(
+                                text = "工坊技能",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = garden.muted,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(start = 6.dp, top = 4.dp, bottom = 2.dp)
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                matchingSlashSkills.forEach { skill ->
+                                    Surface(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .clickable { viewModel.updateDraftText("/${skill.slug} ") },
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = garden.bambooSoft,
+                                        border = BorderStroke(0.7.dp, garden.bamboo.copy(alpha = 0.35f))
+                                    ) {
+                                        Text(
+                                            text = "/${skill.slug} · ${skill.name}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = garden.bambooDark,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (activeSlashDef != null && !composerCollapsed) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 6.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    color = garden.paperCard,
+                    border = BorderStroke(0.7.dp, garden.bamboo.copy(alpha = 0.4f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         Surface(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .clickable { viewModel.updateDraftText("/${skill.slug} ") },
                             shape = RoundedCornerShape(999.dp),
-                            color = garden.bambooSoft,
-                            border = BorderStroke(0.7.dp, garden.bamboo.copy(alpha = 0.35f))
+                            color = garden.bambooSoft
                         ) {
                             Text(
-                                text = "/${skill.slug} · ${skill.name}",
+                                text = activeSlashDef.cmd,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = garden.bambooDark,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                maxLines = 1
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
                             )
                         }
+                        Text(
+                            text = activeSlashDef.hint,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = garden.muted,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
                     }
                 }
             }
@@ -1941,6 +2158,27 @@ fun ChatScreen(
                                             contentDescription = "添加文件",
                                             modifier = Modifier.size(17.dp),
                                             tint = garden.ink
+                                        )
+                                    }
+                                }
+                                Surface(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .clickable(enabled = canEdit) {
+                                            tickHaptic()
+                                            val next = if (draft.trim() == "/") "" else "/"
+                                            viewModel.updateDraftText(next)
+                                        },
+                                    shape = CircleShape,
+                                    color = if (draft.trimStart().startsWith("/")) garden.bambooSoft else garden.paperDeep.copy(alpha = 0.65f)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = "/",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (draft.trimStart().startsWith("/")) garden.bambooDark else garden.ink
                                         )
                                     }
                                 }

@@ -812,9 +812,9 @@ test('recall expands degree-eight entities but contains degree-nine hubs, counti
 
 test('chat includes recalled graph triples as reference JSON and persists them without an extraction call', async t => {
   const { api, store, personaId, calls } = fixture(t, ['A grounded test reply.']);
-  const first = save(api, personaId, 'Direct supporting record', { triples: [triple('Orion', 'connects', 'Vega')] });
-  const second = save(api, personaId, 'Indirect supporting record', { triples: [triple('Vega', 'connects', 'Lyra')] });
-  save(api, personaId, 'ARCHIVED_ONLY', { triples: [triple('Orion', 'connects', 'Archived object')], status: 'archived', pinned: true });
+  const first = save(api, personaId, 'Direct supporting record', { scope: 'agent', triples: [triple('Orion', 'connects', 'Vega')] });
+  const second = save(api, personaId, 'Indirect supporting record', { scope: 'agent', triples: [triple('Vega', 'connects', 'Lyra')] });
+  save(api, personaId, 'ARCHIVED_ONLY', { scope: 'agent', triples: [triple('Orion', 'connects', 'Archived object')], status: 'archived', pinned: true });
   save(api, addPersona(api), 'FOREIGN_ONLY', { triples: [triple('Orion', 'connects', 'Foreign object')], pinned: true });
   const conversationId = addConversation(api, personaId);
   const response = await api.sendMessage(conversationId, { content: 'Orion' });
@@ -827,7 +827,7 @@ test('chat includes recalled graph triples as reference JSON and persists them w
   const context = JSON.parse(reference.content.slice(reference.content.indexOf('\n') + 1));
   assert.deepEqual(context.knowledge, []);
   assert.deepEqual(context.memories, [first, second].map(row => ({
-    content: row.content, category: row.category, confidence: row.confidence, triples: row.triples,
+    content: row.content, category: row.category, scope: row.scope, confidence: row.confidence, triples: row.triples,
   })));
   assert.ok(!JSON.stringify(calls[0].body).includes('ARCHIVED_ONLY'));
   assert.ok(!JSON.stringify(calls[0].body).includes('FOREIGN_ONLY'));

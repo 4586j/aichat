@@ -85,6 +85,7 @@ async function readJson(request) {
 const STATIC_API_ROUTES = new Map([
   ['GET /api/bootstrap', ({ api }) => api.bootstrap()],
   ['POST /api/chat/approve', ({ api, input }) => api.approveAction(input.ticketId, { approved: Boolean(input.approved), reason: input.reason })],
+  ['POST /api/chat/btw', ({ api, input, signal }) => api.askBtw(input, { signal })],
   ['GET /api/chat/pending-approvals', ({ api, query }) => ({ approvals: api.getPendingApprovals(query.get('conversationId') || null) })],
   ['GET /api/traces', ({ api, query }) => api.getTraces({ conversationId: query.get('conversationId') || null, limit: query.get('limit') })],
   ['GET /api/usage', ({ api, query }) => api.getUsageAnalytics({ range: query.get('range') || '7d', conversationId: query.get('conversationId') || null })],
@@ -279,6 +280,10 @@ async function routeWithVault(api, vault, vaultToken, method, pathname, input, q
   }
 
   // Vault-isolated conversations creation
+  if (method === 'POST' && pathname === '/api/chat/btw') {
+    const rt = vault.findRuntimeByConversation(vaultToken, input?.conversationId) || vault.findRuntimeByPersona(vaultToken, input?.personaId);
+    if (rt) return rt.api.askBtw(input);
+  }
   if (method === 'POST' && pathname === '/api/conversations') {
     if (input?.kind === 'group' && Array.isArray(input.personaIds)) {
       for (const pid of input.personaIds) {

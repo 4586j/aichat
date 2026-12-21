@@ -288,6 +288,9 @@ interface MemoryDao {
     @Query("UPDATE memories SET isPinned = :pinned, updatedAt = :updatedAt WHERE id = :id")
     suspend fun setPinned(id: String, pinned: Boolean, updatedAt: Long)
 
+    @Query("UPDATE memories SET supersededBy = :supersededBy, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun markSuperseded(id: String, supersededBy: String, updatedAt: Long)
+
     @Query("DELETE FROM memories WHERE id = :id")
     suspend fun deleteById(id: String)
 }

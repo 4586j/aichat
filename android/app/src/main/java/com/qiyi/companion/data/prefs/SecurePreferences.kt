@@ -55,6 +55,7 @@ data class AppSettings(
     val toolsEnabled: Boolean = true,
     val chatMode: String = "chat", // "chat" | "agent"
     val companionHelperEnabled: Boolean = true,
+    val agentSystemPrompt: String = "",
     val musicBaseUrl: String = "",
     val musicSource: String = "local", // "local" | "qq" | "netease"
     val hasMusicApiKey: Boolean = false,
@@ -160,6 +161,7 @@ class SecurePreferences(context: Context) {
         toolsEnabled = plainPrefs.getBoolean(KEY_TOOLS_ENABLED, true),
         chatMode = normalizeChatMode(plainPrefs.getString(KEY_CHAT_MODE, "chat")),
         companionHelperEnabled = plainPrefs.getBoolean(KEY_COMPANION_HELPER_ENABLED, true),
+        agentSystemPrompt = plainPrefs.getString(KEY_AGENT_SYSTEM_PROMPT, "") ?: "",
         musicBaseUrl = plainPrefs.getString(KEY_MUSIC_BASE_URL, "") ?: "",
         musicSource = plainPrefs.getString(KEY_MUSIC_SOURCE, "local") ?: "local",
         hasMusicApiKey = getMusicApiKey().isNotBlank(),
@@ -666,6 +668,12 @@ class SecurePreferences(context: Context) {
         _settings.update { it.copy(companionHelperEnabled = enabled) }
     }
 
+    fun setAgentSystemPrompt(prompt: String) {
+        val clean = prompt.trim().take(2000)
+        plainPrefs.edit().putString(KEY_AGENT_SYSTEM_PROMPT, clean).apply()
+        _settings.update { it.copy(agentSystemPrompt = clean) }
+    }
+
     fun setThemeMode(mode: GardenThemeMode) {
         plainPrefs.edit().putString(KEY_THEME, mode.key).apply()
         _settings.update { it.copy(themeMode = mode) }
@@ -996,6 +1004,7 @@ class SecurePreferences(context: Context) {
         private const val KEY_TTS_API_KEY = "tts_api_key"
         private const val KEY_CHAT_MODE = "chat_mode"
         private const val KEY_COMPANION_HELPER_ENABLED = "companion_helper_enabled"
+        private const val KEY_AGENT_SYSTEM_PROMPT = "agent_system_prompt"
 
         fun normalizeChatMode(raw: String?): String =
             if (raw?.trim()?.lowercase() == "agent") "agent" else "chat"

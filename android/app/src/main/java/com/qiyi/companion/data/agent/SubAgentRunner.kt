@@ -123,5 +123,86 @@ class SubAgentRunner(
                 })
             })
         }
+
+        val BUILT_IN_SLASH_COMMANDS: List<SlashCommandDef> = listOf(
+            SlashCommandDef("subagent", "工具与调研", "/subagent", "/调研", "并行拉起 1～3 路隔离只读子代理查证汇总", "输入调研目标，用 | 分隔最多 3 路并行 · 例：/调研 方案A | 方案B", needsNonVault = true, needsHelperOrAgent = true),
+            SlashCommandDef("kb", "工具与调研", "/kb", "/书阁", "强制先检索本地书阁再作答", "输入关键词或问题 · 例：/书阁 上下文压缩机制"),
+            SlashCommandDef("calc", "工具与调研", "/calc", "/算", "强制走确定性数学沙箱计算器，禁止心算", "输入数学表达式 · 例：/算 (238.5 + 18) / 3"),
+            SlashCommandDef("time", "工具与调研", "/time", "/时间", "获取本地精确时间或做日期推算", "留空返回精确时间，或输入日期问题 · 例：/时间 距离国庆还有几天"),
+            SlashCommandDef("music", "工具与调研", "/music", "/点歌", "强制直达点歌检索", "输入歌名或歌手 · 例：/点歌 周杰伦 晴天", needsMusic = true),
+            SlashCommandDef("web", "工具与调研", "/web", "/联网", "强制联网检索并附来源", "输入检索词 · 例：/联网 DeepSeek 最新更新", needsNonVault = true, needsWebSearch = true),
+            SlashCommandDef("btw", "思维与对话", "/btw", "/顺便", "无痕旁白快问，带当前上下文但不写入聊天记录", "输入旁白问题，阅后即焚不污染主线 · 例：/顺便 刚刚说的术语是啥"),
+            SlashCommandDef("grill", "思维与对话", "/grill", "/追问", "深度反向追问，每次抛 1～2 个关键问题理清边界", "输入你的想法或待决策方案 · 例：/追问 我想重构这套缓存"),
+            SlashCommandDef("plan", "思维与对话", "/plan", "/规划", "只规划不动手：先出分步方案，本轮严禁写操作", "输入任务目标 · 例：/规划 给导出模块加进度条", agentOnly = true),
+            SlashCommandDef("remember", "记忆与会话", "/remember", "/记住", "直接写入当前人设长期记忆（零 Token 消耗）", "输入要记住的事实或偏好 · 例：/记住 我喝奶茶三分糖去冰", needsNonVault = true),
+            SlashCommandDef("compact", "记忆与会话", "/compact", "/压缩", "立即压缩当前长对话上下文", "直接发送即可压缩当前对话", needsConversation = true, noArgRequired = true),
+            SlashCommandDef("fork", "记忆与会话", "/fork", "/分支", "从当前会话分叉一条平行新对话", "直接发送即可分叉当前对话", needsConversation = true, noArgRequired = true)
+        )
+
+        private val SLASH_ALIAS_MAP: Map<String, String> = buildMap {
+            BUILT_IN_SLASH_COMMANDS.forEach { def ->
+                put(def.cmd.lowercase(), def.id)
+                put(def.alias.lowercase(), def.id)
+            }
+        }
+
+        fun availableSlashCommands(
+            isVault: Boolean,
+            isCompanion: Boolean,
+            companionHelperEnabled: Boolean,
+            musicEnabled: Boolean,
+            webSearchEnabled: Boolean,
+            hasConversation: Boolean
+        ): List<SlashCommandDef> = BUILT_IN_SLASH_COMMANDS.filter { def ->
+            if (def.needsNonVault && isVault) return@filter false
+            if (def.agentOnly && isCompanion) return@filter false
+            if (def.needsHelperOrAgent && isCompanion && !companionHelperEnabled) return@filter false
+            if (def.needsMusic && !musicEnabled) return@filter false
+            if (def.needsWebSearch && !webSearchEnabled) return@filter false
+            if (def.needsConversation && !hasConversation) return@filter false
+            true
+        }
+
+        fun parseSlashCommand(rawText: String?): ParsedSlashCommand? {
+            val trimmed = rawText?.trim().orEmpty()
+            if (!trimmed.startsWith("/")) return null
+            val m = Regex("""^(/\S+)(?:\s+([\s\S]*))?$""").matchEntire(trimmed) ?: return null
+            val token = m.groupValues[1]
+            val id = SLASH_ALIAS_MAP[token.lowercase()] ?: return null
+            val arg = m.groupValues[2].trim()
+            val branches = if (id == "subagent") {
+                arg.split(Regex("""\s*[|;；]\s*"""))
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .take(3)
+            } else {
+                emptyList()
+            }
+            return ParsedSlashCommand(id = id, command = token, arg = arg, branches = branches, raw = trimmed)
+        }
     }
 }
+
+data class SlashCommandDef(
+    val id: String,
+    val group: String,
+    val cmd: String,
+    val alias: String,
+    val desc: String,
+    val hint: String,
+    val needsNonVault: Boolean = false,
+    val agentOnly: Boolean = false,
+    val needsHelperOrAgent: Boolean = false,
+    val needsMusic: Boolean = false,
+    val needsWebSearch: Boolean = false,
+    val needsConversation: Boolean = false,
+    val noArgRequired: Boolean = false
+)
+
+data class ParsedSlashCommand(
+    val id: String,
+    val command: String,
+    val arg: String,
+    val branches: List<String>,
+    val raw: String
+)

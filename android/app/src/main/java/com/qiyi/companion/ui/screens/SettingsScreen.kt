@@ -1390,6 +1390,42 @@ fun SettingsScreen(
                         }
                     }
                     HorizontalDivider(color = garden.lineSoft, modifier = Modifier.padding(vertical = 6.dp))
+                    run {
+                        var agentPromptDraft by remember(settings.agentSystemPrompt) { mutableStateOf(settings.agentSystemPrompt) }
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = agentPromptDraft,
+                                onValueChange = { agentPromptDraft = it.take(2000) },
+                                label = { Text("Agent 专属工作提示词（选填）") },
+                                placeholder = { Text("留空用内置干活提示词；单聊 Agent 不再受陪伴人设语气影响") },
+                                minLines = 2,
+                                maxLines = 4,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "仅作用于单聊 Agent 模式；陪伴与群聊仍保留原人设",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = garden.muted,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    enabled = agentPromptDraft.trim() != settings.agentSystemPrompt,
+                                    onClick = { viewModel.setAgentSystemPrompt(agentPromptDraft) }
+                                ) {
+                                    Text("保存", color = garden.bamboo)
+                                }
+                            }
+                        }
+                    }
+                    HorizontalDivider(color = garden.lineSoft, modifier = Modifier.padding(vertical = 6.dp))
                     SettingsToggleRow(
                         title = "长对话自动上下文压缩",
                         subtitle = "上下文占用达 75% 或接近 36 条窗口边界时，自动折叠早期对话为结构化交接摘要（保留近 6 条原文）",

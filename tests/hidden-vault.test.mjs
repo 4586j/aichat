@@ -450,7 +450,8 @@ test('dual modes: companion helper light tools + read-only sub-agent, 0-tool tog
     assert.deepEqual(vaultToolNames, ['calculator', 'date_calculator', 'get_system_time']);
     assert.equal(vaultToolNames.includes('ask_agent_helper'), false);
 
-    // 4. Agent conversation on the SAME persona: full tool definitions & assistant prompt
+    // 4. Agent conversation on the SAME persona: full tool definitions & decoupled helpful Agent prompt (no companion persona roleplay!)
+    api.updateSettings({ agentSystemPrompt: '所有代码改动先给极简方案。' });
     const { conversation: agentConv } = api.createConversation({ personaId, mode: 'agent', title: '数据分析任务' });
     assert.equal(agentConv.mode, 'agent');
     await api.sendMessage(agentConv.id, { content: '帮我算一下数据' });
@@ -458,7 +459,11 @@ test('dual modes: companion helper light tools + read-only sub-agent, 0-tool tog
     const agentToolNames = (agentBody.tools || []).map(t => t.function.name);
     assert.ok(agentToolNames.includes('data_stats'));
     assert.ok(agentToolNames.includes('knowledge_deep_search'));
-    assert.ok(agentBody.messages[0].content.includes('本地 AI 对话助手'));
+    assert.ok(agentToolNames.includes('delegate_subagent'));
+    assert.ok(agentBody.messages[0].content.includes('栖忆 Agent'));
+    const allAgentSys = agentBody.messages.filter(m => m.role === 'system').map(m => m.content).join('\n');
+    assert.ok(allAgentSys.includes('所有代码改动先给极简方案。'));
+    assert.equal(allAgentSys.includes('角色设定：'), false, '单聊 Agent 模式不应混入陪伴人设设定');
   } finally {
     store.close();
   }

@@ -376,4 +376,56 @@ class HiddenVaultTest {
             ?.get("name")?.toString()?.trim('"')
         assertEquals("ask_agent_helper", fnName)
     }
+
+    @Test
+    fun `slash command parser enforces 3-branch cap and mode-specific filtering hides online tools in vault`() {
+        val sr = com.qiyi.companion.data.agent.SubAgentRunner
+        assertNull(sr.parseSlashCommand("普通消息"))
+        assertNull(sr.parseSlashCommand("/unknown test"))
+        assertNull(sr.parseSlashCommand("   "))
+
+        val multi = sr.parseSlashCommand("  /调研 方案1 | 方案2 ； 方案3 ; 方案4 ")
+        assertEquals("subagent", multi?.id)
+        assertEquals(listOf("方案1", "方案2", "方案3"), multi?.branches)
+        assertEquals("btw", sr.parseSlashCommand("/BTW 顺便问一下")?.id)
+        assertEquals("grill", sr.parseSlashCommand("/追问 这个设计")?.id)
+        assertEquals("plan", sr.parseSlashCommand("/规划 方案")?.id)
+        assertEquals("remember", sr.parseSlashCommand("/记住 三分糖")?.id)
+        assertEquals("compact", sr.parseSlashCommand("/压缩")?.id)
+        assertEquals("fork", sr.parseSlashCommand("/分支")?.id)
+
+        // Vault hides /subagent, /web, /remember, /plan
+        val vaultCmds = sr.availableSlashCommands(
+            isVault = true,
+            isCompanion = true,
+            companionHelperEnabled = true,
+            musicEnabled = true,
+            webSearchEnabled = true,
+            hasConversation = true
+        ).map { it.id }.toSet()
+        assertFalse("subagent" in vaultCmds)
+        assertFalse("web" in vaultCmds)
+        assertFalse("remember" in vaultCmds)
+        assertFalse("plan" in vaultCmds)
+        assertTrue("kb" in vaultCmds && "calc" in vaultCmds && "btw" in vaultCmds)
+
+        // Agent with everything enabled exposes full command set
+        val agentCmds = sr.availableSlashCommands(
+            isVault = false,
+            isCompanion = false,
+            companionHelperEnabled = false,
+            musicEnabled = true,
+            webSearchEnabled = true,
+            hasConversation = true
+        ).map { it.id }.toSet()
+        assertTrue(setOf("subagent", "kb", "calc", "time", "music", "web", "btw", "grill", "plan", "remember", "compact", "fork").all { it in agentCmds })
+
+        // Single-chat Agent prompt is decoupled from companion persona and supports custom work prompt
+        val defaultAgent = QiYiRepository.buildAgentWorkSystemPrompt()
+        assertTrue(defaultAgent.contains("栖忆 Agent"))
+        assertTrue(defaultAgent.contains("结论先行"))
+        val customAgent = QiYiRepository.buildAgentWorkSystemPrompt("修改前先给极简方案", "小王")
+        assertTrue(customAgent.contains("修改前先给极简方案"))
+        assertTrue(customAgent.contains("小王"))
+    }
 }
