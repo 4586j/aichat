@@ -84,6 +84,10 @@ async function readJson(request) {
 
 const STATIC_API_ROUTES = new Map([
   ['GET /api/bootstrap', ({ api }) => api.bootstrap()],
+  ['GET /api/sync/v1/capabilities', ({ api }) => api.syncCapabilities()],
+  ['GET /api/sync/v1/snapshot', ({ api }) => api.syncSnapshot()],
+  ['POST /api/sync/v1/documents', ({ api, input }) => api.syncImportDocument(input)],
+  ['POST /api/sync/v1/memories', ({ api, input }) => api.syncImportMemory(input)],
   ['POST /api/chat/approve', ({ api, input }) => api.approveAction(input.ticketId, { approved: Boolean(input.approved), reason: input.reason })],
   ['POST /api/chat/btw', ({ api, input, signal }) => api.askBtw(input, { signal })],
   ['GET /api/chat/pending-approvals', ({ api, query }) => ({ approvals: api.getPendingApprovals(query.get('conversationId') || null) })],

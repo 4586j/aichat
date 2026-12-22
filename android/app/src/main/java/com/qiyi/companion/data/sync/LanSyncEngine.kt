@@ -5,6 +5,7 @@ import com.qiyi.companion.data.db.MemoryEntity
 import com.qiyi.companion.data.db.QiYiDatabase
 import com.qiyi.companion.data.diary.DiaryEntry
 import com.qiyi.companion.data.diary.DiaryJournalStore
+import com.qiyi.companion.data.knowledge.MemoryLogicEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -12,10 +13,12 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import java.util.Base64
 import okhttp3.MediaType.Companion.toMediaType
 import com.qiyi.companion.data.network.QiYiHttp
 import okhttp3.OkHttpClient
@@ -185,13 +188,18 @@ class LanSyncEngine(
         val baseUrl = normalizeLanBaseUrl(rawUrl)
         savePcUrl(baseUrl)
 
-        // First read PC's current backup to avoid duplicating items on PC
+        // Prefer /api/sync/v1/snapshot (minimal payload), falling back to /api/backup/export for older PC builds.
         val pcSnap = runCatching {
+            val req = Request.Builder().url("$baseUrl/api/sync/v1/snapshot").get().build()
+            http.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) parsePcBackupJsonStrict(resp.body?.string().orEmpty()) else null
+            }
+        }.getOrNull() ?: runCatching {
             val req = Request.Builder().url("$baseUrl/api/backup/export").get().build()
             http.newCall(req).execute().use { resp ->
                 if (resp.isSuccessful) parsePcBackupJsonStrict(resp.body?.string().orEmpty()) else null
             }
-        }.getOrNull() ?: throw IllegalStateException("无法连接电脑端栖忆，或目标地址并非有效的栖忆备份接口。")
+        }.getOrNull() ?: throw IllegalStateException("无法连接电脑端栖忆，或目标地址并非有效的栖忆同步接口。")
 
         val pcDocTitles = pcSnap.documents.map { it.first.trim().lowercase() }.toMutableSet()
         val pcMemContents = pcSnap.memories.map { it.first.trim().lowercase() }.toMutableSet()
@@ -203,12 +211,15 @@ class LanSyncEngine(
         var docsPushed = 0
         var memsPushed = 0
         var skipped = 0
+        var failed = 0
         val jsonMedia = "application/json; charset=utf-8".toMediaType()
+        val validExt = Regex("""\.(txt|md|json|pdf|docx)$""", RegexOption.IGNORE_CASE)
 
         for (doc in localDocs) {
             val title = doc.title.trim()
             if (title.isEmpty()) continue
-            if (!pcDocTitles.add(title.lowercase())) {
+            val fileName = if (validExt.containsMatchIn(title)) title else "$title.md"
+            if (!pcDocTitles.add(title.lowercase()) || !pcDocTitles.add(fileName.lowercase())) {
                 skipped++
                 continue
             }
@@ -218,18 +229,19 @@ class LanSyncEngine(
                 .trim()
             if (fullText.isEmpty()) continue
 
+            val base64Data = Base64.getEncoder().encodeToString(fullText.take(180_000).toByteArray(Charsets.UTF_8))
             val payload = buildJsonObject {
-                put("title", title)
-                put("content", fullText.take(180_000))
-                put("source", doc.sourceName.ifBlank { "android_lan_sync" })
+                put("name", fileName)
+                put("data", base64Data)
             }.toString()
             val req = Request.Builder()
-                .url("$baseUrl/api/documents")
+                .url("$baseUrl/api/sync/v1/documents")
                 .post(payload.toRequestBody(jsonMedia))
                 .build()
-            runCatching {
-                http.newCall(req).execute().use { if (it.isSuccessful) docsPushed++ }
-            }
+            val ok = runCatching {
+                http.newCall(req).execute().use { it.isSuccessful }
+            }.getOrDefault(false)
+            if (ok) docsPushed++ else failed++
         }
 
         for (mem in localMemories) {
@@ -239,27 +251,36 @@ class LanSyncEngine(
                 skipped++
                 continue
             }
+            val scope = MemoryLogicEngine.effectiveScope(mem)
+            val normCategory = if (mem.category in setOf("fact", "preference", "goal", "constraint", "summary")) mem.category else "fact"
+            val normImportance = (mem.importance.coerceIn(1, 5) / 5.0)
             val payload = buildJsonObject {
                 put("content", content)
-                put("kind", mem.category)
-                put("weight", mem.importance.coerceIn(1, 5))
+                put("category", normCategory)
+                put("importance", normImportance)
+                put("scope", scope)
+                put("pinned", mem.isPinned)
+                mem.validFrom?.let { put("validFrom", it) }
+                mem.validUntil?.let { put("validUntil", it) }
             }.toString()
             val req = Request.Builder()
-                .url("$baseUrl/api/memories")
+                .url("$baseUrl/api/sync/v1/memories")
                 .post(payload.toRequestBody(jsonMedia))
                 .build()
-            runCatching {
-                http.newCall(req).execute().use { if (it.isSuccessful) memsPushed++ }
-            }
+            val ok = runCatching {
+                http.newCall(req).execute().use { it.isSuccessful }
+            }.getOrDefault(false)
+            if (ok) memsPushed++ else failed++
         }
 
+        val failSuffix = if (failed > 0) "，失败 $failed 项" else ""
         LanSyncSummary(
             direction = "手机 → 电脑",
             docsSynced = docsPushed,
             memoriesSynced = memsPushed,
             diariesSynced = 0,
             skippedDuplicates = skipped,
-            message = "推送完成：同步书阁 $docsPushed 篇、记忆 $memsPushed 条到电脑端（跳过已存在 $skipped 项）"
+            message = "推送完成：同步书阁 $docsPushed 篇、记忆 $memsPushed 条到电脑端（跳过已存在 $skipped 项$failSuffix）"
         )
     }
 
@@ -347,7 +368,13 @@ class LanSyncEngine(
                 if (content.isEmpty()) return@forEach
                 val rawCat = (obj["category"] ?: obj["kind"])?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                 val cat = if (rawCat in setOf("fact", "preference", "event", "relationship", "habit", "plan")) rawCat else "fact"
-                val imp = ((obj["importance"] ?: obj["weight"])?.jsonPrimitive?.intOrNull ?: 3).coerceIn(1, 5)
+                val rawImpEl = (obj["importance"] ?: obj["weight"])?.jsonPrimitive
+                val rawImp = rawImpEl?.doubleOrNull
+                val imp = when {
+                    rawImp == null -> 3
+                    rawImp in 0.0..1.0 -> (rawImp * 5.0).toInt().coerceIn(1, 5)
+                    else -> rawImp.toInt().coerceIn(1, 5)
+                }
                 memories.add(Triple(content, cat, imp))
             }
 
