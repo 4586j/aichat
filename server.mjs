@@ -465,6 +465,9 @@ export async function startServer({ port = 4317, dbPath = join(ROOT, 'data', 'ag
     ...(dbPath !== ':memory:' && !('ttsKeyStore' in modelOptions)
       ? { ttsKeyStore: createLocalModelKey(join(dirname(dbPath), 'tts-key.local')) }
       : {}),
+    ...(dbPath !== ':memory:' && !('attachmentsDir' in modelOptions)
+      ? { attachmentsDir: join(dirname(dbPath), 'attachments') }
+      : {}),
   };
   const api = createService(store, effectiveModelOptions);
   const resolvedVaultDir = vaultOptions && 'vaultDir' in vaultOptions
@@ -542,6 +545,18 @@ export async function startServer({ port = 4317, dbPath = join(ROOT, 'data', 'ag
         const content = Buffer.from(doc.content + '\n');
         response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': content.length });
         return response.end(request.method === 'HEAD' ? undefined : content);
+      }
+      if (['GET', 'HEAD'].includes(request.method) && url.pathname.startsWith('/api/attachments/')) {
+        const key = decodeURIComponent(url.pathname.slice('/api/attachments/'.length));
+        const file = api.attachmentStore?.read(key);
+        if (!file) throw new AppError('附件不存在。', 404);
+        response.writeHead(200, {
+          'Content-Type': file.mime,
+          'Content-Length': file.buffer.length,
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'private, max-age=3600',
+        });
+        return response.end(request.method === 'HEAD' ? undefined : file.buffer);
       }
       if (request.method === 'GET' && url.pathname === '/api/tts/settings') {
         return json(200, { tts: api.tts.settings() });

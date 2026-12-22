@@ -674,18 +674,15 @@ function removeAttachment(id, key = currentDraftKey()) {
   renderAttachments();
 }
 function isSafeImageAttachment(att) {
-  return Boolean(
-    att &&
-    att.type === 'image' &&
-    typeof att.content === 'string' &&
-    /^(data:image\/(?:png|jpeg|jpg|webp|gif|svg\+xml);base64,[A-Za-z0-9+/=]+$|blob:|https?:\/\/)/i.test(att.content.trim())
-  );
+  if (!att || att.type !== 'image') return false;
+  const src = typeof att.url === 'string' && att.url.trim() ? att.url.trim() : (typeof att.content === 'string' ? att.content.trim() : '');
+  return /^(\/api\/attachments\/[a-zA-Z0-9._-]+$|data:image\/(?:png|jpeg|jpg|webp|gif|svg\+xml);base64,[A-Za-z0-9+/=]+$|blob:|https?:\/\/)/i.test(src);
 }
 function renderAttachmentChips(attachments) {
   if (!attachments || !attachments.length) return '';
   return attachments.map(a => `
     <div class="attachment-chip${isSafeImageAttachment(a) ? ' is-image' : ''}" data-id="${e(a.id)}">
-      ${isSafeImageAttachment(a) ? `<img class="attachment-thumb" src="${e(a.content)}" alt="${e(a.name)}" loading="lazy">` : ''}
+      ${isSafeImageAttachment(a) ? `<img class="attachment-thumb" src="${e(a.url || a.content)}" alt="${e(a.name)}" loading="lazy">` : ''}
       <span class="attachment-format">${e((a.format || 'file').toUpperCase())}</span>
       <span class="attachment-name" title="${e(a.name)}">${e(a.name)}</span>
       <span class="attachment-size">${a.lineCount ? `${a.lineCount} 行 · ` : ''}${number(a.size)} B</span>
