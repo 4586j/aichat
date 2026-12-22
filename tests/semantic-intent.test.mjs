@@ -120,7 +120,7 @@ test('invalid analysis produces text without executing media or committing inten
 test('disabled music never executes and confirmed constraints are supplied',async t=>{
   const input='播放《晴天》，推荐川菜';
   const f=setup(t,[plan(request('search',input,{title:'晴天'})),'推荐不辣的菜。']);
-  f.api.media.update({musicEnabled:false});f.api.saveMemory({personaId:f.personaId,content:'不吃辣',category:'constraint'});
+  f.api.media.update({musicEnabled:false});f.api.saveMemory({personaId:f.personaId,content:'不吃辣',category:'constraint',scope:'shared'});
   const result=await f.api.sendMessage(f.conversationId,{content:input});
   assert.deepEqual(result.message.attachments,[]);assert.match(f.calls[1].body.messages[2].content,/不吃辣/);
   const ctx=JSON.parse(f.calls[1].body.messages[2].content.slice(f.calls[1].body.messages[2].content.indexOf('{')));

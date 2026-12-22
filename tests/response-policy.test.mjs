@@ -354,8 +354,8 @@ test('mute during an already started music lookup suppresses its result before c
 
 test('confirmed preferences are bounded reference data, independent from familiarity frequency',async t=>{
   const f=fixture(t,[mediaReply({})]);const id=addConversation(f.api,f.personaId);
-  f.api.saveMemory({personaId:f.personaId,content:'喜欢轻柔的纯音乐',category:'preference'});
-  const unconfirmed=f.api.saveMemory({personaId:f.personaId,content:'UNCONFIRMED_MUSIC_TASTE',category:'preference'}).memory;f.store.run("UPDATE memories SET source='conversation',confirmedAt=NULL WHERE id=?",unconfirmed.id);
+  f.api.saveMemory({personaId:f.personaId,content:'喜欢轻柔的纯音乐',category:'preference',scope:'shared'});
+  const unconfirmed=f.api.saveMemory({personaId:f.personaId,content:'UNCONFIRMED_MUSIC_TASTE',category:'preference',scope:'shared'}).memory;f.store.run("UPDATE memories SET source='conversation',confirmedAt=NULL WHERE id=?",unconfirmed.id);
   await f.api.sendMessage(id,{content:'你好。'});const context=JSON.parse(f.calls[0].body.messages[2].content.split('\n').slice(1).join('\n'));
   assert.deepEqual(context.responsePolicy.confirmedPreferences,['喜欢轻柔的纯音乐']);assert.equal(snapshot(f,id).responseBehavior.interval,5);
 });
