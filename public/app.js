@@ -2943,7 +2943,19 @@ async function executeChatTurn({ continueScene = false, targetPersonaId = null }
     const autoReply = !isGroup && result.message?.id != null && ttsConfig().autoPlay && ttsConfig().hasApiKey && sanitizeClientVoiceText(result.message.content)
       ? { message: result.message, personaId: result.message.speakerPersonaId || personaId || '' }
       : null;
-    await refreshData({ silent: true, draw: false });
+    const existingConv = (state.data?.conversations || []).find(c => c.id === conversationId);
+    if (existingConv) {
+      const updatedTitle = existingConv.title === '新的对话' && content
+        ? content.slice(0, 32)
+        : existingConv.title;
+      const updatedConv = { ...existingConv, title: updatedTitle, updatedAt: new Date().toISOString() };
+      state.data.conversations = [
+        updatedConv,
+        ...state.data.conversations.filter(c => c.id !== conversationId)
+      ];
+    } else {
+      await refreshData({ silent: true, draw: false });
+    }
     if (autoReply) {
       const vm = ttsConfig().voiceMode;
       const raw = String(autoReply.message.content || '');
