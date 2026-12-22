@@ -182,7 +182,8 @@ data class MessageWindow(
 
 data class BuiltPromptContext(
     val messages: List<ChatPromptMessage>,
-    val citationsJson: String
+    val citationsJson: String,
+    val rawLatestUserText: String = ""
 )
 
 data class CompactionResult(
@@ -1771,7 +1772,8 @@ class QiYiRepository(
         }
         return BuiltPromptContext(
             messages = promptMessages,
-            citationsJson = if (isCompanionTurn) "" else KnowledgeEngine.encodeCitations(knowledgeHits, memoryHits.map { it.memory.id })
+            citationsJson = if (isCompanionTurn) "" else KnowledgeEngine.encodeCitations(knowledgeHits, memoryHits.map { it.memory.id }),
+            rawLatestUserText = if (lastUserIdx >= 0) history[lastUserIdx].content else ""
         )
     }
 
@@ -1788,6 +1790,7 @@ class QiYiRepository(
         approvalBroker: ApprovalBroker? = null,
         onWaitingApproval: (ApprovalTicket?) -> Unit = {},
         userQuestionBroker: UserQuestionBroker? = null,
+        rawUserInput: String = "",
         onWaitingQuestion: (UserQuestionTicket?) -> Unit = {},
         onPlanUpdate: (AgentPlanState) -> Unit = {}
     ): Flow<StreamChunk> = flow {
@@ -2001,7 +2004,17 @@ class QiYiRepository(
                             maxChars = args["max_chars"]?.jsonPrimitive?.intOrNull ?: 12_000
                         )
                         enableMemoryTools && agentMemoryTools!!.handlesTool(clean) ->
-                            agentMemoryTools.execute(clean, args, persona.id, conversationId)
+                            agentMemoryTools.execute(
+                                toolName = clean,
+                                args = args,
+                                personaId = persona.id,
+                                currentConversationId = conversationId,
+                                conversationMode = if (isCompanionTurn) "chat" else "agent",
+                                isVault = isVaultTurn,
+                                isGroup = convForTools?.isGroup == true,
+                                approvalBroker = approvalBroker,
+                                onWaitingApproval = onWaitingApproval
+                            )
                         clean == "plan_create" -> executePlanCreate(args, planHolder, onPlanUpdate)
                         clean == "plan_update" -> executePlanUpdate(args, planHolder, onPlanUpdate)
                         clean == "scheduled_task_list" -> executeScheduledTaskList()
@@ -2088,7 +2101,7 @@ class QiYiRepository(
             }
 
         val latestUserRaw = promptMessages.lastOrNull { it.role == "user" }?.content.orEmpty()
-        val slash = SubAgentRunner.parseSlashCommand(latestUserRaw)
+        val slash = SubAgentRunner.parseSlashCommand(rawUserInput.ifBlank { latestUserRaw })
         var effectiveMessages = promptMessages
         var finalToolsEnabled = effectiveToolsEnabled
         var finalExtraTools = extraTools

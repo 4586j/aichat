@@ -4,6 +4,7 @@ import com.qiyi.companion.data.db.MemoryEntity
 import com.qiyi.companion.data.db.MemoryTripleEntity
 import com.qiyi.companion.data.db.QiYiDatabase
 import com.qiyi.companion.data.knowledge.KnowledgeEngine
+import com.qiyi.companion.data.knowledge.MemoryLogicEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
@@ -34,13 +35,21 @@ class AgentMemoryAndHistoryTools(
         toolName: String,
         args: JsonObject,
         personaId: String,
-        currentConversationId: String
+        currentConversationId: String,
+        conversationMode: String = "agent",
+        isVault: Boolean = false,
+        isGroup: Boolean = false,
+        approvalBroker: ApprovalBroker? = null,
+        onWaitingApproval: (ApprovalTicket?) -> Unit = {}
     ): String = withContext(Dispatchers.IO) {
         when (toolName.trim().lowercase(Locale.US)) {
             "memory_search" -> {
                 val query = args["query"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
                 val category = args["category"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                val candidates = db.memoryDao().listRelevantCandidates(personaId)
+                val nowMs = System.currentTimeMillis()
+                val candidates = db.memoryDao().listAll()
+                    .filter { MemoryLogicEngine.canReadMemory(it, personaId, isVault, conversationMode, isGroup) }
+                    .filter { MemoryLogicEngine.isMemoryValidAt(it, nowMs) }
                     .filter { category.isBlank() || it.category.equals(category, ignoreCase = true) }
                 val hits = if (query.isEmpty()) {
                     candidates.take(8)
@@ -81,12 +90,21 @@ class AgentMemoryAndHistoryTools(
                 val category = args["category"]?.jsonPrimitive?.contentOrNull?.trim()?.ifEmpty { "fact" } ?: "fact"
                 val importance = (args["importance"]?.jsonPrimitive?.intOrNull ?: 3).coerceIn(1, 5)
                 val isPinned = args["is_pinned"]?.jsonPrimitive?.booleanOrNull ?: false
-                val globalScope = args["global_scope"]?.jsonPrimitive?.booleanOrNull ?: true
-                val targetPersonaId = if (globalScope) null else personaId.takeIf { it.isNotBlank() }
+                val globalScopeArg = args["global_scope"]?.jsonPrimitive?.booleanOrNull
+                val requestedScope = args["scope"]?.jsonPrimitive?.contentOrNull?.trim()
+                    ?: if (globalScopeArg == true) MemoryLogicEngine.SCOPE_SHARED else null
+                val resolvedScope = MemoryLogicEngine.resolveWriteScope(
+                    isVault = isVault,
+                    conversationMode = conversationMode,
+                    requestedScope = requestedScope
+                )
+                val targetPersonaId = if (resolvedScope == MemoryLogicEngine.SCOPE_SHARED) null else personaId.takeIf { it.isNotBlank() }
 
                 val existing = db.memoryDao().listAll()
                 val dup = existing.firstOrNull {
-                    it.content.trim().equals(content, ignoreCase = true)
+                    MemoryLogicEngine.effectiveScope(it) == resolvedScope &&
+                        it.personaId == targetPersonaId &&
+                        it.content.trim().equals(content, ignoreCase = true)
                 }
                 val now = System.currentTimeMillis()
                 val entity = MemoryEntity(
@@ -97,7 +115,8 @@ class AgentMemoryAndHistoryTools(
                     importance = maxOf(importance, dup?.importance ?: 1),
                     isPinned = isPinned || (dup?.isPinned == true),
                     createdAt = dup?.createdAt ?: now,
-                    updatedAt = now
+                    updatedAt = now,
+                    scope = resolvedScope
                 )
                 db.memoryDao().upsert(entity)
                 if (dup != null) "已更新合并已有长期记忆：${entity.content}" else "已记入长期记忆：[${entity.category}] ${entity.content}"
@@ -117,8 +136,30 @@ class AgentMemoryAndHistoryTools(
                 when {
                     directHits.size == 1 -> {
                         val victim = directHits.first()
-                        db.memoryDao().deleteById(victim.id)
-                        "已遗忘并删除记忆：[id=${victim.id.take(8)}] ${victim.content}"
+                        val broker = approvalBroker
+                            ?: return@withContext "删除长期记忆需要用户明确确认，当前环境未接入审批通道，已取消删除：[id=${victim.id.take(8)}] ${victim.content}"
+                        val ticket = ApprovalTicket(
+                            ticketId = UUID.randomUUID().toString(),
+                            conversationId = currentConversationId,
+                            toolName = "memory_delete",
+                            title = "确认删除长期记忆",
+                            summary = "作用域：${MemoryLogicEngine.effectiveScope(victim)} · ID：${victim.id.take(8)}",
+                            diffPreview = "- [${victim.category}] ${victim.content}",
+                            argsSummary = target.take(120),
+                            allowSessionTrust = false
+                        )
+                        onWaitingApproval(ticket)
+                        val outcome = try {
+                            broker.requestApproval(ticket)
+                        } finally {
+                            onWaitingApproval(null)
+                        }
+                        if (outcome == ApprovalOutcome.APPROVED || outcome == ApprovalOutcome.APPROVED_SESSION) {
+                            db.memoryDao().deleteById(victim.id)
+                            "已遗忘并删除记忆：[id=${victim.id.take(8)}] ${victim.content}"
+                        } else {
+                            "用户未批准删除记忆（${outcome.name}），数据未变更。"
+                        }
                     }
                     directHits.size > 1 -> "匹配到 ${directHits.size} 条记忆，请指定更精确的 id 前缀避免误删：\n" +
                         directHits.take(5).joinToString("\n") { "- id=${it.id.take(8)}: ${it.content}" }
@@ -173,8 +214,30 @@ class AgentMemoryAndHistoryTools(
                         matched.take(5).joinToString("\n") { "- id=${it.id.take(8)}: ${it.subject} → ${it.predicate} → ${it.objectValue}" }
                     else -> {
                         val victim = matched.first()
-                        db.memoryTripleDao().deleteById(victim.id)
-                        "已删除关系三元组：${victim.subject} → ${victim.predicate} → ${victim.objectValue}"
+                        val broker = approvalBroker
+                            ?: return@withContext "删除关系三元组需要用户明确确认，当前环境未接入审批通道，已取消删除：[id=${victim.id.take(8)}] ${victim.subject} → ${victim.predicate} → ${victim.objectValue}"
+                        val ticket = ApprovalTicket(
+                            ticketId = UUID.randomUUID().toString(),
+                            conversationId = currentConversationId,
+                            toolName = "memory_triple_delete",
+                            title = "确认删除关系三元组",
+                            summary = "ID：${victim.id.take(8)}",
+                            diffPreview = "- ${victim.subject} → ${victim.predicate} → ${victim.objectValue}",
+                            argsSummary = idPrefix.ifBlank { "${victim.subject} ${victim.predicate} ${victim.objectValue}" }.take(120),
+                            allowSessionTrust = false
+                        )
+                        onWaitingApproval(ticket)
+                        val outcome = try {
+                            broker.requestApproval(ticket)
+                        } finally {
+                            onWaitingApproval(null)
+                        }
+                        if (outcome == ApprovalOutcome.APPROVED || outcome == ApprovalOutcome.APPROVED_SESSION) {
+                            db.memoryTripleDao().deleteById(victim.id)
+                            "已删除关系三元组：${victim.subject} → ${victim.predicate} → ${victim.objectValue}"
+                        } else {
+                            "用户未批准删除关系三元组（${outcome.name}），数据未变更。"
+                        }
                     }
                 }
             }

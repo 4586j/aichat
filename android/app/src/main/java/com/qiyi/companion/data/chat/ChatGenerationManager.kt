@@ -256,6 +256,7 @@ class ChatGenerationManager(
                                 }
                             },
                             userQuestionBroker = questionBroker,
+                            rawUserInput = promptContext.rawLatestUserText,
                             onWaitingQuestion = { q ->
                                 flushStreamUi(force = true)
                                 if (q != null) {
