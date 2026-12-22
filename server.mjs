@@ -14,6 +14,7 @@ import { SSE_EVENTS, SSE_PHASES } from './public/sse-protocol.js';
 import { loadLocalEnvironment, readTunnelConfig, createTunnelManager } from './lib/startup.mjs';
 import { createLocalModelKey } from './lib/local-model-key.mjs';
 import { createVaultManager, parseCookieHeader, VAULT_COOKIE_NAME } from './lib/hidden-vault.mjs';
+import { isPrivateLanHost, verifySyncBearerToken } from './lib/sync-v1.mjs';
 import { once } from 'node:events';
 
 const ROOT = fileURLToPath(new URL('.', import.meta.url));
@@ -484,7 +485,20 @@ export async function startServer({ port = 4317, dbPath = join(ROOT, 'data', 'ag
     try {
       const allowedHosts = [`127.0.0.1:${currentPort}`, `localhost:${currentPort}`];
       const host = request.headers.host;
-      if (!allowedHosts.includes(host)) throw new AppError('仅接受本机地址访问。', 403);
+      const isLocalHost = allowedHosts.includes(host);
+      const rawPath = String(request.url || '').split('?')[0];
+      const isSyncV1Route = rawPath.startsWith('/api/sync/v1/');
+      const syncToken = String(process.env.QIYI_SYNC_TOKEN || '').trim();
+      if (!isLocalHost) {
+        if (!isSyncV1Route || !syncToken || !isPrivateLanHost(host, currentPort)) {
+          throw new AppError('仅接受本机地址访问。', 403);
+        }
+        if (!verifySyncBearerToken(request.headers.authorization, syncToken)) {
+          throw new AppError('局域网同步配对凭据无效或缺失。', 401);
+        }
+      } else if (isSyncV1Route && syncToken && request.headers.authorization && !verifySyncBearerToken(request.headers.authorization, syncToken)) {
+        throw new AppError('局域网同步配对凭据无效。', 401);
+      }
       const url = new URL(request.url, `http://${host}`);
       const origin = request.headers.origin;
       const isSocialExt = url.pathname.startsWith('/api/social/')

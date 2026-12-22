@@ -81,6 +81,18 @@ class LanSyncEngine(
         prefs.edit().putString(KEY_PC_URL, url.trim()).apply()
     }
 
+    fun getSavedPairingToken(): String = prefs.getString(KEY_SYNC_TOKEN, "").orEmpty()
+
+    fun savePairingToken(token: String) {
+        prefs.edit().putString(KEY_SYNC_TOKEN, token.trim()).apply()
+    }
+
+    private fun Request.Builder.withSyncAuth(): Request.Builder {
+        val token = getSavedPairingToken()
+        if (token.isNotBlank()) header("Authorization", "Bearer $token")
+        return this
+    }
+
     suspend fun probePcBridge(rawUrl: String): LanSyncProbeResult = withContext(Dispatchers.IO) {
         val baseUrl = normalizeLanBaseUrl(rawUrl)
         savePcUrl(baseUrl)
@@ -190,7 +202,7 @@ class LanSyncEngine(
 
         // Prefer /api/sync/v1/snapshot (minimal payload), falling back to /api/backup/export for older PC builds.
         val pcSnap = runCatching {
-            val req = Request.Builder().url("$baseUrl/api/sync/v1/snapshot").get().build()
+            val req = Request.Builder().url("$baseUrl/api/sync/v1/snapshot").withSyncAuth().get().build()
             http.newCall(req).execute().use { resp ->
                 if (resp.isSuccessful) parsePcBackupJsonStrict(resp.body?.string().orEmpty()) else null
             }
@@ -236,6 +248,7 @@ class LanSyncEngine(
             }.toString()
             val req = Request.Builder()
                 .url("$baseUrl/api/sync/v1/documents")
+                .withSyncAuth()
                 .post(payload.toRequestBody(jsonMedia))
                 .build()
             val ok = runCatching {
@@ -265,6 +278,7 @@ class LanSyncEngine(
             }.toString()
             val req = Request.Builder()
                 .url("$baseUrl/api/sync/v1/memories")
+                .withSyncAuth()
                 .post(payload.toRequestBody(jsonMedia))
                 .build()
             val ok = runCatching {
@@ -287,6 +301,7 @@ class LanSyncEngine(
     companion object {
         private const val PREFS_NAME = "qiyi_lan_sync_v1"
         private const val KEY_PC_URL = "pc_bridge_url"
+        private const val KEY_SYNC_TOKEN = "pc_sync_token"
 
         fun normalizeLanBaseUrl(raw: String): String {
             var s = raw.trim().trimEnd('/')

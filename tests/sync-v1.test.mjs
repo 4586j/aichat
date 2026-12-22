@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fixture } from './helpers.mjs';
+import { isPrivateLanHost, verifySyncBearerToken } from '../lib/sync-v1.mjs';
 
 test('A07 sync-v1 snapshot excludes settings/conversations/messages and exposes minimal sync sets', async t => {
   const { api } = fixture(t, []);
@@ -61,4 +62,20 @@ test('A07 sync-v1 document and memory imports preserve scopes, normalize importa
     () => api.syncImportMemory({ personaId, content: '非法作用域', scope: 'secret_other' }),
     err => err?.status === 400
   );
+});
+
+test('A07 sync-v1 security helpers allow only RFC1918 private LAN hosts on matching port and valid Bearer token', () => {
+  assert.equal(isPrivateLanHost('192.168.1.8:4317', 4317), true);
+  assert.equal(isPrivateLanHost('10.0.0.5:4317', 4317), true);
+  assert.equal(isPrivateLanHost('172.16.2.1:4317', 4317), true);
+  assert.equal(isPrivateLanHost('127.0.0.1:4317', 4317), true);
+  assert.equal(isPrivateLanHost('192.168.1.8:9999', 4317), false);
+  assert.equal(isPrivateLanHost('8.8.8.8:4317', 4317), false);
+  assert.equal(isPrivateLanHost('172.32.0.1:4317', 4317), false);
+  assert.equal(isPrivateLanHost('evil.example.com:4317', 4317), false);
+
+  assert.equal(verifySyncBearerToken('Bearer my-secret-token', 'my-secret-token'), true);
+  assert.equal(verifySyncBearerToken('Bearer wrong-token', 'my-secret-token'), false);
+  assert.equal(verifySyncBearerToken('my-secret-token', 'my-secret-token'), false);
+  assert.equal(verifySyncBearerToken('Bearer my-secret-token', ''), false);
 });
