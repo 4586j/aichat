@@ -7,6 +7,7 @@ import { createMemory } from '../lib/memory.mjs';
 import { createService } from '../lib/service.mjs';
 import { buildTurnContext } from '../lib/turn-pipeline.mjs';
 import { semanticAnswer } from '../lib/semantic-answer.mjs';
+import { fixture, addConversation } from './helpers.mjs';
 
 function seedPersona(store, id = 'p1', name = '测试角色') {
   const stamp = now();
@@ -197,4 +198,27 @@ test('A03: agent mode excludes persona-scoped and expired preferences in both le
   } finally {
     store.close();
   }
+});
+
+test('A06: image attachments are preserved without 2M truncation and reject >11.2M with 413', async t => {
+  const { api, personaId } = fixture(t, ['收到图片']);
+  const convId = addConversation(api, personaId);
+
+  const bigImgData = 'data:image/png;base64,' + 'A'.repeat(2_800_000);
+  await api.sendMessage(convId, {
+    content: '看大图',
+    attachments: [{ id: 'img-big', name: 'big.png', format: 'png', type: 'image', size: 2_100_000, content: bigImgData }],
+  });
+  const detail = api.getConversation(convId);
+  const savedImg = detail.messages[0]?.attachments?.[0];
+  assert.equal(savedImg?.content?.length, bigImgData.length);
+
+  const tooBig = 'data:image/png;base64,' + 'B'.repeat(11_250_000);
+  await assert.rejects(
+    () => api.sendMessage(convId, {
+      content: '超大',
+      attachments: [{ id: 'img-huge', name: 'huge.png', format: 'png', type: 'image', size: 8_500_000, content: tooBig }],
+    }),
+    err => err?.status === 413
+  );
 });

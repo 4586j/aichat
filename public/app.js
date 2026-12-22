@@ -2663,19 +2663,24 @@ async function executeChatTurn({ continueScene = false, targetPersonaId = null }
     if (tok === '/btw' || tok === '/顺便') {
       if (!arg) { toast('用法：/btw <旁白问题>（阅后即焚，不写入聊天记录）', 'info'); return; }
       state.drafts.delete(key);
+      const btwSeq = (state.btwSeq = (state.btwSeq || 0) + 1);
+      const btwConvId = state.conversationId;
+      const btwPersonaId = state.personaId;
       state.btwCard = { question: arg, answer: '', loading: true, error: '' };
       renderPage();
       try {
-        const res = await api('/chat/btw', 'POST', { conversationId: state.conversationId, personaId: state.personaId, question: arg });
+        const res = await api('/chat/btw', 'POST', { conversationId: btwConvId, personaId: btwPersonaId, question: arg });
+        if (state.btwSeq !== btwSeq) return;
         state.btwCard = { question: arg, answer: res.answer || '（暂无回复）', loading: false, error: '' };
       } catch (err) {
+        if (state.btwSeq !== btwSeq) return;
         state.btwCard = { question: arg, answer: '', loading: false, error: err.message || '旁白提问失败。' };
       }
       renderPage();
       return;
     }
     if (tok === '/remember' || tok === '/记住') {
-      if (isVaultPersona(state.personaId)) { toast('密室模式为本地离线隐私空间，不支持写入主库长期记忆。', 'error'); return; }
+      if (isVaultPersona(state.personaId)) { toast('密室模式为独立加密隐私空间，不支持写入主库长期记忆。', 'error'); return; }
       if (!arg) { toast('用法：/remember <内容>（或 /记住 共享：<通用档案>）', 'info'); return; }
       const sharedMatch = arg.match(/^(?:共享|全局|shared|global)\s*[:：]\s*([\s\S]+)$/iu);
       const agentMatch = arg.match(/^(?:agent|工作|工作台)\s*[:：]\s*([\s\S]+)$/iu);
@@ -2787,12 +2792,26 @@ async function executeChatTurn({ continueScene = false, targetPersonaId = null }
           attachments: draftAttachments.map(a => ({ id: a.id, name: a.name, format: a.format, type: a.type, size: a.size, lineCount: a.lineCount, charCount: a.charCount, content: a.content }))
         };
 
+    const draftAttById = new Map(draftAttachments.map(a => [a.id, a]));
+    const hydrateSentImages = msg => {
+      if (!msg || !Array.isArray(msg.attachments)) return msg;
+      return {
+        ...msg,
+        attachments: msg.attachments.map(a => {
+          if (a?.type === 'image' && a?.deferredPreview && draftAttById.has(a.id)) {
+            return { ...a, content: draftAttById.get(a.id).content, deferredPreview: false };
+          }
+          return a;
+        })
+      };
+    };
     const result = await requestChat(`/conversations/${endpointId(conversationId)}/messages`, payload, event => {
       if (outgoing.controller.signal.aborted) return;
       const messages = state.messages.get(conversationId) || [];
       if (event.type === SSE_EVENTS.USER_MESSAGE && event.userMessage) {
         outgoing.userMessageSaved = true;
-        if (!messages.some(m => m.id === event.userMessage.id)) messages.push(event.userMessage);
+        const userMsg = hydrateSentImages(event.userMessage);
+        if (!messages.some(m => m.id === userMsg.id)) messages.push(userMsg);
         state.messages.set(conversationId, messages);
         if (state.page === 'chat' && state.conversationId === conversationId) renderPage({ toBottom: true });
         return;
@@ -2870,9 +2889,10 @@ async function executeChatTurn({ continueScene = false, targetPersonaId = null }
       petsUI.react('reply', '回复来啦，陪你慢慢看。');
     }
     const messages = state.messages.get(conversationId) || [];
+    const hydratedUserMsg = hydrateSentImages(result.userMessage);
     const finalizedList = isGroup
-      ? [result.userMessage, ...(Array.isArray(result.messages) ? result.messages : [])]
-      : [result.userMessage, result.message ? { ...result.message, sources: result.sources ?? result.message?.sources ?? [], recalledMemories: result.recalledMemories ?? result.message?.recalledMemories ?? [] } : null];
+      ? [hydratedUserMsg, ...(Array.isArray(result.messages) ? result.messages : [])]
+      : [hydratedUserMsg, result.message ? { ...result.message, sources: result.sources ?? result.message?.sources ?? [], recalledMemories: result.recalledMemories ?? result.message?.recalledMemories ?? [] } : null];
     for (const message of finalizedList) {
       if (message && message.id != null && !messages.some(m => m.id === message.id)) messages.push(message);
     }
@@ -3520,6 +3540,10 @@ async function lockVaultScope(slotId = '') {
     state.personaConversations.delete(personaModeKey(p.id, 'chat'));
     state.personaConversations.delete(personaModeKey(p.id, 'agent'));
     if (state.personaId === p.id) { state.personaId = ''; state.conversationId = null; }
+  }
+  if (lockedPersonas.length || !slotId) {
+    state.btwSeq = (state.btwSeq || 0) + 1;
+    state.btwCard = null;
   }
   if (!slotId || state.knowledge.scope === slotId) {
     state.knowledge.scope = 'public';

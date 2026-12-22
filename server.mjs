@@ -609,9 +609,27 @@ export async function startServer({ port = 4317, dbPath = join(ROOT, 'data', 'ag
           const abort=()=>controller.abort();response.once('close',abort);
           response.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','X-Accel-Buffering':'no'});
           response.flushHeaders();
+          const stripMsgImages = msg => {
+            if (!msg || !Array.isArray(msg.attachments) || !msg.attachments.some(a => a?.type === 'image' && a?.content)) return msg;
+            return {
+              ...msg,
+              attachments: msg.attachments.map(a =>
+                a?.type === 'image' && a?.content ? { ...a, content: '', deferredPreview: true } : a
+              )
+            };
+          };
+          const stripSsePayload = data => {
+            if (!data || typeof data !== 'object') return data;
+            let next = data;
+            if (next.userMessage) next = { ...next, userMessage: stripMsgImages(next.userMessage) };
+            if (next.message) next = { ...next, message: stripMsgImages(next.message) };
+            if (Array.isArray(next.messages)) next = { ...next, messages: next.messages.map(stripMsgImages) };
+            return next;
+          };
           const emit=async({type,...data})=>{
             controller.signal.throwIfAborted();
-            if(!response.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`))await once(response,'drain',{signal:controller.signal});
+            const safeData=stripSsePayload(data);
+            if(!response.write(`event: ${type}\ndata: ${JSON.stringify(safeData)}\n\n`))await once(response,'drain',{signal:controller.signal});
           };
           const heartbeat=setInterval(()=>{if(!response.destroyed&&!response.writableNeedDrain)response.write(': keepalive\n\n');},15000);
           try{
