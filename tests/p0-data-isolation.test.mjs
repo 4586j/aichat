@@ -293,3 +293,17 @@ test('C02: getConversation supports cursor pagination (limit + beforeId) with ba
   assert.equal(page3.messages[0].content, 'msg-1');
   assert.equal(page3.messages[19].content, 'msg-20');
 });
+
+test('C01: incremental knowledge import and delete update cached index consistently', async t => {
+  const { api } = fixture(t, []);
+  const docA = (await api.importDocument({ name: 'alpha.md', data: Buffer.from('alpha lotus pond', 'utf8').toString('base64') })).document;
+  assert.ok(api.searchKnowledge({ query: 'alpha' }).sources.some(s => s.name === 'alpha.md'));
+
+  await api.importDocument({ name: 'beta.md', data: Buffer.from('beta bamboo grove', 'utf8').toString('base64') });
+  assert.ok(api.searchKnowledge({ query: 'alpha' }).sources.some(s => s.name === 'alpha.md'));
+  assert.ok(api.searchKnowledge({ query: 'beta' }).sources.some(s => s.name === 'beta.md'));
+
+  api.deleteDocument(docA.id);
+  assert.equal(api.searchKnowledge({ query: 'alpha' }).sources.length, 0);
+  assert.ok(api.searchKnowledge({ query: 'beta' }).sources.some(s => s.name === 'beta.md'));
+});
