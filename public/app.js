@@ -135,7 +135,7 @@ const state = {
   chatMode: (() => {
     try { return localStorage.getItem('qiyi-chat-mode') === 'agent' ? 'agent' : 'chat'; } catch { return 'chat'; }
   })(),
-  messages: new Map(), loadingConversations: new Set(), loadErrors: new Map(),
+  messages: new Map(), messagePageMeta: new Map(), loadingConversations: new Set(), loadErrors: new Map(),
   drafts: new Map(), draftVersions: new Map(), chatErrors: new Map(), streamFailures: new Map(), sending: null, newConversationBusy: false,
   setupPrompts: new Set(),
   attachments: new Map(),
@@ -2422,6 +2422,7 @@ function renderChat() {
       `}
       <div id="chat-messages" class="chat-messages" tabindex="0" data-conversation="${e(key)}" role="log" aria-live="polite" aria-relevant="additions text" aria-label="聊天消息" aria-busy="${Boolean(loading || sendingHere)}">
         ${loadError ? `${errorHTML(loadError)}${button('重新读取会话', 'reload-conversation', { iconName: 'refresh', busy: loading })}` : ''}
+        ${state.conversationId && state.messagePageMeta.get(state.conversationId)?.hasMore ? `<div class="chat-load-more" style="text-align:center;margin:8px 0;">${button(state.messagePageMeta.get(state.conversationId)?.loadingMore ? '正在加载更早消息…' : '加载更早消息', 'load-older-messages', { iconName: 'refresh', busy: Boolean(state.messagePageMeta.get(state.conversationId)?.loadingMore) })}</div>` : ''}
         ${messages.length ? messages.map((m, idx, all) => renderMessage(m, persona, all[idx - 1], { isGroup, isCompanion: companion })).join('') : setupPrompt || sendingHere || state.streamFailures.has(key) ? '' : loading ? '<div class="loading-state" role="status"><span class="spinner"></span>正在读取对话…</div>' : isGroup ? `<div class="chat-welcome"><div class="orbit-mark" aria-hidden="true">${icon('users')}</div><h2>${e(title || '多人情景剧已就绪')}</h2><div class="welcome-rule"></div><span class="greeting-label">在场角色：${e(members.map(m => m.name).join(' · '))}</span><p class="plain-text">${e(activeConv.scenePrompt || '可以直接打字开启对话，切换到「旁白」推进场景变化，或直接点击「继续聊」看角色先聊起来。')}</p><div class="group-welcome-actions">${button('让角色先开场', 'continue-group-scene', { kind: 'primary', iconName: 'play', busy: Boolean(state.sending) })}</div></div>` : !persona ? `<div class="chat-welcome"><div class="orbit-mark" aria-hidden="true">${icon('leaf')}</div><h2>先创建一个角色</h2><div class="welcome-rule"></div><p>创建角色后即可开始对话。</p>${button('创建角色', 'create-persona', { kind: 'primary', iconName: 'plus' })}</div>` : companion ? `<div class="chat-welcome chat-welcome-companion">${renderPersonaAvatar(persona, 'avatar-octagon')}<h2>${e(persona.name)}</h2><div class="companion-bubble-stack chat-welcome-bubbles">${greetingParts.map(part => `<div class="companion-bubble">${e(part)}</div>`).join('')}</div></div>` : `<div class="chat-welcome"><div class="orbit-mark" aria-hidden="true">${icon('leaf')}</div><h2>${e(persona.name)} · Agent 助理</h2><div class="welcome-rule"></div><span class="greeting-label">多步工具调用 · 书阁检索 · 精确计算与审批</span><p class="plain-text">${e(persona.greeting || '可以让我检索本地知识库、做数据计算、整理长文或分析你附带的文件。')}</p><span class="micro muted">发送消息后才会调用模型与工具</span></div>`}
         ${setupPrompt}
         ${sendingHere&&!state.sending.completed ? renderLiveReply(state.sending,persona) : !sendingHere&&state.streamFailures.has(key) ? renderLiveReply(state.streamFailures.get(key),persona) : ''}
@@ -2486,13 +2487,48 @@ async function loadConversation(id) {
   state.loadErrors.delete(id);
   renderPage();
   try {
-    const result = await api(`/conversations/${endpointId(id)}`);
+    const result = await api(`/conversations/${endpointId(id)}?limit=50`);
     markMessagesSeen(id, result.messages || []);
     state.messages.set(id, result.messages || []);
+    state.messagePageMeta.set(id, {
+      hasMore: Boolean(result.hasMore),
+      oldestMessageId: result.oldestMessageId ?? result.messages?.[0]?.id ?? null,
+      loadingMore: false,
+    });
     if ((result.messages || []).some(m => m.origin && m.origin !== 'user' && !m.readAt)) void api('/inbox/read', 'POST', { conversationId: id }).catch(() => {});
     if (state.conversationId === id && currentConversation()?.kind !== 'group') void chatStateUI.refresh();
   } catch (error) { state.loadErrors.set(id, error.message); }
   finally { state.loadingConversations.delete(id); if (state.page === 'chat') renderPage(); }
+}
+async function loadOlderMessages(id) {
+  const meta = state.messagePageMeta.get(id);
+  if (!id || !meta?.hasMore || meta.loadingMore || !meta.oldestMessageId) return;
+  state.messagePageMeta.set(id, { ...meta, loadingMore: true });
+  renderPage();
+  const listEl = $('#chat-messages');
+  const prevHeight = listEl ? listEl.scrollHeight : 0;
+  try {
+    const result = await api(`/conversations/${endpointId(id)}?limit=50&beforeId=${encodeURIComponent(meta.oldestMessageId)}`);
+    const older = result.messages || [];
+    const current = state.messages.get(id) || [];
+    const seen = new Set(current.map(m => m.id));
+    const merged = [...older.filter(m => !seen.has(m.id)), ...current];
+    state.messages.set(id, merged);
+    state.messagePageMeta.set(id, {
+      hasMore: Boolean(result.hasMore),
+      oldestMessageId: result.oldestMessageId ?? merged[0]?.id ?? null,
+      loadingMore: false,
+    });
+    if (state.page === 'chat' && state.conversationId === id) {
+      renderPage({ toBottom: false });
+      const nextListEl = $('#chat-messages');
+      if (nextListEl) nextListEl.scrollTop += Math.max(0, nextListEl.scrollHeight - prevHeight);
+    }
+  } catch (error) {
+    state.messagePageMeta.set(id, { ...meta, loadingMore: false });
+    toast(error.message || '加载更早消息失败。', 'error');
+    if (state.page === 'chat') renderPage();
+  }
 }
 async function openConversation(id) {
   const conversation = state.data.conversations.find(c => c.id === id);
@@ -3525,6 +3561,7 @@ async function lockVaultScope(slotId = '') {
   await api('/vault/lock', 'POST', slotId ? { slotId } : {});
   for (const c of lockedConvs) {
     state.messages.delete(c.id);
+    state.messagePageMeta.delete(c.id);
     state.drafts.delete(c.id);
     state.attachments.delete(c.id);
     state.loadErrors.delete(c.id);
@@ -4256,6 +4293,7 @@ document.addEventListener('click', async event => {
       case 'response-settings': location.hash = 'settings'; requestAnimationFrame(() => $('.response-settings')?.scrollIntoView({ block: 'start' })); break;
       case 'remember-reply': { const message = (state.messages.get(state.conversationId) || []).find(m => String(m.id) === id); if (message) { openMemoryEditor(null, message.speakerPersonaId || ''); $('#memory-content').value = message.content.slice(0,1000); } break; }
       case 'reload-conversation': await loadConversation(state.conversationId); break;
+      case 'load-older-messages': await loadOlderMessages(state.conversationId); break;
       case 'export-conversation': exportCurrentConversation(); break;
       case 'regenerate-message': {
         if (state.sending) { toast('正在生成回复，请稍后再试', 'info'); break; }

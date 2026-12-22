@@ -193,8 +193,13 @@ const RESOURCE_HANDLERS = {
     if (method === 'PUT' && itemId && !action) return api.saveJournal(itemId, input);
     if (method === 'POST' && itemId && action === 'generate') return api.generateJournal(itemId, input);
   },
-  conversations: ({ api, method, itemId, action, input }) => {
-    if (method === 'GET' && itemId && !action) return api.getConversation(itemId);
+  conversations: ({ api, method, itemId, action, input, query }) => {
+    if (method === 'GET' && itemId && !action) {
+      return api.getConversation(itemId, {
+        limit: query?.get('limit') || null,
+        beforeId: query?.get('beforeId') || null,
+      });
+    }
     if (method === 'PUT' && itemId && !action) return api.updateConversation(itemId, input);
     if (method === 'POST' && itemId && action === 'branch') return api.branchConversation(itemId, input);
     if (method === 'POST' && itemId && action === 'messages') return api.sendMessage(itemId, input);
@@ -388,7 +393,12 @@ async function routeWithVault(api, vault, vaultToken, method, pathname, input, q
     if (resource === 'conversations' && itemId) {
       const rt = vault.findRuntimeByConversation(vaultToken, itemId);
       if (rt) {
-        if (method === 'GET' && !action) return rt.api.getConversation(itemId);
+        if (method === 'GET' && !action) {
+          return rt.api.getConversation(itemId, {
+            limit: query?.get('limit') || null,
+            beforeId: query?.get('beforeId') || null,
+          });
+        }
         if (method === 'PUT' && !action) { const res = rt.api.updateConversation(itemId, input); rt.persist(); return res; }
         if (method === 'POST' && action === 'branch') { const res = rt.api.branchConversation(itemId, input); rt.persist(); return res; }
         if (method === 'POST' && action === 'messages') { const res = await rt.api.sendMessage(itemId, input); rt.persist(); return res; }

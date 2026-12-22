@@ -259,3 +259,37 @@ test('B07: subagent parallel branches are counted in turn_traces.modelCalls and 
   const usageCount = store.get('SELECT COUNT(*) AS n FROM token_usage_logs WHERE conversationId=?', convId)?.n;
   assert.equal(usageCount, 3);
 });
+
+test('C02: getConversation supports cursor pagination (limit + beforeId) with backward compatibility', t => {
+  const { api, store, personaId } = fixture(t, []);
+  const convId = addConversation(api, personaId);
+  const stamp = now();
+  for (let i = 1; i <= 120; i++) {
+    store.run(
+      'INSERT INTO messages (conversationId,role,content,sources,recalledMemories,createdAt) VALUES (?,?,?,?,?,?)',
+      convId, i % 2 === 1 ? 'user' : 'assistant', `msg-${i}`, '[]', '[]', stamp
+    );
+  }
+
+  const full = api.getConversation(convId);
+  assert.equal(full.messages.length, 120);
+  assert.equal(full.hasMore, false);
+
+  const page1 = api.getConversation(convId, { limit: 50 });
+  assert.equal(page1.messages.length, 50);
+  assert.equal(page1.hasMore, true);
+  assert.equal(page1.messages[0].content, 'msg-71');
+  assert.equal(page1.messages[49].content, 'msg-120');
+
+  const page2 = api.getConversation(convId, { limit: 50, beforeId: page1.oldestMessageId });
+  assert.equal(page2.messages.length, 50);
+  assert.equal(page2.hasMore, true);
+  assert.equal(page2.messages[0].content, 'msg-21');
+  assert.equal(page2.messages[49].content, 'msg-70');
+
+  const page3 = api.getConversation(convId, { limit: 50, beforeId: page2.oldestMessageId });
+  assert.equal(page3.messages.length, 20);
+  assert.equal(page3.hasMore, false);
+  assert.equal(page3.messages[0].content, 'msg-1');
+  assert.equal(page3.messages[19].content, 'msg-20');
+});
