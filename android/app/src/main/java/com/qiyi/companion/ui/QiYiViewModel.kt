@@ -2379,6 +2379,13 @@ class QiYiViewModel(
     fun getSavedLanSyncUrl(): String =
         repository.lanSyncEngine?.getSavedPcUrl() ?: "http://192.168.1.100:4317"
 
+    fun getSavedLanSyncToken(): String =
+        repository.lanSyncEngine?.getSavedPairingToken().orEmpty()
+
+    fun saveLanSyncToken(token: String) {
+        repository.lanSyncEngine?.savePairingToken(token)
+    }
+
     suspend fun probeLanSync(rawUrl: String): com.qiyi.companion.data.sync.LanSyncProbeResult {
         val engine = repository.lanSyncEngine
             ?: return com.qiyi.companion.data.sync.LanSyncProbeResult(false, "同步引擎未初始化。")

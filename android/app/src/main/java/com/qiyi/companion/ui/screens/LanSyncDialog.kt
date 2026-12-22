@@ -50,6 +50,7 @@ fun LanSyncDialog(
     val scope = rememberCoroutineScope()
 
     var pcUrl by remember { mutableStateOf(viewModel.getSavedLanSyncUrl()) }
+    var pairingToken by remember { mutableStateOf(viewModel.getSavedLanSyncToken()) }
     var isBusy by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf<String?>(null) }
     var statusIsError by remember { mutableStateOf(false) }
@@ -75,7 +76,7 @@ fun LanSyncDialog(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "同 Wi-Fi 下与电脑版栖忆（server.mjs:4317）直连增量同步书阁文档、长期记忆与日记，自动去重且绝不传输 API Key。\n电脑端启动命令：HOST=0.0.0.0 node server.mjs",
+                        text = "同 Wi-Fi 下通过 /api/sync/v1/ 与电脑版栖忆（server.mjs:4317）安全增量同步书阁文档、长期记忆与日记，自动去重且绝不传输 API Key 或聊天记录。\n电脑端启动命令：QIYI_SYNC_TOKEN=<配对码> HOST=0.0.0.0 node server.mjs",
                         style = MaterialTheme.typography.labelSmall,
                         color = garden.ink,
                         modifier = Modifier.padding(10.dp)
@@ -91,9 +92,19 @@ fun LanSyncDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
 
+                OutlinedTextField(
+                    value = pairingToken,
+                    onValueChange = { pairingToken = it },
+                    label = { Text("配对码（QIYI_SYNC_TOKEN，可留空用于本机）") },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
                 OutlinedButton(
                     enabled = !isBusy && pcUrl.isNotBlank(),
                     onClick = {
+                        viewModel.saveLanSyncToken(pairingToken)
                         isBusy = true
                         statusText = "正在检测电脑端连通性…"
                         statusIsError = false
@@ -124,6 +135,7 @@ fun LanSyncDialog(
                         primary = true,
                         enabled = !isBusy && pcUrl.isNotBlank(),
                         onClick = {
+                            viewModel.saveLanSyncToken(pairingToken)
                             isBusy = true
                             statusText = "正在从电脑端增量拉取书阁、记忆与日记…"
                             statusIsError = false
@@ -147,6 +159,7 @@ fun LanSyncDialog(
                         primary = false,
                         enabled = !isBusy && pcUrl.isNotBlank(),
                         onClick = {
+                            viewModel.saveLanSyncToken(pairingToken)
                             isBusy = true
                             statusText = "正在向电脑端增量推送书阁与记忆…"
                             statusIsError = false
