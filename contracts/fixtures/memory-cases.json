@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "allowedReadScopes": [
+    { "isVault": false, "conversationMode": "agent", "isGroup": false, "expected": ["agent", "shared"] },
+    { "isVault": false, "conversationMode": "chat", "isGroup": false, "expected": ["persona", "shared"] },
+    { "isVault": false, "conversationMode": "agent", "isGroup": true, "expected": ["persona", "shared"] },
+    { "isVault": false, "conversationMode": "chat", "isGroup": true, "expected": ["persona", "shared"] },
+    { "isVault": true, "conversationMode": "chat", "isGroup": false, "expected": ["persona"] },
+    { "isVault": true, "conversationMode": "agent", "isGroup": false, "expected": ["persona"] }
+  ],
+  "resolveWriteScope": [
+    { "isVault": false, "conversationMode": "agent", "requestedScope": null, "expected": "agent" },
+    { "isVault": false, "conversationMode": "chat", "requestedScope": null, "expected": "persona" },
+    { "isVault": false, "conversationMode": "agent", "requestedScope": "shared", "expected": "shared" },
+    { "isVault": false, "conversationMode": "chat", "requestedScope": "agent", "expected": "agent" },
+    { "isVault": true, "conversationMode": "agent", "requestedScope": "shared", "expected": "persona" },
+    { "isVault": true, "conversationMode": "chat", "requestedScope": "agent", "expected": "persona" }
+  ],
+  "parseRememberScopePrefix": [
+    { "input": "共享：用户喜欢清淡饮食", "isVault": false, "conversationMode": "agent", "expectedScope": "shared", "expectedContent": "用户喜欢清淡饮食", "blockedVaultShared": false },
+    { "input": "工作：输出尽量精炼", "isVault": false, "conversationMode": "chat", "expectedScope": "agent", "expectedContent": "输出尽量精炼", "blockedVaultShared": false },
+    { "input": "共享：秘密笔记", "isVault": true, "conversationMode": "chat", "expectedScope": "persona", "expectedContent": "秘密笔记", "blockedVaultShared": true },
+    { "input": "普通一条记忆", "isVault": false, "conversationMode": "agent", "expectedScope": "agent", "expectedContent": "普通一条记忆", "blockedVaultShared": false }
+  ]
+}

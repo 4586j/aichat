@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "parseSlashCommand": [
+    { "input": "/calc 2+3", "expectedId": "calc", "expectedArg": "2+3", "expectedBranches": [] },
+    { "input": "/算 10*4", "expectedId": "calc", "expectedArg": "10*4", "expectedBranches": [] },
+    { "input": "/subagent 方案A | 方案B", "expectedId": "subagent", "expectedArg": "方案A | 方案B", "expectedBranches": ["方案A", "方案B"] },
+    { "input": "/调研 A；B；C；D", "expectedId": "subagent", "expectedArg": "A；B；C；D", "expectedBranches": ["A", "B", "C"] },
+    { "input": "/unknown foo", "expectedId": null },
+    { "input": "你好世界", "expectedId": null }
+  ]
+}
