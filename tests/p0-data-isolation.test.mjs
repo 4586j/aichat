@@ -222,3 +222,40 @@ test('A06: image attachments are preserved without 2M truncation and reject >11.
     err => err?.status === 413
   );
 });
+
+test('B02/B07: semantic mode preserves attachment content and routes /calc locally with 0 model calls', async t => {
+  const { api, personaId, calls } = fixture(t, [
+    JSON.stringify({ intent: 'chat', responseNeeds: 'chat', retrieval: { question: '总结附件', variants: [] }, music: { action: 'none', confidence: 'low', origin: 'none' }, sticker: { action: 'none', confidence: 'low', origin: 'none' }, help: { requested: false, topics: [] }, contexts: [], clarification: [] }),
+    '附件内容已收到。',
+  ]);
+  api.updateSettings({ intentMode: 'semantic' });
+  const convId = addConversation(api, personaId);
+
+  const calcRes = await api.sendMessage(convId, { content: '/calc 2+3' });
+  assert.match(calcRes.message.content, /5/);
+  assert.equal(calls.length, 0);
+
+  await api.sendMessage(convId, {
+    content: '总结附件',
+    attachments: [{ id: 'txt-1', name: 'note.txt', format: 'txt', type: 'text', size: 32, lineCount: 1, charCount: 22, content: 'ATTACHMENT_MARKER_7890' }],
+  });
+  const answerCall = calls[calls.length - 1];
+  assert.ok(JSON.stringify(answerCall.body.messages).includes('ATTACHMENT_MARKER_7890'));
+});
+
+test('B07: subagent parallel branches are counted in turn_traces.modelCalls and token_usage_logs', async t => {
+  const { api, store, personaId, calls } = fixture(t, [
+    '分支A结论',
+    '分支B结论',
+    '最终汇总回答',
+  ]);
+  api.updateSettings({ criticEnabled: false });
+  const convId = addConversation(api, personaId);
+
+  await api.sendMessage(convId, { content: '/subagent 方案A | 方案B' });
+  assert.equal(calls.length, 3);
+  const trace = store.get('SELECT modelCalls FROM turn_traces WHERE conversationId=? ORDER BY createdAt DESC LIMIT 1', convId);
+  assert.equal(trace?.modelCalls, 3);
+  const usageCount = store.get('SELECT COUNT(*) AS n FROM token_usage_logs WHERE conversationId=?', convId)?.n;
+  assert.equal(usageCount, 3);
+});
