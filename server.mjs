@@ -221,11 +221,11 @@ const RESOURCE_HANDLERS = {
   },
 };
 
-async function route(api, method, pathname, input, query) {
+async function route(api, method, pathname, input, query, signal) {
   const parts = pathname.split('/').filter(Boolean).map(decodeURIComponent);
   if (parts.length > 4) throw new AppError('接口不存在。', 404);
   const staticHandler = STATIC_API_ROUTES.get(`${method} ${pathname}`);
-  if (staticHandler) return staticHandler({ api, input, query });
+  if (staticHandler) return staticHandler({ api, input, query, signal });
   const [, resource, itemId, action] = parts;
   const resourceHandler = RESOURCE_HANDLERS[resource];
   if (resourceHandler) {
@@ -235,7 +235,7 @@ async function route(api, method, pathname, input, query) {
   throw new AppError('接口不存在。', 404);
 }
 
-async function routeWithVault(api, vault, vaultToken, method, pathname, input, query, setCookie) {
+async function routeWithVault(api, vault, vaultToken, method, pathname, input, query, setCookie, signal) {
   if (method === 'GET' && pathname === '/api/vault/status') {
     return { vault: vault.statusFor(vaultToken) };
   }
@@ -282,7 +282,7 @@ async function routeWithVault(api, vault, vaultToken, method, pathname, input, q
   // Vault-isolated conversations creation
   if (method === 'POST' && pathname === '/api/chat/btw') {
     const rt = vault.findRuntimeByConversation(vaultToken, input?.conversationId) || vault.findRuntimeByPersona(vaultToken, input?.personaId);
-    if (rt) return rt.api.askBtw(input);
+    if (rt) return rt.api.askBtw(input, { signal });
   }
   if (method === 'POST' && pathname === '/api/conversations') {
     if (input?.kind === 'group' && Array.isArray(input.personaIds)) {
@@ -440,7 +440,7 @@ async function routeWithVault(api, vault, vaultToken, method, pathname, input, q
     }
   }
 
-  return route(api, method, pathname, input, query);
+  return route(api, method, pathname, input, query, signal);
 }
 
 export async function startServer({ port = 4317, dbPath = join(ROOT, 'data', 'agent.sqlite'), scheduler = true, modelOptions = {}, vaultOptions = null } = {}) {
@@ -669,7 +669,14 @@ export async function startServer({ port = 4317, dbPath = join(ROOT, 'data', 'ag
           return;
         }
         const setCookie = cookieHeader => { if (cookieHeader) response.setHeader('Set-Cookie', cookieHeader); };
-        return json(200, await routeWithVault(api, vault, vaultToken, method, url.pathname, input, url.searchParams, setCookie));
+        const reqController = url.pathname === '/api/chat/btw' ? new AbortController() : null;
+        const onReqClose = reqController ? () => { if (!response.writableEnded) reqController.abort(); } : null;
+        if (onReqClose) response.once('close', onReqClose);
+        try {
+          return json(200, await routeWithVault(api, vault, vaultToken, method, url.pathname, input, url.searchParams, setCookie, reqController?.signal));
+        } finally {
+          if (onReqClose) response.removeListener('close', onReqClose);
+        }
       }
       const asset = STATIC.get(url.pathname);
       if (!asset || !['GET', 'HEAD'].includes(request.method)) throw new AppError('页面不存在。', 404);

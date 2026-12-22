@@ -16,6 +16,7 @@ export const SSE_EVENTS = Object.freeze({
 export const SSE_PHASES = Object.freeze({
   THINKING: 'thinking',
   PLANNING: 'planning',
+  SEARCHING_SOURCES: 'searching_sources',
   FINALIZING: 'finalizing',
   REVIEWING: 'reviewing',
   REFLECTING: 'reflecting',
