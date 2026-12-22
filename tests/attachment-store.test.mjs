@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAttachmentStore } from '../lib/attachment-store.mjs';
+import { isSafeImageAttachment, imageAttachmentSrc, hydrateDeferredImages } from '../public/attachments.js';
 
 test('C03: attachmentStore saves, reads, removes images and blocks path traversal', () => {
   const dir = mkdtempSync(join(tmpdir(), 'qiyi-att-'));
@@ -34,4 +35,18 @@ test('C03: attachmentStore saves, reads, removes images and blocks path traversa
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('C05-a: public/attachments.js validates URL/dataURL sources and hydrates deferred previews', () => {
+  assert.equal(isSafeImageAttachment({ type: 'image', url: '/api/attachments/img_1.png' }), true);
+  assert.equal(isSafeImageAttachment({ type: 'image', content: 'data:image/png;base64,AAAA' }), true);
+  assert.equal(isSafeImageAttachment({ type: 'image', content: 'javascript:alert(1)' }), false);
+  assert.equal(imageAttachmentSrc({ type: 'image', url: '/api/attachments/a.png', content: 'data:image/png;base64,BBBB' }), '/api/attachments/a.png');
+
+  const draftMap = new Map([['img-1', { id: 'img-1', content: 'data:image/png;base64,PREVIEW' }]]);
+  const hydrated = hydrateDeferredImages({
+    attachments: [{ id: 'img-1', type: 'image', content: '', deferredPreview: true }],
+  }, draftMap);
+  assert.equal(hydrated.attachments[0].content, 'data:image/png;base64,PREVIEW');
+  assert.equal(hydrated.attachments[0].deferredPreview, false);
 });

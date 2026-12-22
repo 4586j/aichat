@@ -23,6 +23,7 @@ const STATIC = new Map([
   ['/index.html', ['index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
   ['/streaming.js', ['streaming.js', 'text/javascript; charset=utf-8']],
+  ['/attachments.js', ['attachments.js', 'text/javascript; charset=utf-8']],
   ['/sse-protocol.js', ['sse-protocol.js', 'text/javascript; charset=utf-8']],
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']],
   ['/garden.css', ['garden.css', 'text/css; charset=utf-8']],

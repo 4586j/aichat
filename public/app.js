@@ -9,6 +9,7 @@ import { createChatStateUI } from './chat-state.js';
 import { createResponseUI } from './response-policy.js';
 import { createUsageUI } from './usage-panel.js';
 import { SSE_EVENTS, SSE_PHASES } from './sse-protocol.js';
+import { isSafeImageAttachment, imageAttachmentSrc, hydrateDeferredImages, renderAttachmentChipsHTML } from './attachments.js';
 import { createAutonomyUI } from './autonomy-ui.js';
 import { createSocialUI } from './social-ui.js';
 import { openGlobalSearchModal, openRelationshipDialog, openBookmarkNoteDialog, openLongImageDialog, openUrlClipDialog, renderSplitCanvasPane, openMoodJournalModal, openPersonaCardExportDialog, openBackupImportDialog } from './workspace-extras.js';
@@ -673,23 +674,8 @@ function removeAttachment(id, key = currentDraftKey()) {
   state.attachments.set(key, next);
   renderAttachments();
 }
-function isSafeImageAttachment(att) {
-  if (!att || att.type !== 'image') return false;
-  const src = typeof att.url === 'string' && att.url.trim() ? att.url.trim() : (typeof att.content === 'string' ? att.content.trim() : '');
-  return /^(\/api\/attachments\/[a-zA-Z0-9._-]+$|data:image\/(?:png|jpeg|jpg|webp|gif|svg\+xml);base64,[A-Za-z0-9+/=]+$|blob:|https?:\/\/)/i.test(src);
-}
 function renderAttachmentChips(attachments) {
-  if (!attachments || !attachments.length) return '';
-  return attachments.map(a => `
-    <div class="attachment-chip${isSafeImageAttachment(a) ? ' is-image' : ''}" data-id="${e(a.id)}">
-      ${isSafeImageAttachment(a) ? `<img class="attachment-thumb" src="${e(a.url || a.content)}" alt="${e(a.name)}" loading="lazy">` : ''}
-      <span class="attachment-format">${e((a.format || 'file').toUpperCase())}</span>
-      <span class="attachment-name" title="${e(a.name)}">${e(a.name)}</span>
-      <span class="attachment-size">${a.lineCount ? `${a.lineCount} 行 · ` : ''}${number(a.size)} B</span>
-      <button type="button" class="attachment-btn" data-action="preview-attachment" data-id="${e(a.id)}" title="预览文件内容">${icon('eye')}</button>
-      <button type="button" class="attachment-btn" data-action="remove-attachment" data-id="${e(a.id)}" title="移除附件">${icon('close')}</button>
-    </div>
-  `).join('');
+  return renderAttachmentChipsHTML(attachments, { escapeHTML: e, formatNumber: number, renderIcon: icon });
 }
 function renderAttachments() {
   const container = document.getElementById('composer-attachments');
@@ -2826,18 +2812,7 @@ async function executeChatTurn({ continueScene = false, targetPersonaId = null }
         };
 
     const draftAttById = new Map(draftAttachments.map(a => [a.id, a]));
-    const hydrateSentImages = msg => {
-      if (!msg || !Array.isArray(msg.attachments)) return msg;
-      return {
-        ...msg,
-        attachments: msg.attachments.map(a => {
-          if (a?.type === 'image' && a?.deferredPreview && draftAttById.has(a.id)) {
-            return { ...a, content: draftAttById.get(a.id).content, deferredPreview: false };
-          }
-          return a;
-        })
-      };
-    };
+    const hydrateSentImages = msg => hydrateDeferredImages(msg, draftAttById);
     const result = await requestChat(`/conversations/${endpointId(conversationId)}/messages`, payload, event => {
       if (outgoing.controller.signal.aborted) return;
       const messages = state.messages.get(conversationId) || [];
