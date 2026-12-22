@@ -1310,9 +1310,20 @@ class QiYiRepository(
             ) ?: throw IllegalStateException("隐藏人设尚未解锁。")
         }
         val now = System.currentTimeMillis()
-        val effectiveScope = MemoryLogicEngine.normalizeScope(scope, personaId)
+        val prev = existingId?.let { targetId -> db.memoryDao().listAll().firstOrNull { it.id == targetId } }
+        val effectiveScope = if (!scope.isNullOrBlank()) {
+            MemoryLogicEngine.normalizeScope(scope, personaId)
+        } else if (prev != null) {
+            MemoryLogicEngine.effectiveScope(prev)
+        } else {
+            MemoryLogicEngine.normalizeScope(null, personaId)
+        }
         val effectivePersonaId = if (effectiveScope == MemoryLogicEngine.SCOPE_SHARED) null else personaId?.takeIf { it.isNotBlank() }
-        val (validFrom, validUntil) = if (existingId == null) MemoryLogicEngine.inferValidityInterval(cleanContent, now) else (null to null)
+        val (validFrom, validUntil) = if (prev == null) {
+            MemoryLogicEngine.inferValidityInterval(cleanContent, now)
+        } else {
+            prev.validFrom to prev.validUntil
+        }
         val entity = MemoryEntity(
             id = existingId ?: UUID.randomUUID().toString(),
             personaId = effectivePersonaId,
@@ -1320,7 +1331,7 @@ class QiYiRepository(
             content = cleanContent,
             importance = importance.coerceIn(1, 5),
             isPinned = isPinned,
-            createdAt = now,
+            createdAt = prev?.createdAt ?: now,
             updatedAt = now,
             scope = effectiveScope,
             supersededBy = null,

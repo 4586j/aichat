@@ -1385,11 +1385,12 @@ class QiYiViewModel(
         content: String,
         importance: Int,
         isPinned: Boolean = false,
+        scope: String? = null,
         onSaved: () -> Unit = {}
     ) = launchAction("保存记忆失败。", {
         notify(if (existingId == null) "已写入长期记忆" else "已更新长期记忆")
         onSaved()
-    }) { repository.saveMemory(existingId, personaId, category, content, importance, isPinned) }
+    }) { repository.saveMemory(existingId, personaId, category, content, importance, isPinned, scope = scope) }
 
     fun toggleMemoryPinned(memory: MemoryEntity) = launchAction("更新记忆状态失败。", {
         notify(if (!memory.isPinned) "已置顶为固定记忆" else "已移回活跃记忆")

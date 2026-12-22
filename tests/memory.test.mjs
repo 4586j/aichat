@@ -102,7 +102,7 @@ test('successful summary advances exactly to processed messages and merges only 
   const content = '用户喜欢茉莉花茶';
   const { api, store, personaId, calls } = fixture(t, [{ memories: [extracted(`  ${content}  `), extracted(`${content}。`)] }]);
   const other = addPersona(api);
-  const existing = api.saveMemory({ personaId, content, importance: 0.9, confidence: 0.3, pinned: true, status: 'archived' }).memory;
+  const existing = api.saveMemory({ personaId, content, scope: 'agent', importance: 0.9, confidence: 0.3, pinned: true, status: 'archived' }).memory;
   const foreign = api.saveMemory({ personaId: other, content }).memory;
   store.run('UPDATE memories SET reinforcedAt=? WHERE id=?', iso(TIME - DAY), existing.id);
   const conversationId = addConversation(api, personaId);
