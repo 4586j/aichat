@@ -335,6 +335,7 @@ fun SshAiChatPane(
                         canRegenerate = !isBusy && msg.role == "assistant",
                         onSwitchVersion = { delta -> viewModel.switchMessageVersion(msg.id, delta) },
                         onCopyText = { text, notice -> copyToClipboard(text, notice) },
+                        onSubmitForm = if (!isBusy) onSendPrompt else null,
                         onRegenerate = {
                             viewModel.regenerateSshOpsReply(
                                 convId = convId,
@@ -465,7 +466,8 @@ private fun SshAiMessageCard(
     onCopyText: (String, String) -> Unit,
     onRegenerate: () -> Unit,
     onFillCommand: ((String) -> Unit)?,
-    onRunCommand: ((String) -> Unit)?
+    onRunCommand: ((String) -> Unit)?,
+    onSubmitForm: ((String) -> Unit)? = null
 ) {
     val isUser = message.role == "user"
     var reasoningExpanded by remember(message.id) { mutableStateOf(false) }
@@ -543,6 +545,7 @@ private fun SshAiMessageCard(
                     isOnDarkBubble = false,
                     onCopyCode = { code -> onCopyText(code, "已复制代码块。") },
                     onCopyText = onCopyText,
+                    onSubmitForm = onSubmitForm,
                     isStreaming = false
                 )
             }

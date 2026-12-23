@@ -1386,6 +1386,12 @@ fun ChatScreen(
                                 htmlContent = html
                             )
                         },
+                        onSubmitForm = { composed ->
+                            if (!isStreamingActive && draftKey !in preparingTurns) {
+                                viewModel.updateDraftText(composed, draftKey)
+                                viewModel.sendDraft(draftKey)
+                            }
+                        },
                         currentPlayingTrackId = musicState.currentTrack?.id,
                         isMusicPlaying = musicState.isPlaying,
                         resolveMusicBatch = { batchId -> viewModel.resolveMusicPickBatch(batchId) },
@@ -3424,6 +3430,7 @@ private fun MessageBubble(
     onOpenMiniApp: (String) -> Unit = {},
     onCopyRichText: (String, String) -> Unit = { _, _ -> },
     onSaveHtmlAsMiniApp: (String, String) -> Unit = { _, _ -> },
+    onSubmitForm: ((String) -> Unit)? = null,
     currentPlayingTrackId: String? = null,
     isMusicPlaying: Boolean = false,
     resolveMusicBatch: (String) -> List<MusicTrackEntity> = { emptyList() },
@@ -3650,7 +3657,8 @@ private fun MessageBubble(
                                 isOnDarkBubble = false,
                                 onCopyCode = { code -> clipboard.setText(AnnotatedString(code)) },
                                 onCopyText = onCopyRichText,
-                                onSaveHtmlAsMiniApp = onSaveHtmlAsMiniApp
+                                onSaveHtmlAsMiniApp = onSaveHtmlAsMiniApp,
+                                onSubmitForm = onSubmitForm
                             )
                         } else {
                             WechatVoiceBarItem(
@@ -3662,7 +3670,8 @@ private fun MessageBubble(
                                 onTogglePlay = { onPlayCloudTtsSegment(segKey, segText) },
                                 onCopyCode = { code -> clipboard.setText(AnnotatedString(code)) },
                                 onCopyRichText = onCopyRichText,
-                                onSaveHtmlAsMiniApp = onSaveHtmlAsMiniApp
+                                onSaveHtmlAsMiniApp = onSaveHtmlAsMiniApp,
+                                onSubmitForm = onSubmitForm
                             )
                         }
                     }
@@ -3690,7 +3699,8 @@ private fun MessageBubble(
                                             isOnDarkBubble = false,
                                             onCopyCode = { code -> clipboard.setText(AnnotatedString(code)) },
                                             onCopyText = onCopyRichText,
-                                            onSaveHtmlAsMiniApp = onSaveHtmlAsMiniApp
+                                            onSaveHtmlAsMiniApp = onSaveHtmlAsMiniApp,
+                                            onSubmitForm = onSubmitForm
                                         )
                                     }
                                 }
@@ -3705,7 +3715,8 @@ private fun MessageBubble(
                                 clipboard.setText(AnnotatedString(code))
                             },
                             onCopyText = onCopyRichText,
-                            onSaveHtmlAsMiniApp = onSaveHtmlAsMiniApp
+                            onSaveHtmlAsMiniApp = onSaveHtmlAsMiniApp,
+                            onSubmitForm = onSubmitForm
                         )
                     }
                 }
@@ -4716,7 +4727,8 @@ private fun WechatVoiceBarItem(
     onTogglePlay: () -> Unit,
     onCopyCode: (String) -> Unit,
     onCopyRichText: (String, String) -> Unit,
-    onSaveHtmlAsMiniApp: (String, String) -> Unit
+    onSaveHtmlAsMiniApp: (String, String) -> Unit,
+    onSubmitForm: ((String) -> Unit)? = null
 ) {
     val garden = LocalGardenColors.current
     var showTranscript by remember(segKey) { mutableStateOf(false) }
@@ -4835,7 +4847,8 @@ private fun WechatVoiceBarItem(
                             isOnDarkBubble = false,
                             onCopyCode = onCopyCode,
                             onCopyText = onCopyRichText,
-                            onSaveHtmlAsMiniApp = onSaveHtmlAsMiniApp
+                            onSaveHtmlAsMiniApp = onSaveHtmlAsMiniApp,
+                            onSubmitForm = onSubmitForm
                         )
                     }
                 }

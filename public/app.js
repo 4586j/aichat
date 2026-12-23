@@ -13,6 +13,7 @@ import { isSafeImageAttachment, imageAttachmentSrc, hydrateDeferredImages, rende
 import { createAutonomyUI } from './autonomy-ui.js';
 import { createSocialUI } from './social-ui.js';
 import { openGlobalSearchModal, openRelationshipDialog, openBookmarkNoteDialog, openLongImageDialog, openUrlClipDialog, renderSplitCanvasPane, openMoodJournalModal, openPersonaCardExportDialog, openBackupImportDialog } from './workspace-extras.js';
+import { renderRichWidgetBlock, composeFormSubmission } from './rich-widgets.js';
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -139,6 +140,7 @@ const state = {
   messages: new Map(), messagePageMeta: new Map(), loadingConversations: new Set(), loadErrors: new Map(),
   drafts: new Map(), draftVersions: new Map(), chatErrors: new Map(), streamFailures: new Map(), sending: null, newConversationBusy: false,
   setupPrompts: new Set(),
+  submittedWidgetForms: new Set(),
   attachments: new Map(),
   analysis: { text: '', target: '', fileName: '', result: null, resultTarget: '', busy: false, error: '' },
   knowledge: { scope: 'public', query: '', result: null, resultQuery: '', busy: false, uploading: false, error: '', uploadError: '' },
@@ -1456,6 +1458,13 @@ function formatMessageContent(content, userPrompt = '', options = {}) {
     }
     const info = (match[1] || '').trim();
     const code = match[2];
+    const closed = match[0].endsWith('```') && match[0].length >= info.length + 6;
+    const widgetHtml = renderRichWidgetBlock({ info, code, closed, submittedKeys: state.submittedWidgetForms });
+    if (widgetHtml) {
+      html += widgetHtml;
+      lastIndex = match.index + match[0].length;
+      continue;
+    }
     const isExportable = isExportableArtifact(info, code, prevProse, userPrompt);
     const meta = detectArtifactMeta(info, code, prevProse, userPrompt);
 
@@ -2662,15 +2671,15 @@ async function newConversation() {
   } catch (error) { toast(error.message, 'error'); }
   finally { state.newConversationBusy = false; renderPage(); }
 }
-async function executeChatTurn({ continueScene = false, targetPersonaId = null } = {}) {
+async function executeChatTurn({ continueScene = false, targetPersonaId = null, overrideContent = null } = {}) {
   if (state.sending || !state.personaId || state.loadingConversations.has(state.conversationId) || state.loadErrors.has(state.conversationId)) return;
   const activeConv = currentConversation();
   const isGroup = isGroupConversation(activeConv);
   let key = currentDraftKey();
   const rawDraft = continueScene ? '' : (state.drafts.get(key) || '');
   const draftVersion = state.draftVersions.get(key) || 0;
-  const initialAttachments = continueScene ? [] : currentAttachments(key);
-  const content = continueScene ? '' : (rawDraft.trim() || (initialAttachments.length ? `请查看并分析附件：${initialAttachments.map(a => a.name).join('、')}` : ''));
+  const initialAttachments = continueScene || overrideContent !== null ? [] : currentAttachments(key);
+  const content = continueScene ? '' : (overrideContent !== null ? String(overrideContent).trim() : (rawDraft.trim() || (initialAttachments.length ? `请查看并分析附件：${initialAttachments.map(a => a.name).join('、')}` : '')));
   if (!continueScene && !content) { $('#chat-input')?.focus(); return; }
   if (continueScene && !isGroup) return;
 
@@ -2906,7 +2915,7 @@ async function executeChatTurn({ continueScene = false, targetPersonaId = null }
     }
     state.messages.set(conversationId, messages);
     state.setupPrompts.delete(key);
-    if (!continueScene && state.drafts.get(key) === rawDraft && (state.draftVersions.get(key) || 0) === draftVersion) {
+    if (!continueScene && overrideContent === null && state.drafts.get(key) === rawDraft && (state.draftVersions.get(key) || 0) === draftVersion) {
       state.drafts.delete(key);
       state.attachments.delete(key);
       renderAttachments();
@@ -4009,6 +4018,49 @@ document.addEventListener('click', async event => {
       toast(`已另存为/下载：${filename}`, 'info');
     }
     return;
+  }
+
+  const rwBtn = event.target.closest('[data-rw-action]');
+  if (rwBtn) {
+    const rwAction = rwBtn.dataset.rwAction;
+    if (rwAction === 'submit-form') {
+      const formEl = rwBtn.closest('.rw-form');
+      if (!formEl || formEl.classList.contains('is-submitted')) return;
+      if (state.sending) { toast('当前正在生成回复，请稍候再提交。', 'info'); return; }
+      const composed = composeFormSubmission(formEl);
+      if (!composed) { toast('请先至少选择一项或填写内容。', 'info'); return; }
+      const formKey = formEl.dataset.rwFormKey;
+      if (formKey) state.submittedWidgetForms.add(formKey);
+      formEl.classList.add('is-submitted');
+      rwBtn.disabled = true;
+      rwBtn.textContent = '已发送选择';
+      formEl.querySelectorAll('input, textarea').forEach(el => { el.disabled = true; });
+      void executeChatTurn({ overrideContent: composed });
+      return;
+    }
+    if (rwAction === 'download-svg' || rwAction === 'open-svg') {
+      const img = rwBtn.closest('.rw-svg-card')?.querySelector('img.rw-svg-img');
+      const src = img?.getAttribute('src') || '';
+      const prefix = 'data:image/svg+xml;charset=utf-8,';
+      if (!src.startsWith(prefix)) return;
+      const svgText = decodeURIComponent(src.slice(prefix.length));
+      const blob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      if (rwAction === 'download-svg') {
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'diagram.svg';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        toast('已下载 SVG 示意图', 'info');
+      } else {
+        window.open(url, '_blank', 'noopener,noreferrer');
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+      }
+      return;
+    }
   }
 
   const artifactBtn = event.target.closest('[data-artifact-action]');

@@ -72,6 +72,10 @@ sealed interface MarkdownBlock {
     data class CodeBlock(val language: String, val code: String) : MarkdownBlock
     data class QiYiViewBlock(val rawJson: String, val isClosed: Boolean) : MarkdownBlock
     data class QiYiHtmlBlock(val html: String, val isClosed: Boolean) : MarkdownBlock
+    data class QiYiFormBlock(val rawJson: String, val isClosed: Boolean) : MarkdownBlock
+    data class QiYiCardBlock(val rawJson: String, val isClosed: Boolean) : MarkdownBlock
+    data class QiYiStatusBlock(val rawJson: String, val isClosed: Boolean) : MarkdownBlock
+    data class SvgDiagramBlock(val rawSvg: String, val isClosed: Boolean) : MarkdownBlock
     data class AttachmentPill(val name: String) : MarkdownBlock
 }
 
@@ -163,6 +167,10 @@ object GardenMarkdownParser {
                 when (langLow) {
                     "qiyi-view", "qiyiview" -> blocks.add(MarkdownBlock.QiYiViewBlock(body, closed))
                     "qiyi-html", "qiyihtml" -> blocks.add(MarkdownBlock.QiYiHtmlBlock(body, closed))
+                    "qiyi-form" -> blocks.add(MarkdownBlock.QiYiFormBlock(body, closed))
+                    "qiyi-card" -> blocks.add(MarkdownBlock.QiYiCardBlock(body, closed))
+                    "qiyi-status" -> blocks.add(MarkdownBlock.QiYiStatusBlock(body, closed))
+                    "svg", "xml+svg", "image/svg+xml" -> blocks.add(MarkdownBlock.SvgDiagramBlock(body, closed))
                     else -> blocks.add(MarkdownBlock.CodeBlock(lang, body))
                 }
                 continue
@@ -531,6 +539,7 @@ fun GardenMarkdownText(
     onCopyCode: ((String) -> Unit)? = null,
     onCopyText: ((text: String, notice: String) -> Unit)? = null,
     onSaveHtmlAsMiniApp: ((title: String, html: String) -> Unit)? = null,
+    onSubmitForm: ((String) -> Unit)? = null,
     isStreaming: Boolean = false,
     modifier: Modifier = Modifier
 ) {
@@ -772,6 +781,59 @@ fun GardenMarkdownText(
                             rawHtml = block.html,
                             onSaveAsMiniApp = onSaveHtmlAsMiniApp
                         )
+                    }
+                }
+
+                is MarkdownBlock.QiYiFormBlock -> {
+                    if (!block.isClosed && isStreaming) {
+                        StreamingViewPlaceholder("正在生成交互选项…")
+                    } else {
+                        val spec = remember(block.rawJson) { QiYiRichWidgetsParser.parseForm(block.rawJson) }
+                        if (spec != null) {
+                            QiYiFormCard(spec = spec, onSubmitForm = onSubmitForm)
+                        } else {
+                            Text(text = block.rawJson, fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = garden.muted)
+                        }
+                    }
+                }
+
+                is MarkdownBlock.QiYiCardBlock -> {
+                    if (!block.isClosed && isStreaming) {
+                        StreamingViewPlaceholder("正在生成摘要卡片…")
+                    } else {
+                        val spec = remember(block.rawJson) { QiYiRichWidgetsParser.parseCard(block.rawJson) }
+                        if (spec != null) {
+                            QiYiSummaryCard(spec = spec)
+                        } else {
+                            Text(text = block.rawJson, fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = garden.muted)
+                        }
+                    }
+                }
+
+                is MarkdownBlock.QiYiStatusBlock -> {
+                    if (!block.isClosed && isStreaming) {
+                        StreamingViewPlaceholder("正在生成状态卡片…")
+                    } else {
+                        val spec = remember(block.rawJson) { QiYiRichWidgetsParser.parseStatus(block.rawJson) }
+                        if (spec != null) {
+                            QiYiStatusCard(spec = spec)
+                        } else {
+                            Text(text = block.rawJson, fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = garden.muted)
+                        }
+                    }
+                }
+
+                is MarkdownBlock.SvgDiagramBlock -> {
+                    if (!block.isClosed && isStreaming) {
+                        StreamingViewPlaceholder("正在绘制架构图…")
+                    } else {
+                        val safeSvg = remember(block.rawSvg) { QiYiRichWidgetsParser.sanitizeInlineSvg(block.rawSvg) }
+                        if (safeSvg != null) {
+                            val wrappedDoc = remember(safeSvg) { QiYiRichWidgetsParser.wrapSvgAsHtmlDocument(safeSvg) }
+                            QiYiHtmlInlineCard(rawHtml = wrappedDoc, onSaveAsMiniApp = onSaveHtmlAsMiniApp)
+                        } else {
+                            Text(text = block.rawSvg, fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = garden.muted)
+                        }
                     }
                 }
 

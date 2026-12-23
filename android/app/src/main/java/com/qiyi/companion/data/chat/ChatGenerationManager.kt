@@ -379,7 +379,7 @@ class ChatGenerationManager(
                         val elapsedMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
                         val finalReasoning = reasoningBuilder.toString().trim()
                         if (finalContent.isNotEmpty() || finalReasoning.isNotEmpty()) {
-                            val matchedSticker = if (repository.settings.value.stickerEnabled) {
+                            val matchedSticker = if (isCompanionTurn && repository.settings.value.stickerEnabled) {
                                 repository.matchStickerForPersona(persona.id, latestQuery, finalContent)
                             } else {
                                 ""
