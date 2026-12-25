@@ -97,8 +97,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.qiyi.companion.data.db.MiniAppEntity
 import com.qiyi.companion.data.media.MusicPlaybackState
+import com.qiyi.companion.data.update.AppUpdateState
 import com.qiyi.companion.ui.QiYiViewModel
 import com.qiyi.companion.ui.onboarding.OnboardingWizardDialog
+import com.qiyi.companion.ui.screens.AppUpdateDialog
+import com.qiyi.companion.ui.screens.AppUpdateStatusBanner
 import com.qiyi.companion.ui.screens.ChatScreen
 import com.qiyi.companion.ui.screens.CreateGroupChatDialog
 import com.qiyi.companion.ui.screens.HiddenVaultDialog
@@ -134,6 +137,7 @@ class MainActivity : ComponentActivity() {
     private val pendingSharePayload = MutableStateFlow<IncomingSharePayload?>(null)
     private val pendingLaunchTab = MutableStateFlow<Int?>(null)
     private val pendingVoiceTrigger = MutableStateFlow(0)
+    private val pendingOpenUpdateDialog = MutableStateFlow(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -142,7 +146,12 @@ class MainActivity : ComponentActivity() {
         val app = application as QiYiApplication
         setContent {
             val viewModel: QiYiViewModel = viewModel(
-                factory = QiYiViewModel.factory(app.repository, app.musicPlayer, app.generationManager)
+                factory = QiYiViewModel.factory(
+                    app.repository,
+                    app.musicPlayer,
+                    app.generationManager,
+                    app.appUpdateManager
+                )
             )
             androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_PAUSE) {
                 viewModel.flushDrafts()
@@ -151,6 +160,7 @@ class MainActivity : ComponentActivity() {
             val sharePayload by pendingSharePayload.collectAsStateWithLifecycle()
             val launchTab by pendingLaunchTab.collectAsStateWithLifecycle()
             val voiceTrigger by pendingVoiceTrigger.collectAsStateWithLifecycle()
+            val openUpdateDialog by pendingOpenUpdateDialog.collectAsStateWithLifecycle()
             QiYiAppRoot(
                 viewModel = viewModel,
                 launchMiniAppSlug = launchSlug,
@@ -159,7 +169,9 @@ class MainActivity : ComponentActivity() {
                 onConsumeIncomingShare = { pendingSharePayload.value = null },
                 launchTab = launchTab,
                 onConsumeLaunchTab = { pendingLaunchTab.value = null },
-                voiceTriggerToken = voiceTrigger
+                voiceTriggerToken = voiceTrigger,
+                openUpdateDialogTrigger = openUpdateDialog,
+                onConsumeOpenUpdateDialog = { pendingOpenUpdateDialog.value = false }
             )
         }
     }
@@ -184,6 +196,9 @@ class MainActivity : ComponentActivity() {
         if (intent.getBooleanExtra(EXTRA_LAUNCH_VOICE_INPUT, false)) {
             pendingLaunchTab.value = 0
             pendingVoiceTrigger.value = pendingVoiceTrigger.value + 1
+        }
+        if (intent.getBooleanExtra(EXTRA_OPEN_UPDATE_DIALOG, false)) {
+            pendingOpenUpdateDialog.value = true
         }
         if (intent.action == Intent.ACTION_SEND) {
             val mime = intent.type.orEmpty().lowercase()
@@ -232,6 +247,7 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_LAUNCH_MINIAPP_SLUG = "launch_miniapp_slug"
         const val EXTRA_LAUNCH_TAB = "launch_tab"
         const val EXTRA_LAUNCH_VOICE_INPUT = "launch_voice_input"
+        const val EXTRA_OPEN_UPDATE_DIALOG = "open_update_dialog"
 
         private val HTTP_URL_REGEX = Regex("""https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+""", RegexOption.IGNORE_CASE)
 
@@ -250,7 +266,9 @@ private fun QiYiAppRoot(
     onConsumeIncomingShare: () -> Unit = {},
     launchTab: Int? = null,
     onConsumeLaunchTab: () -> Unit = {},
-    voiceTriggerToken: Int = 0
+    voiceTriggerToken: Int = 0,
+    openUpdateDialogTrigger: Boolean = false,
+    onConsumeOpenUpdateDialog: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val settings by viewModel.settings.collectAsStateWithLifecycle()
@@ -259,6 +277,7 @@ private fun QiYiAppRoot(
     val personas by viewModel.personas.collectAsStateWithLifecycle()
     val unlockedVaults by viewModel.unlockedVaults.collectAsStateWithLifecycle()
     val musicState by viewModel.musicState.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val coroutineScope = rememberCoroutineScope()
@@ -275,6 +294,36 @@ private fun QiYiAppRoot(
     var mailInitialBody by remember { mutableStateOf("") }
     var mailInitialSubject by remember { mutableStateOf("") }
     var pendingExportMd by remember { mutableStateOf<String?>(null) }
+    var pendingInstallApk by remember { mutableStateOf<java.io.File?>(null) }
+    var showUnknownSourcesDialog by remember { mutableStateOf(false) }
+
+    fun triggerApkInstall(apkFile: java.io.File) {
+        if (!apkFile.isFile) {
+            viewModel.notify("安装包缓存已失效，请重新下载更新。")
+            viewModel.checkForAppUpdate(manual = true)
+            return
+        }
+        if (!viewModel.canRequestPackageInstalls()) {
+            pendingInstallApk = apkFile
+            showUnknownSourcesDialog = true
+            return
+        }
+        val intent = viewModel.createInstallApkIntent(apkFile) ?: return
+        runCatching { context.startActivity(intent) }
+            .onFailure { viewModel.notify("无法唤起系统安装器：${it.message ?: "未知错误"}") }
+    }
+
+    val unknownSourcesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        val apk = pendingInstallApk
+        if (apk != null && viewModel.canRequestPackageInstalls()) {
+            pendingInstallApk = null
+            triggerApkInstall(apk)
+        } else if (apk != null) {
+            viewModel.notify("尚未开启「允许安装未知应用」权限，开启后再点立即安装即可。")
+        }
+    }
 
     val exportMdLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("text/markdown")
@@ -306,6 +355,26 @@ private fun QiYiAppRoot(
     LaunchedEffect(Unit) {
         kotlinx.coroutines.delay(4_000L)
         viewModel.markAppLaunchHealthy()
+    }
+
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(3_500L)
+        viewModel.checkForAppUpdate(manual = false)
+    }
+
+    LaunchedEffect(openUpdateDialogTrigger) {
+        if (openUpdateDialogTrigger) {
+            viewModel.bringAppUpdateToForeground()
+            onConsumeOpenUpdateDialog()
+        }
+    }
+
+    LaunchedEffect(updateState) {
+        val current = updateState
+        if (current is AppUpdateState.UpToDate && current.manual) {
+            viewModel.notify("当前已是最新版本（v${current.currentVersionName} · #${current.currentVersionCode}）。")
+            viewModel.dismissAppUpdateDialog()
+        }
     }
 
     LaunchedEffect(launchMiniAppSlug, miniApps) {
@@ -492,6 +561,11 @@ private fun QiYiAppRoot(
                             }
                         }
                     }
+                    AppUpdateStatusBanner(
+                        state = updateState,
+                        onOpenDialog = { viewModel.bringAppUpdateToForeground() },
+                        onInstallApk = ::triggerApkInstall
+                    )
                     val tabStateHolder = rememberSaveableStateHolder()
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                         tabStateHolder.SaveableStateProvider(key = selectedTab) {
@@ -637,6 +711,66 @@ private fun QiYiAppRoot(
                 viewModel = viewModel,
                 personas = personas,
                 onFinish = {}
+            )
+        }
+
+        AppUpdateDialog(
+            state = updateState,
+            currentVersionName = viewModel.currentAppVersionName(),
+            currentVersionCode = viewModel.currentAppVersionCode(),
+            onStartDownload = { bg -> viewModel.startAppUpdateDownload(background = bg) },
+            onMoveToBackground = { viewModel.moveAppUpdateToBackground() },
+            onCancelDownload = { viewModel.cancelAppUpdateDownload() },
+            onIgnoreVersion = { viewModel.ignoreAppUpdate() },
+            onDismiss = { viewModel.dismissAppUpdateDialog() },
+            onInstallApk = ::triggerApkInstall
+        )
+
+        if (showUnknownSourcesDialog) {
+            AlertDialog(
+                onDismissRequest = {
+                    showUnknownSourcesDialog = false
+                    pendingInstallApk = null
+                },
+                containerColor = garden.paperCard,
+                title = {
+                    Text(
+                        text = "需要授权「安装未知应用」",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = garden.ink
+                    )
+                },
+                text = {
+                    Text(
+                        text = "新版本安装包已通过 SHA-256 与同源签名校验。Android 系统要求首次应用内升级前开启「允许来自此来源的应用」，开启后返回栖忆将自动继续安装。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = garden.text
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showUnknownSourcesDialog = false
+                            val settingsIntent = viewModel.createUnknownSourcesSettingsIntent()
+                            if (settingsIntent != null) {
+                                runCatching { unknownSourcesLauncher.launch(settingsIntent) }
+                                    .onFailure { viewModel.notify("无法打开系统权限设置页，请手动在系统设置中开启。") }
+                            }
+                        }
+                    ) {
+                        Text("去开启")
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = {
+                            showUnknownSourcesDialog = false
+                            pendingInstallApk = null
+                        }
+                    ) {
+                        Text("取消", color = garden.muted)
+                    }
+                }
             )
         }
 

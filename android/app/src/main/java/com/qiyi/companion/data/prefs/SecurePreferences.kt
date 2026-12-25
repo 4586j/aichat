@@ -100,7 +100,12 @@ data class AppSettings(
     val ttsSpeed: Float = 1.0f,
     val ttsVoiceMode: String = "normal", // "normal" | "voice_only"
     val ttsAutoPlay: Boolean = false,
-    val hasTtsApiKey: Boolean = false
+    val hasTtsApiKey: Boolean = false,
+    val autoCheckUpdates: Boolean = true,
+    val customUpdateManifestUrl: String = "",
+    val hasUpdateAccessToken: Boolean = false,
+    val ignoredUpdateVersionCode: Long = 0L,
+    val lastUpdateCheckAt: Long = 0L
 )
 
 /**
@@ -210,7 +215,12 @@ class SecurePreferences(context: Context) {
             if (it == "voice_only") "voice_only" else "normal"
         },
         ttsAutoPlay = plainPrefs.getBoolean(KEY_TTS_AUTO_PLAY, false),
-        hasTtsApiKey = getTtsApiKey().isNotBlank()
+        hasTtsApiKey = getTtsApiKey().isNotBlank(),
+        autoCheckUpdates = plainPrefs.getBoolean(KEY_AUTO_CHECK_UPDATES, true),
+        customUpdateManifestUrl = plainPrefs.getString(KEY_CUSTOM_UPDATE_MANIFEST_URL, "") ?: "",
+        hasUpdateAccessToken = getUpdateAccessToken().isNotBlank(),
+        ignoredUpdateVersionCode = plainPrefs.getLong(KEY_IGNORED_UPDATE_VERSION_CODE, 0L),
+        lastUpdateCheckAt = plainPrefs.getLong(KEY_LAST_UPDATE_CHECK_AT, 0L)
     )
 
     fun setUserNickname(nickname: String) {
@@ -937,6 +947,60 @@ class SecurePreferences(context: Context) {
         }
     }
 
+    fun getUpdateAccessToken(): String =
+        secretPrefs.getString(KEY_UPDATE_ACCESS_TOKEN, "").orEmpty()
+
+    fun setUpdateSettings(
+        autoCheckUpdates: Boolean? = null,
+        customManifestUrl: String? = null,
+        newAccessToken: String? = null,
+        clearAccessToken: Boolean = false
+    ) {
+        val cleanUrl = customManifestUrl?.trim()
+        val editor = plainPrefs.edit()
+        if (autoCheckUpdates != null) editor.putBoolean(KEY_AUTO_CHECK_UPDATES, autoCheckUpdates)
+        if (cleanUrl != null) editor.putString(KEY_CUSTOM_UPDATE_MANIFEST_URL, cleanUrl)
+        editor.apply()
+
+        if (clearAccessToken) {
+            secretPrefs.edit().remove(KEY_UPDATE_ACCESS_TOKEN).apply()
+        } else if (!newAccessToken.isNullOrBlank()) {
+            secretPrefs.edit().putString(KEY_UPDATE_ACCESS_TOKEN, newAccessToken.trim()).apply()
+        }
+
+        _settings.update {
+            it.copy(
+                autoCheckUpdates = autoCheckUpdates ?: it.autoCheckUpdates,
+                customUpdateManifestUrl = cleanUrl ?: it.customUpdateManifestUrl,
+                hasUpdateAccessToken = when {
+                    clearAccessToken -> false
+                    !newAccessToken.isNullOrBlank() -> true
+                    else -> it.hasUpdateAccessToken
+                }
+            )
+        }
+    }
+
+    fun setIgnoredUpdateVersionCode(versionCode: Long) {
+        val clean = versionCode.coerceAtLeast(0L)
+        plainPrefs.edit().putLong(KEY_IGNORED_UPDATE_VERSION_CODE, clean).apply()
+        _settings.update { it.copy(ignoredUpdateVersionCode = clean) }
+    }
+
+    fun setLastUpdateCheckAt(timestampMs: Long) {
+        val clean = timestampMs.coerceAtLeast(0L)
+        plainPrefs.edit().putLong(KEY_LAST_UPDATE_CHECK_AT, clean).apply()
+        _settings.update { it.copy(lastUpdateCheckAt = clean) }
+    }
+
+    fun getOrCreateUpdateRolloutBucket(): Int {
+        val existing = plainPrefs.getInt(KEY_UPDATE_ROLLOUT_BUCKET, -1)
+        if (existing in 0..99) return existing
+        val generated = java.security.SecureRandom().nextInt(100)
+        plainPrefs.edit().putInt(KEY_UPDATE_ROLLOUT_BUCKET, generated).apply()
+        return generated
+    }
+
     companion object {
         private const val KEY_BASE_URL = "base_url"
         private const val KEY_DEFAULT_MODEL = "default_model"
@@ -1005,6 +1069,12 @@ class SecurePreferences(context: Context) {
         private const val KEY_CHAT_MODE = "chat_mode"
         private const val KEY_COMPANION_HELPER_ENABLED = "companion_helper_enabled"
         private const val KEY_AGENT_SYSTEM_PROMPT = "agent_system_prompt"
+        private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates"
+        private const val KEY_CUSTOM_UPDATE_MANIFEST_URL = "custom_update_manifest_url"
+        private const val KEY_UPDATE_ACCESS_TOKEN = "update_access_token"
+        private const val KEY_IGNORED_UPDATE_VERSION_CODE = "ignored_update_version_code"
+        private const val KEY_LAST_UPDATE_CHECK_AT = "last_update_check_at"
+        private const val KEY_UPDATE_ROLLOUT_BUCKET = "update_rollout_bucket"
 
         fun normalizeChatMode(raw: String?): String =
             if (raw?.trim()?.lowercase() == "agent") "agent" else "chat"

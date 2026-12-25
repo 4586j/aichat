@@ -20,3 +20,6 @@ android/app/build/
 android/.idea/
 android/app/src/main/assets/vaults/
 android/app/src/companionVault/assets/vaults/
+android/release-out/
+*.jks
+*.keystore

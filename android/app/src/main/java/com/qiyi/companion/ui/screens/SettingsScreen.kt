@@ -77,6 +77,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import com.qiyi.companion.data.prefs.GardenThemeMode
+import com.qiyi.companion.data.update.AppUpdateState
+import com.qiyi.companion.data.update.UpdateValidator
 import com.qiyi.companion.ui.QiYiViewModel
 import com.qiyi.companion.ui.theme.GardenChoiceChip
 import com.qiyi.companion.ui.theme.GardenFormField
@@ -118,6 +120,7 @@ fun SettingsScreen(
     val memories by viewModel.memories.collectAsStateWithLifecycle()
     val authorizedDirs by viewModel.authorizedDirectories.collectAsStateWithLifecycle()
     val fileSnapshots by viewModel.fileSnapshots.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val auditLogs by viewModel.agentAuditLogs.collectAsStateWithLifecycle()
     val agentSkills by viewModel.agentSkills.collectAsStateWithLifecycle()
     val mcpServers by viewModel.mcpServers.collectAsStateWithLifecycle()
@@ -1949,6 +1952,194 @@ fun SettingsScreen(
                         onClick = { showExtensionsSheet = true },
                         modifier = Modifier.fillMaxWidth()
                     )
+                }
+
+                // Section 06: App Version & In-App Updates
+                var showAdvancedUpdateSource by rememberSaveable { mutableStateOf(false) }
+                var customUpdateUrlInput by remember(settings.customUpdateManifestUrl) {
+                    mutableStateOf(settings.customUpdateManifestUrl)
+                }
+                var updateTokenInput by remember { mutableStateOf("") }
+                var clearUpdateToken by remember { mutableStateOf(false) }
+                val isVaultChannel = viewModel.currentUpdateChannel().equals("companionVault", ignoreCase = true)
+                val channelDisplay = if (isVaultChannel) "私园版 (companionVault)" else "标准版 (standard)"
+                val updateTrailingBadge = when (updateState) {
+                    is AppUpdateState.Available, is AppUpdateState.ReadyToInstall -> "有新版本"
+                    is AppUpdateState.Downloading -> "下载中"
+                    is AppUpdateState.Verifying -> "校验中"
+                    else -> null
+                }
+                SettingsCard(
+                    badge = "06",
+                    title = "版本与在线更新",
+                    subtitle = "应用内直接检测、断点下载、SHA-256 与同源签名校验后无损覆盖升级",
+                    trailingBadge = updateTrailingBadge
+                ) {
+                    val versionLine = "当前版本：v${viewModel.currentAppVersionName()} (#${viewModel.currentAppVersionCode()}) · $channelDisplay"
+                    Text(
+                        text = versionLine,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium,
+                        color = garden.ink
+                    )
+                    val lastCheckText = if (settings.lastUpdateCheckAt > 0L) {
+                        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA)
+                        "上次检查：${fmt.format(Date(settings.lastUpdateCheckAt))}"
+                    } else {
+                        "尚未检查过更新"
+                    }
+                    val sourceHint = when {
+                        settings.customUpdateManifestUrl.isNotBlank() -> "当前更新源：自定义地址"
+                        viewModel.defaultUpdateManifestUrl().isNotBlank() -> "当前更新源：内置官方渠道"
+                        else -> "当前更新源：未配置（请展开下方填入 latest.json 地址）"
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "$lastCheckText · $sourceHint",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = garden.muted
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    SettingsToggleRow(
+                        title = "启动时自动检查新版本",
+                        subtitle = "每 6 小时静默检查一次，仅发现新版本时弹窗提醒，不打扰离线使用",
+                        checked = settings.autoCheckUpdates,
+                        onCheckedChange = { enabled ->
+                            viewModel.setAppUpdateSettings(autoCheckUpdates = enabled)
+                        }
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    val updateButtonLabel = when (val s = updateState) {
+                        is AppUpdateState.Checking -> "正在检查更新…"
+                        is AppUpdateState.Downloading -> {
+                            val pct = s.progress?.let { "${(it * 100f).toInt()}%" } ?: "…"
+                            "正在后台下载（$pct）· 点击查看"
+                        }
+                        is AppUpdateState.Verifying -> "正在校验安装包…"
+                        is AppUpdateState.ReadyToInstall -> "新版本 v${s.manifest.latestVersionName} 已就绪 · 点击安装"
+                        is AppUpdateState.Available -> "发现新版本 v${s.manifest.latestVersionName} · 查看详情"
+                        else -> "立即检查更新"
+                    }
+                    GardenWindowButton(
+                        text = updateButtonLabel,
+                        primary = true,
+                        enabled = updateState !is AppUpdateState.Checking,
+                        onClick = {
+                            when (updateState) {
+                                is AppUpdateState.Downloading,
+                                is AppUpdateState.Verifying,
+                                is AppUpdateState.ReadyToInstall -> viewModel.bringAppUpdateToForeground()
+                                else -> viewModel.checkForAppUpdate(manual = true)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    TextButton(
+                        onClick = { showAdvancedUpdateSource = !showAdvancedUpdateSource }
+                    ) {
+                        Text(
+                            text = if (showAdvancedUpdateSource) "收起高级更新源配置" else "展开高级更新源配置（自建域名 / 私有口令）",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = garden.bamboo
+                        )
+                    }
+                    if (showAdvancedUpdateSource) {
+                        val fieldShape = RoundedCornerShape(14.dp)
+                        val defaultUrl = viewModel.defaultUpdateManifestUrl()
+                        if (defaultUrl.isNotBlank()) {
+                            Text(
+                                text = "内置默认源：$defaultUrl",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = garden.muted
+                            )
+                            Spacer(Modifier.height(6.dp))
+                        }
+                        OutlinedTextField(
+                            value = customUpdateUrlInput,
+                            onValueChange = { customUpdateUrlInput = it },
+                            label = { Text("自定义更新清单 URL（留空使用内置源）") },
+                            placeholder = {
+                                Text(
+                                    if (isVaultChannel) {
+                                        "https://dl.yourdomain.com/qiyi/vault/latest.json"
+                                    } else {
+                                        "https://dl.yourdomain.com/qiyi/standard/latest.json"
+                                    }
+                                )
+                            },
+                            singleLine = true,
+                            shape = fieldShape,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        val hasEffectiveToken = settings.hasUpdateAccessToken || viewModel.hasBuiltInUpdateToken()
+                        GardenSecretKeyField(
+                            value = updateTokenInput,
+                            onValueChange = { updateTokenInput = it },
+                            hasSavedKey = settings.hasUpdateAccessToken,
+                            clearKey = clearUpdateToken,
+                            onClearKeyChange = { clearUpdateToken = it },
+                            labelWhenSaved = "更换私有更新口令（留空保持不变）",
+                            labelWhenEmpty = if (viewModel.hasBuiltInUpdateToken()) {
+                                "覆盖内置私有更新口令（可选，X-QiYi-Update-Token）"
+                            } else {
+                                "私有更新口令（可选，仅同源发送 X-QiYi-Update-Token）"
+                            },
+                            clearLabel = "保存时清除手动保存的更新口令",
+                            shape = fieldShape
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = if (hasEffectiveToken) {
+                                "状态：已配置私有更新口令（加密保存于 Android Keystore，仅发往同源更新域名）"
+                            } else {
+                                "提示：公网更新源强制 HTTPS；仅自定义局域网 IP 调试时允许 HTTP。"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = garden.muted
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            GardenWindowButton(
+                                text = "保存更新源",
+                                primary = true,
+                                onClick = {
+                                    val candidate = customUpdateUrlInput.trim()
+                                    if (candidate.isNotEmpty()) {
+                                        val check = UpdateValidator.validateUrl(candidate, allowCleartextLocal = true)
+                                        if (check.isFailure) {
+                                            viewModel.notify(check.exceptionOrNull()?.message ?: "更新源 URL 无效。")
+                                            return@GardenWindowButton
+                                        }
+                                    }
+                                    viewModel.setAppUpdateSettings(
+                                        customManifestUrl = candidate,
+                                        newAccessToken = updateTokenInput.ifBlank { null },
+                                        clearAccessToken = clearUpdateToken
+                                    )
+                                    updateTokenInput = ""
+                                    clearUpdateToken = false
+                                    viewModel.notify("更新源配置已保存。")
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (settings.customUpdateManifestUrl.isNotBlank()) {
+                                GardenWindowButton(
+                                    text = "恢复默认",
+                                    primary = false,
+                                    onClick = {
+                                        customUpdateUrlInput = ""
+                                        viewModel.setAppUpdateSettings(customManifestUrl = "")
+                                        viewModel.notify("已恢复默认更新源。")
+                                    }
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

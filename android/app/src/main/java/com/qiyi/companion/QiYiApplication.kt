@@ -28,6 +28,7 @@ import com.qiyi.companion.data.ssh.SshClientEngine
 import com.qiyi.companion.data.ssh.SshCommandHistoryStore
 import com.qiyi.companion.data.ssh.SshHostStore
 import com.qiyi.companion.data.sync.LanSyncEngine
+import com.qiyi.companion.data.update.AppUpdateManager
 import com.qiyi.companion.data.vault.HiddenVaultManager
 import com.qiyi.companion.data.workshop.CustomHttpToolEngine
 import java.io.File
@@ -189,6 +190,7 @@ class QiYiApplication : Application() {
         )
     }
     val generationManager: ChatGenerationManager by lazy { ChatGenerationManager(this, repository) }
+    val appUpdateManager: AppUpdateManager by lazy { AppUpdateManager(this, securePreferences) }
 
     override fun onCreate() {
         super.onCreate()
@@ -202,6 +204,7 @@ class QiYiApplication : Application() {
                 vaultSeedLatch.countDown()
             }
             // Warm up auxiliary SharedPreferences JSON stores off the main thread
+            runCatching { appUpdateManager.cleanupObsoleteApksAsync() }
             runCatching { diaryJournalStore.ensureLoaded() }
             runCatching { flashcardStore.ensureLoaded() }
             runCatching { sshHostStore.ensureLoaded() }

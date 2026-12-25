@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -5,6 +7,50 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
     id("com.google.devtools.ksp")
 }
+
+val localProps = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.isFile) {
+        file.inputStream().use(::load)
+    }
+}
+
+fun readBuildProp(key: String, default: String = ""): String =
+    (System.getenv(key)?.takeIf { it.isNotBlank() }
+        ?: localProps.getProperty(key)?.takeIf { it.isNotBlank() }
+        ?: default).trim()
+
+fun quoteBuildConfig(value: String): String =
+    "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+val releaseStoreFilePath = readBuildProp("QIYI_STORE_FILE")
+val releaseStorePassword = readBuildProp("QIYI_STORE_PASSWORD")
+val releaseKeyAlias = readBuildProp("QIYI_KEY_ALIAS")
+val releaseKeyPassword = readBuildProp("QIYI_KEY_PASSWORD")
+val requireReleaseSigning = readBuildProp("QIYI_REQUIRE_RELEASE_SIGNING").equals("true", ignoreCase = true)
+val hasReleaseSigning = releaseStoreFilePath.isNotEmpty() &&
+    releaseStorePassword.isNotEmpty() &&
+    releaseKeyAlias.isNotEmpty() &&
+    releaseKeyPassword.isNotEmpty() &&
+    file(releaseStoreFilePath).isFile
+
+if (requireReleaseSigning && !hasReleaseSigning) {
+    throw GradleException(
+        "QIYI_REQUIRE_RELEASE_SIGNING=true, but release signing properties " +
+            "(QIYI_STORE_FILE, QIYI_STORE_PASSWORD, QIYI_KEY_ALIAS, QIYI_KEY_PASSWORD) are missing or keystore file does not exist."
+    )
+}
+
+val updateBaseUrl = readBuildProp("QIYI_UPDATE_BASE_URL").trimEnd('/')
+val standardUpdateManifestUrl = readBuildProp(
+    "QIYI_UPDATE_STANDARD_MANIFEST_URL",
+    if (updateBaseUrl.isNotEmpty()) "$updateBaseUrl/standard/latest.json" else ""
+)
+val vaultUpdateManifestUrl = readBuildProp(
+    "QIYI_UPDATE_VAULT_MANIFEST_URL",
+    if (updateBaseUrl.isNotEmpty()) "$updateBaseUrl/vault/latest.json" else ""
+)
+val vaultUpdateToken = readBuildProp("QIYI_UPDATE_VAULT_TOKEN")
 
 android {
     namespace = "com.qiyi.companion"
@@ -21,15 +67,35 @@ android {
         resourceConfigurations += listOf("zh", "zh-rCN", "en")
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseStoreFilePath)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
     flavorDimensions += "edition"
     productFlavors {
         create("standard") {
             dimension = "edition"
+            buildConfigField("String", "UPDATE_CHANNEL", quoteBuildConfig("standard"))
+            buildConfigField("String", "DEFAULT_UPDATE_MANIFEST_URL", quoteBuildConfig(standardUpdateManifestUrl))
+            buildConfigField("String", "DEFAULT_UPDATE_TOKEN", quoteBuildConfig(""))
         }
         create("companionVault") {
             dimension = "edition"
             applicationIdSuffix = ".vault"
             versionNameSuffix = "-vault"
+            buildConfigField("String", "UPDATE_CHANNEL", quoteBuildConfig("companionVault"))
+            buildConfigField("String", "DEFAULT_UPDATE_MANIFEST_URL", quoteBuildConfig(vaultUpdateManifestUrl))
+            buildConfigField("String", "DEFAULT_UPDATE_TOKEN", quoteBuildConfig(vaultUpdateToken))
         }
     }
 
@@ -37,7 +103,12 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                logger.warn("WARNING: Release signing is not configured; falling back to debug keystore. Do not distribute debug-signed APKs for in-app updates.")
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -56,6 +127,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     packaging {

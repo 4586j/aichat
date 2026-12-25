@@ -1,6 +1,7 @@
 package com.qiyi.companion.ui
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -61,6 +62,8 @@ import com.qiyi.companion.data.network.ModelServiceException
 import com.qiyi.companion.data.network.StreamChunk
 import com.qiyi.companion.data.prefs.AppSettings
 import com.qiyi.companion.data.prefs.GardenThemeMode
+import com.qiyi.companion.data.update.AppUpdateManager
+import com.qiyi.companion.data.update.AppUpdateState
 import com.qiyi.companion.data.usage.UsageAnalytics
 import com.qiyi.companion.data.vault.UnlockedVaultSummary
 import com.qiyi.companion.data.vault.VaultSticker
@@ -122,6 +125,7 @@ class QiYiViewModel(
     private val repository: QiYiRepository,
     private val musicPlayer: MusicPlayerController,
     private val generationManager: ChatGenerationManager,
+    private val updateManager: AppUpdateManager? = null,
     private val cloudTtsPlayer: CloudTtsPlayer = CloudTtsPlayer()
 ) : ViewModel() {
 
@@ -130,6 +134,8 @@ class QiYiViewModel(
     val musicPositionMs: StateFlow<Long> = musicPlayer.playbackPositionMs
     val ttsPlayingKey: StateFlow<String?> = cloudTtsPlayer.playingKey
     val ttsLoadingKey: StateFlow<String?> = cloudTtsPlayer.loadingKey
+    val updateState: StateFlow<AppUpdateState> =
+        updateManager?.state ?: MutableStateFlow(AppUpdateState.Idle)
     private val _btwCardState = MutableStateFlow<BtwCardState?>(null)
     val btwCardState: StateFlow<BtwCardState?> = _btwCardState.asStateFlow()
 
@@ -2402,6 +2408,65 @@ class QiYiViewModel(
         return runCatching { engine.pushToPc(rawUrl) }
     }
 
+    // --- 应用内版本更新 (In-App Update) ---
+    fun currentAppVersionName(): String = updateManager?.currentVersionName ?: com.qiyi.companion.BuildConfig.VERSION_NAME
+    fun currentAppVersionCode(): Long = updateManager?.currentVersionCode ?: com.qiyi.companion.BuildConfig.VERSION_CODE.toLong()
+    fun currentUpdateChannel(): String = updateManager?.updateChannel ?: com.qiyi.companion.BuildConfig.UPDATE_CHANNEL
+    fun defaultUpdateManifestUrl(): String = updateManager?.defaultManifestUrl ?: com.qiyi.companion.BuildConfig.DEFAULT_UPDATE_MANIFEST_URL
+    fun isUpdateSourceConfigured(): Boolean = updateManager?.isUpdateSourceConfigured() ?: false
+    fun hasBuiltInUpdateToken(): Boolean = updateManager?.hasBuiltInUpdateToken() ?: false
+
+    fun checkForAppUpdate(manual: Boolean = true) {
+        updateManager?.checkForUpdate(manual)
+    }
+
+    fun startAppUpdateDownload(background: Boolean = false) {
+        updateManager?.startDownload(background)
+    }
+
+    fun moveAppUpdateToBackground() {
+        updateManager?.moveToBackground()
+    }
+
+    fun bringAppUpdateToForeground() {
+        updateManager?.bringToForeground()
+    }
+
+    fun cancelAppUpdateDownload() {
+        updateManager?.cancelDownload()
+    }
+
+    fun ignoreAppUpdate() {
+        updateManager?.ignoreCurrentUpdate()
+    }
+
+    fun dismissAppUpdateDialog() {
+        updateManager?.dismissDialog()
+    }
+
+    fun canRequestPackageInstalls(): Boolean =
+        updateManager?.canRequestPackageInstalls() ?: false
+
+    fun createUnknownSourcesSettingsIntent(): Intent? =
+        updateManager?.createUnknownSourcesSettingsIntent()
+
+    fun createInstallApkIntent(apkFile: File): Intent? =
+        updateManager?.createInstallApkIntent(apkFile)
+
+    fun setAppUpdateSettings(
+        autoCheckUpdates: Boolean? = null,
+        customManifestUrl: String? = null,
+        newAccessToken: String? = null,
+        clearAccessToken: Boolean = false
+    ) {
+        updateManager?.updateSettings(
+            autoCheckUpdates = autoCheckUpdates,
+            customManifestUrl = customManifestUrl,
+            newAccessToken = newAccessToken,
+            clearAccessToken = clearAccessToken
+        )
+    }
+
     fun notify(message: String) {
         _notices.tryEmit(message)
     }
@@ -2415,12 +2480,13 @@ class QiYiViewModel(
         fun factory(
             repository: QiYiRepository,
             musicPlayer: MusicPlayerController,
-            generationManager: ChatGenerationManager
+            generationManager: ChatGenerationManager,
+            updateManager: AppUpdateManager? = null
         ): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                    return QiYiViewModel(repository, musicPlayer, generationManager) as T
+                    return QiYiViewModel(repository, musicPlayer, generationManager, updateManager) as T
                 }
             }
     }

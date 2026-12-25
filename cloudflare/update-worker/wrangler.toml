@@ -1,0 +1,18 @@
+name = "qiyi-update-proxy"
+main = "worker.mjs"
+compatibility_date = "2026-01-01"
+
+# 自定义域名路由（部署时会自动在 Cloudflare DNS 中为 qiyi-dl.yueheni.top 创建托管记录并签发 HTTPS 证书）
+routes = [
+  { pattern = "qiyi-dl.yueheni.top", custom_domain = true }
+]
+
+[vars]
+GITHUB_OWNER = "4586j"
+GITHUB_REPO = "qiyi-releases"
+STANDARD_TAG = "updates-standard"
+VAULT_TAG = "updates-vault"
+
+# 以下两个敏感项严禁写入本文件，请通过 Cloudflare 控制台或 wrangler secret put 注入：
+#   npx wrangler secret put GITHUB_TOKEN
+#   npx wrangler secret put VAULT_UPDATE_TOKEN
