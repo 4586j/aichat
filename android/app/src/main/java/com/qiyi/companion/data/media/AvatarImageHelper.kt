@@ -171,6 +171,15 @@ object AvatarImageHelper {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ImageBitmap>?): Boolean = size > 48
     }
 
+    fun getCachedAvatarBitmap(avatarValue: String?): ImageBitmap? {
+        val v = avatarValue?.trim().orEmpty()
+        if (v.isEmpty()) return null
+        val cacheKey = if (v.startsWith("data:image/")) "b64:${v.length}:${v.hashCode()}" else v
+        synchronized(avatarCacheLock) {
+            return avatarBitmapCache[cacheKey]
+        }
+    }
+
     fun decodeAvatarBitmap(avatarValue: String?): ImageBitmap? {
         val v = avatarValue?.trim().orEmpty()
         if (v.isEmpty()) return null

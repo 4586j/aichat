@@ -13,6 +13,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -22,10 +23,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Tune
@@ -103,99 +104,69 @@ private val SettingsWindowPresets = listOf(
     1_000_000 to "1M"
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     viewModel: QiYiViewModel,
     modifier: Modifier = Modifier
 ) {
+    val garden = LocalGardenColors.current
+    // 0 = 我的 (Profile, Theme, Local Data & Backup), 1 = 设置 (Model, Music, Chat Preferences)
+    var subTab by rememberSaveable { mutableIntStateOf(0) }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(garden.paper)
+    ) {
+        // iOS 26 Liquid Glass Segmented Control: 「我的」 vs 「设置」
+        LiquidGlassSegmentedControl(
+            labels = listOf("我的", "设置"),
+            icons = listOf(Icons.Default.Person, Icons.Default.Tune),
+            selectedIndex = subTab,
+            onSelect = { subTab = it },
+            height = 42.dp,
+            fontSize = 14.sp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp)
+        )
+
+        if (subTab == 0) {
+            SettingsProfileTab(
+                viewModel = viewModel,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            )
+        } else {
+            SettingsPreferencesTab(
+                viewModel = viewModel,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingsProfileTab(
+    viewModel: QiYiViewModel,
+    modifier: Modifier = Modifier
+) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
-    val availableModels by viewModel.availableModels.collectAsStateWithLifecycle()
-    val isFetchingModels by viewModel.isFetchingModels.collectAsStateWithLifecycle()
-    val isTestingConnection by viewModel.isTestingConnection.collectAsStateWithLifecycle()
     val isBackupBusy by viewModel.isBackupBusy.collectAsStateWithLifecycle()
     val personas by viewModel.personas.collectAsStateWithLifecycle()
     val conversations by viewModel.allConversations.collectAsStateWithLifecycle()
     val docs by viewModel.knowledgeDocuments.collectAsStateWithLifecycle()
     val memories by viewModel.memories.collectAsStateWithLifecycle()
-    val authorizedDirs by viewModel.authorizedDirectories.collectAsStateWithLifecycle()
-    val fileSnapshots by viewModel.fileSnapshots.collectAsStateWithLifecycle()
-    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
-    val auditLogs by viewModel.agentAuditLogs.collectAsStateWithLifecycle()
-    val agentSkills by viewModel.agentSkills.collectAsStateWithLifecycle()
-    val mcpServers by viewModel.mcpServers.collectAsStateWithLifecycle()
-    val mcpCachedTools by viewModel.mcpCachedTools.collectAsStateWithLifecycle()
-    val a11yRunning by QiYiAccessibilityService.serviceRunning.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val garden = LocalGardenColors.current
 
-    var statusRefreshTick by remember { mutableIntStateOf(0) }
-    var showRestrictedGuide by rememberSaveable { mutableStateOf(false) }
-    var showAuditLogs by rememberSaveable { mutableStateOf(false) }
-    var showExtensionsSheet by rememberSaveable { mutableStateOf(false) }
-    val installedAppsCount = remember(statusRefreshTick) { viewModel.listInstalledAppsCount() }
-    val isA11yEnabled = remember(a11yRunning, statusRefreshTick) {
-        a11yRunning || QiYiAccessibilityService.isEnabledInSettings(context)
-    }
-    val hasOverlayPermission = remember(statusRefreshTick) { Settings.canDrawOverlays(context) }
-
-    val pickAuthorizedDirLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocumentTree()
-    ) { treeUri ->
-        if (treeUri != null) {
-            viewModel.addAuthorizedDirectory(treeUri)
-        }
-    }
-
-    // 0 = 我的 (Profile, Theme, Local Data & Backup), 1 = 设置 (Model, Music, Chat Preferences)
-    var subTab by rememberSaveable { mutableIntStateOf(0) }
-
-    var baseUrl by rememberSaveable { mutableStateOf(settings.baseUrl) }
-    var defaultModel by rememberSaveable { mutableStateOf(settings.defaultModel) }
-    var embeddingModel by rememberSaveable { mutableStateOf(settings.embeddingModel) }
-    var apiKeyInput by remember { mutableStateOf("") }
-    var clearApiKey by remember { mutableStateOf(false) }
-    var syncedBaseUrl by remember { mutableStateOf(settings.baseUrl) }
-    var syncedDefaultModel by remember { mutableStateOf(settings.defaultModel) }
-    var syncedEmbeddingModel by remember { mutableStateOf(settings.embeddingModel) }
     var pendingExportArchive by remember { mutableStateOf(true) }
     var pendingExportPassphrase by remember { mutableStateOf<String?>(null) }
-
-    var musicBaseUrl by rememberSaveable { mutableStateOf(settings.musicBaseUrl) }
-    var musicSource by rememberSaveable { mutableStateOf(settings.musicSource) }
-    var musicKeyInput by remember { mutableStateOf("") }
-    var clearMusicKey by remember { mutableStateOf(false) }
-    var syncedMusicBaseUrl by remember { mutableStateOf(settings.musicBaseUrl) }
-    var syncedMusicSource by remember { mutableStateOf(settings.musicSource) }
-
-    LaunchedEffect(settings.baseUrl, settings.defaultModel, settings.embeddingModel) {
-        if (baseUrl == syncedBaseUrl) baseUrl = settings.baseUrl
-        if (defaultModel == syncedDefaultModel) defaultModel = settings.defaultModel
-        if (embeddingModel == syncedEmbeddingModel) embeddingModel = settings.embeddingModel
-        syncedBaseUrl = settings.baseUrl
-        syncedDefaultModel = settings.defaultModel
-        syncedEmbeddingModel = settings.embeddingModel
-    }
-
-    LaunchedEffect(settings.musicBaseUrl, settings.musicSource) {
-        if (musicBaseUrl == syncedMusicBaseUrl) musicBaseUrl = settings.musicBaseUrl
-        if (musicSource == syncedMusicSource) musicSource = settings.musicSource
-        syncedMusicBaseUrl = settings.musicBaseUrl
-        syncedMusicSource = settings.musicSource
-    }
-
-    val modelDirty = baseUrl.trim().trimEnd('/') != settings.baseUrl ||
-        defaultModel.trim() != settings.defaultModel ||
-        embeddingModel.trim() != settings.embeddingModel ||
-        apiKeyInput.isNotBlank() ||
-        clearApiKey
-
-    val musicDirty = musicBaseUrl.trim().trimEnd('/') != settings.musicBaseUrl ||
-        musicSource.trim().ifEmpty { "local" } != settings.musicSource ||
-        musicKeyInput.isNotBlank() ||
-        clearMusicKey
 
     val exportArchiveLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream")
@@ -276,38 +247,17 @@ fun SettingsScreen(
         }
     }
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .background(garden.paper)
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, bottom = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // iOS 26 Liquid Glass Segmented Control: 「我的」 vs 「设置」
-        LiquidGlassSegmentedControl(
-            labels = listOf("我的", "设置"),
-            icons = listOf(Icons.Default.Person, Icons.Default.Tune),
-            selectedIndex = subTab,
-            onSelect = { subTab = it },
-            height = 42.dp,
-            fontSize = 14.sp,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp)
-        )
-
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(start = 14.dp, end = 14.dp, bottom = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            if (subTab == 0) {
-                // =========================================================
-                // 「我的」: 个人主页、头像、园林外观与本地数据管理
-                // =========================================================
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
+        item(key = "profile_overview") {
+            // =========================================================
+            // 「我的」: 个人主页、头像、园林外观与本地数据管理
+            // =========================================================
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
                     shape = IosSquircleShape(26.dp),
                     color = garden.paperCard,
                     shadowElevation = 1.dp,
@@ -417,7 +367,9 @@ fun SettingsScreen(
                         }
                     }
                 }
+        }
 
+        item(key = "profile_themes") {
                 // Classical Garden 3 Themes
                 SettingsCard(
                     badge = "外观",
@@ -547,7 +499,9 @@ fun SettingsScreen(
                         onCheckedChange = { viewModel.setHapticFeedbackEnabled(it) }
                     )
                 }
+        }
 
+        item(key = "profile_backup") {
                 // Zero-Secret Full Backup & Restore
                 val daysSinceBackup = if (settings.lastBackupAt > 0L) {
                     ((System.currentTimeMillis() - settings.lastBackupAt) / (24L * 3600L * 1000L)).toInt().coerceAtLeast(0)
@@ -597,8 +551,10 @@ fun SettingsScreen(
                         )
                     }
                 }
+        }
+    }
 
-                if (showExportPassphraseDialog) {
+    if (showExportPassphraseDialog) {
                     AlertDialog(
                         onDismissRequest = { showExportPassphraseDialog = false },
                         containerColor = garden.paperCard,
@@ -716,7 +672,110 @@ fun SettingsScreen(
                         }
                     )
                 }
-            } else {
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SettingsPreferencesTab(
+    viewModel: QiYiViewModel,
+    modifier: Modifier = Modifier
+) {
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val availableModels by viewModel.availableModels.collectAsStateWithLifecycle()
+    val isFetchingModels by viewModel.isFetchingModels.collectAsStateWithLifecycle()
+    val isTestingConnection by viewModel.isTestingConnection.collectAsStateWithLifecycle()
+    val authorizedDirs by viewModel.authorizedDirectories.collectAsStateWithLifecycle()
+    val fileSnapshots by viewModel.fileSnapshots.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+    val auditLogs by viewModel.agentAuditLogs.collectAsStateWithLifecycle()
+    val agentSkills by viewModel.agentSkills.collectAsStateWithLifecycle()
+    val mcpServers by viewModel.mcpServers.collectAsStateWithLifecycle()
+    val mcpCachedTools by viewModel.mcpCachedTools.collectAsStateWithLifecycle()
+    val a11yRunning by QiYiAccessibilityService.serviceRunning.collectAsStateWithLifecycle()
+
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    val garden = LocalGardenColors.current
+
+    var statusRefreshTick by remember { mutableIntStateOf(0) }
+    var showRestrictedGuide by rememberSaveable { mutableStateOf(false) }
+    var showAuditLogs by rememberSaveable { mutableStateOf(false) }
+    var showExtensionsSheet by rememberSaveable { mutableStateOf(false) }
+
+    // Offload PackageManager / Settings.Secure / Overlay Binder IPC completely off the Compose main thread
+    var installedAppsCount by remember { mutableIntStateOf(0) }
+    var isA11yEnabled by remember { mutableStateOf(a11yRunning) }
+    var hasOverlayPermission by remember { mutableStateOf(false) }
+    LaunchedEffect(statusRefreshTick, a11yRunning) {
+        val (appsCount, a11yOk, overlayOk) = withContext(Dispatchers.IO) {
+            Triple(
+                viewModel.listInstalledAppsCount(),
+                a11yRunning || QiYiAccessibilityService.isEnabledInSettings(context),
+                Settings.canDrawOverlays(context)
+            )
+        }
+        installedAppsCount = appsCount
+        isA11yEnabled = a11yOk
+        hasOverlayPermission = overlayOk
+    }
+
+    val pickAuthorizedDirLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            viewModel.addAuthorizedDirectory(treeUri)
+        }
+    }
+
+    var baseUrl by rememberSaveable { mutableStateOf(settings.baseUrl) }
+    var defaultModel by rememberSaveable { mutableStateOf(settings.defaultModel) }
+    var embeddingModel by rememberSaveable { mutableStateOf(settings.embeddingModel) }
+    var apiKeyInput by remember { mutableStateOf("") }
+    var clearApiKey by remember { mutableStateOf(false) }
+    var syncedBaseUrl by remember { mutableStateOf(settings.baseUrl) }
+    var syncedDefaultModel by remember { mutableStateOf(settings.defaultModel) }
+    var syncedEmbeddingModel by remember { mutableStateOf(settings.embeddingModel) }
+
+    var musicBaseUrl by rememberSaveable { mutableStateOf(settings.musicBaseUrl) }
+    var musicSource by rememberSaveable { mutableStateOf(settings.musicSource) }
+    var musicKeyInput by remember { mutableStateOf("") }
+    var clearMusicKey by remember { mutableStateOf(false) }
+    var syncedMusicBaseUrl by remember { mutableStateOf(settings.musicBaseUrl) }
+    var syncedMusicSource by remember { mutableStateOf(settings.musicSource) }
+
+    LaunchedEffect(settings.baseUrl, settings.defaultModel, settings.embeddingModel) {
+        if (baseUrl == syncedBaseUrl) baseUrl = settings.baseUrl
+        if (defaultModel == syncedDefaultModel) defaultModel = settings.defaultModel
+        if (embeddingModel == syncedEmbeddingModel) embeddingModel = settings.embeddingModel
+        syncedBaseUrl = settings.baseUrl
+        syncedDefaultModel = settings.defaultModel
+        syncedEmbeddingModel = settings.embeddingModel
+    }
+
+    LaunchedEffect(settings.musicBaseUrl, settings.musicSource) {
+        if (musicBaseUrl == syncedMusicBaseUrl) musicBaseUrl = settings.musicBaseUrl
+        if (musicSource == syncedMusicSource) musicSource = settings.musicSource
+        syncedMusicBaseUrl = settings.musicBaseUrl
+        syncedMusicSource = settings.musicSource
+    }
+
+    val modelDirty = baseUrl.trim().trimEnd('/') != settings.baseUrl ||
+        defaultModel.trim() != settings.defaultModel ||
+        embeddingModel.trim() != settings.embeddingModel ||
+        apiKeyInput.isNotBlank() ||
+        clearApiKey
+
+    val musicDirty = musicBaseUrl.trim().trimEnd('/') != settings.musicBaseUrl ||
+        musicSource.trim().ifEmpty { "local" } != settings.musicSource ||
+        musicKeyInput.isNotBlank() ||
+        clearMusicKey
+
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, bottom = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        item(key = "sec_01_model") {
                 // =========================================================
                 // 「设置」: 模型连接、音乐服务、对话联动与上下文偏好
                 // =========================================================
@@ -944,7 +1003,9 @@ fun SettingsScreen(
                         )
                     }
                 }
+        }
 
+        item(key = "sec_01_5_stt") {
                 // Section 01.5: Speech-to-Text (Whisper / SenseVoice) for all Android phones including vivo/Huawei/Xiaomi
                 SettingsCard(
                     badge = "语音",
@@ -1028,7 +1089,9 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
+        }
 
+        item(key = "sec_01_6_tts") {
                 // Section 01.6: Cloud Voice-Cloning TTS (SiliconFlow / MiniMax / Fish Audio / OpenAI) + Dual Voice Modes
                 SettingsCard(
                     badge = "声音复刻",
@@ -1215,7 +1278,9 @@ fun SettingsScreen(
                         )
                     }
                 }
+        }
 
+        item(key = "sec_02_music") {
                 // Section 02: Optional Compatible Music Service
                 SettingsCard(
                     badge = "02",
@@ -1263,7 +1328,9 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
+        }
 
+        item(key = "sec_03_linkage") {
                 // Section 03: Conversation Linkage & Context Preferences
                 SettingsCard(
                     badge = "03",
@@ -1550,7 +1617,9 @@ fun SettingsScreen(
                         }
                     }
                 }
+        }
 
+        item(key = "sec_04_device_agent") {
                 // Section 04: Phone Control Agent & Permission Sandbox (Phase 1 + Phase 2)
                 SettingsCard(
                     badge = "04",
@@ -1930,7 +1999,9 @@ fun SettingsScreen(
                         }
                     }
                 }
+        }
 
+        item(key = "sec_05_extensions") {
                 // Section 05: Skill Packs & Remote MCP Extensions
                 SettingsCard(
                     badge = "05",
@@ -1953,7 +2024,9 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
+        }
 
+        item(key = "sec_06_app_update") {
                 // Section 06: App Version & In-App Updates
                 var showAdvancedUpdateSource by rememberSaveable { mutableStateOf(false) }
                 var customUpdateUrlInput by remember(settings.customUpdateManifestUrl) {
@@ -2141,7 +2214,6 @@ fun SettingsScreen(
                         }
                     }
                 }
-            }
         }
     }
 

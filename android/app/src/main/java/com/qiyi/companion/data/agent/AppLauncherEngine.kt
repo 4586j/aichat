@@ -36,6 +36,42 @@ class AppLauncherEngine(
         QiYiApplication.isForeground || Settings.canDrawOverlays(appContext)
     }
 ) {
+    @Volatile
+    private var cachedLaunchableCount: Int = -1
+
+    @Volatile
+    private var cachedLaunchableCountAtMs: Long = 0L
+
+    /**
+     * Fast, label-free count of launchable installed apps.
+     * Avoids calling [PackageManager.loadLabel] across hundreds of packages (expensive Binder IPC).
+     */
+    fun countLaunchableApps(forceRefresh: Boolean = false): Int {
+        val now = System.currentTimeMillis()
+        val cached = cachedLaunchableCount
+        if (!forceRefresh && cached >= 0 && (now - cachedLaunchableCountAtMs) in 0L..30_000L) {
+            return cached
+        }
+        val pm = appContext.packageManager
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.queryIntentActivities(intent, 0)
+        }
+        val uniquePackages = HashSet<String>(resolved.size)
+        for (info in resolved) {
+            val pkg = info.activityInfo?.packageName ?: continue
+            if (pkg != appContext.packageName) {
+                uniquePackages.add(pkg)
+            }
+        }
+        val count = uniquePackages.size
+        cachedLaunchableCount = count
+        cachedLaunchableCountAtMs = now
+        return count
+    }
 
     fun listLaunchableApps(query: String = "", limit: Int = 15): List<InstalledAppInfo> {
         val pm = appContext.packageManager

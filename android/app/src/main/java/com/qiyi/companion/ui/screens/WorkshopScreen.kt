@@ -166,7 +166,7 @@ fun WorkshopScreen(
     var pendingSaveDocFile by remember { mutableStateOf<File?>(null) }
 
     LaunchedEffect(Unit) {
-        exportedFiles = viewModel.listExportedDocuments()
+        exportedFiles = withContext(Dispatchers.IO) { viewModel.listExportedDocuments() }
     }
 
     val saveDocFileLauncher = rememberLauncherForActivityResult(
@@ -295,8 +295,10 @@ fun WorkshopScreen(
                         viewModel.scanAuthorizedDirectoriesForWorkshop(context)
                     }
                     WorkshopChipAction(Icons.Default.Description, "已导出文件 (${exportedFiles.size})") {
-                        exportedFiles = viewModel.listExportedDocuments()
                         showExportsDialog = true
+                        scope.launch {
+                            exportedFiles = withContext(Dispatchers.IO) { viewModel.listExportedDocuments() }
+                        }
                     }
                 }
 
@@ -622,9 +624,12 @@ fun WorkshopScreen(
                     .onFailure { viewModel.notify("暂无可接收此文件的应用：${it.message}") }
             },
             onDelete = { file ->
-                if (viewModel.deleteExportedDocument(file.name)) {
-                    viewModel.notify("已删除 ${file.name}")
-                    exportedFiles = viewModel.listExportedDocuments()
+                scope.launch {
+                    val deleted = withContext(Dispatchers.IO) { viewModel.deleteExportedDocument(file.name) }
+                    if (deleted) {
+                        viewModel.notify("已删除 ${file.name}")
+                        exportedFiles = withContext(Dispatchers.IO) { viewModel.listExportedDocuments() }
+                    }
                 }
             },
             onDismiss = { showExportsDialog = false }

@@ -38,6 +38,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -679,8 +680,15 @@ fun GardenSealAvatar(
     isUser: Boolean = false
 ) {
     val garden = LocalGardenColors.current
-    val imageBitmap = remember(label) {
-        if (AvatarImageHelper.isImageAvatar(label)) AvatarImageHelper.decodeAvatarBitmap(label) else null
+    val cachedBitmap = remember(label) {
+        if (AvatarImageHelper.isImageAvatar(label)) AvatarImageHelper.getCachedAvatarBitmap(label) else null
+    }
+    val imageBitmap by produceState(initialValue = cachedBitmap, key1 = label) {
+        if (value == null && AvatarImageHelper.isImageAvatar(label)) {
+            value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                AvatarImageHelper.decodeAvatarBitmap(label)
+            }
+        }
     }
     val text = if (AvatarImageHelper.isImageAvatar(label)) {
         if (isUser) "我" else "望"
@@ -701,9 +709,10 @@ fun GardenSealAvatar(
             ),
         contentAlignment = Alignment.Center
     ) {
-        if (imageBitmap != null) {
+        val resolvedBitmap = imageBitmap
+        if (resolvedBitmap != null) {
             Image(
-                bitmap = imageBitmap,
+                bitmap = resolvedBitmap,
                 contentDescription = "头像",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()

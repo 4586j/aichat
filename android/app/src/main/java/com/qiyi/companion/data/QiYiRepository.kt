@@ -3442,7 +3442,7 @@ class QiYiRepository(
     suspend fun clearAgentAuditLogs() = db.agentAuditLogDao().clearAll()
 
     fun listInstalledAppsCount(): Int =
-        runCatching { deviceToolDispatcher?.appLauncher?.listLaunchableApps("", limit = 300)?.size ?: 0 }.getOrDefault(0)
+        runCatching { deviceToolDispatcher?.appLauncher?.countLaunchableApps() ?: 0 }.getOrDefault(0)
 
     /**
      * Quick single-shot AI helper used by the Phase 2 Floating Orb panel
